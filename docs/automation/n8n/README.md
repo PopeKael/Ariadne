@@ -1,8 +1,8 @@
 # n8n News Service workflow exports
 
-These sanitized workflow definitions document the Synology workflows. Workflow IDs, node parameters and connection topology are retained; credential IDs and execution pins are omitted. Credential names are mapping hints only. Webhook URLs and tokens remain encrypted in n8n and are never stored in these exports. The collector export describes the intended RSS retry, YouTube page fallback, collection status, and candidate diagnostics. Its live publication state is tracked in the dated audit below.
+These sanitized workflow definitions document the Synology workflows. Workflow IDs, node parameters and connection topology are retained; credential IDs and execution pins are omitted. Webhook URLs and tokens are never stored in workflow exports or Git. The existing encrypted n8n credential rows are retained; the current dynamic Following sender reads the private webhook map from the ACL-restricted shared config described below. The collector export describes the intended RSS retry, YouTube page fallback, collection status, and candidate diagnostics. Its live publication state is tracked in the dated audit below.
 
-- `news-service-collector.json` — `VP0Bro3F98I523YD`, **News Service - manual collector (draft)**. Read-only inspection on 2026-11-15 confirmed the live workflow is active at version `f13814b4-d730-4374-b8fc-04e3078c363f` with its 15-minute schedule. Ariadne can register custom destinations, but each destination also needs an n8n credential and route; the live collector had not been updated for **Videos to Watch**. The export below now includes that route, pending live credential provisioning and publication. The workflow collects enabled YouTube sources, maintains the publication cache in **News Service Publications**, keeps the newest two per source, synchronizes the card window and receipt history to Ariadne, and posts eligible cards through destination webhooks.
+- `news-service-collector.json` — `VP0Bro3F98I523YD`, **News Service - manual collector (draft)**. The current published candidate (`f7df7a43-0c08-4190-a464-a6d580ab68ad`) has a one-minute schedule and dynamic Following registry loading. Live executions currently stop at **Load Following Registry** because n8n cannot read `/home/node/.n8n-files/following/following-config.json`; see the 2026-11-15 live audit below. The intended collector keeps the newest two publications per source, synchronizes them and delivery receipts to Ariadne, and sends through the destination map synchronized from Ariadne.
 - `news-service-publication-snapshot.json` — `HGKHZh3Uuw88fJrl`, **News Service - LAN snapshot (draft)**. Reads the publication table, sorts newest first, and returns the newest two per source.
 
 ## Feed recovery and diagnostics
@@ -11,21 +11,21 @@ The local export retries RSS reads twice with a short delay. For each failed or 
 
 `Build Feed Diagnostics` upserts one compact status row per channel in **News Service Delivery Ledger**, plus a collection summary. A healthy RSS collection is `ok`; recoveries alongside RSS failures or empty feeds are `degraded`; and a run with no usable RSS or fallback results is `failed`. It records RSS errors, fallback outcome, latest recovered item, collection counts, and last error. This prevents a green n8n execution from being mistaken for a successful collection when every source failed. The node is present in the active workflow and executed in run #1270.
 
-`Build Feed Diagnostics` records the check time and execution ID, entry/error counts, newest feed item, and the last feed error. Stable per-channel keys keep the table bounded as 15-minute checks continue. `Prepare Discord Candidates` also records a stable per-video decision row when a feed item is newer than its source checkpoint, including whether it was skipped and the precise gate that skipped it, or whether it reached the delivery candidate stage. The existing inflight and delivery receipt rows remain authoritative for actual Discord attempts and outcomes. Diagnostic rows use separate key prefixes and are excluded from Ariadne's delivery-history sync.
+`Build Feed Diagnostics` records the check time and execution ID, entry/error counts, newest feed item, and the last feed error. Stable per-channel keys keep the table bounded as minute checks continue. `Prepare Discord Candidates` also records a stable per-video decision row when a feed item is newer than its source checkpoint, including whether it was skipped and the precise gate that skipped it, or whether it reached the delivery candidate stage. The existing inflight and delivery receipt rows remain authoritative for actual Discord attempts and outcomes. Diagnostic rows use separate key prefixes and are excluded from Ariadne's delivery-history sync.
 
-These diagnostics let an operator distinguish an RSS outage recovered through channel pages, a source on which both collection methods failed, a candidate rejected by a named eligibility rule, and a candidate that entered Discord delivery but received an error or no receipt. The 15-minute Synology schedule is active and triggering as of 2026-11-15. Ariadne synchronization is a separate best-effort branch; an unavailable Ariadne service should not stop cache updates or Discord delivery.
+These diagnostics let an operator distinguish an RSS outage recovered through channel pages, a source on which both collection methods failed, a candidate rejected by a named eligibility rule, and a candidate that entered Discord delivery but received an error or no receipt. The active Synology workflow is configured for a one-minute schedule. Ariadne synchronization is a separate best-effort branch; an unavailable Ariadne service should not stop cache updates or Discord delivery.
 
 ## Discord delivery path
 
-`Prepare Discord Candidates` retains the established activation boundary, source rules, delivery-key deduplication and Components V2 formatter. `Production Delivery Guard` and `Mark Delivery Inflight` precede `Code in JavaScript4`, which parses the persisted `state_json` and exposes its validated `destination`. The four-rule `Switch` routes on `$json.destination`: `ai_noise`, `thailand_news`, `news_3cf8b10043ab9e794da82060`, and `news_d997167fc9cb243735d0fcc1` (**Videos to Watch**). Each branch uses its matching encrypted `discordWebhookApi` credential. All sender outputs pass through `Build Delivery Receipt` and `Persist Delivery Receipt`. The bot-based `Post Discord Card` node is removed from the active workflow. Manual Ariadne publishing controls and unrelated Discord bot workflows are unchanged.
+`Load Following Registry` reads Ariadne's source and destination registry from `/home/node/.n8n-files/following/following-config.json` (overridable with `ARIADNE_FOLLOWING_CONFIG_PATH`). Ariadne synchronizes changes to `V:\ariadne-news-backend\following-config\following-config.json`; the n8n Compose definition mounts that directory read-only. The file contains a private webhook map alongside source and destination metadata. Keep the share ACL restricted; never include the file or webhook values in Git, workflow exports, logs, or support output. Existing n8n data, encryption configuration, publication rows, delivery history, and credentials remain intact.
 
-The sender returns Discord's message ID and safe response metadata to the existing ledger. The route extracts the validated destination from the persisted receipt, then sends through that destination's encrypted webhook credential. The Switch node was upgraded through the n8n editor to type version 3.4, and its rules evaluate the destination expression without a literal equals sign. All successful sender outputs pass through the existing receipt ledger. Sent, inflight, uncertain, rejected and pending deliveries remain suppressed; rate-limited and known pre-send failures follow the existing bounded retry rules. Historical rows and the activation timestamp are preserved. Only production-mode executions send or synchronize live; editor/manual runs remain dry runs. Production execution #284 synchronized with `dry_run=false` (1 inserted, 41 duplicates, 8 baseline skips), then delivered two `ai_noise` cards through the saved webhook credential. Discord returned message IDs `1567554369748992194` and `1567554385129771181`; both successful responses were recorded as `sent` with HTTP 200 in the existing ledger. The Ariadne sync node runs before the send/receipt nodes, so those two receipt states are picked up by a later production synchronization. Manual execution #285 succeeded as a dry run, read the 21-row existing delivery ledger including both sent receipts, and did not execute any webhook sender; it produced no sender outputs and did not resend either card. At that time, the published revision was `f5e117a9-726b-4b6b-a5bc-d04b75b68f94`.
+`Prepare Discord Candidates` retains the activation boundary, source rules, delivery-key deduplication, and Components V2 formatter. The custom sender reads the current destination map for every run, so adding a destination in Ariadne does not require a Switch rule or a code edit in n8n. It handles each candidate independently and continues after a failed destination. Successful sends return safe Discord metadata to `Build Delivery Receipt` and `Persist Delivery Receipt`. The existing delivery ledger remains the authority for duplicate suppression and retry. Only production executions send or synchronize live; editor/manual runs remain dry runs. Historical execution #284 delivered two `ai_noise` cards (HTTP 200) and recorded their Discord message IDs in the existing ledger.
 
 ## Verification
 
 Before the 2026-11-05 repair, the collector was hourly and ran on Synology independently of Ariadne. The 2026-11-04 22:00:59 scheduled execution (#284) completed successfully with 375 feed items across 25 enabled sources and the 50-publication review window (two per source). The production sync inserted one new publication into Ariadne, counted 41 duplicates and skipped the 8 historical baseline items. Two eligible AI Noise cards received HTTP 200 from Discord and their message IDs were recorded in the persistent ledger. The new Less Bitter card, “AI was responsible for the biggest hack in human history,” appeared first in Ariadne's Following view; “AI Lurches Towards RSI” appeared beneath it. Manual execution #285 completed successfully as a dry run and did not resend either card. Earlier bot failures remain historical rejected receipts and were not replayed.
 
-`control-plane/test_news_n8n_stage4_workflow.py` checks the sanitized workflow's activation gate, delivery deduplication, two-item retention, destination routing, webhook credentials, and receipt-ledger connections. Run it with the focused Ariadne News Service tests.
+`control-plane/test_news_n8n_stage4_workflow.py` checks the sanitized workflow's activation gate, delivery deduplication, two-item retention, dynamic destination routing, and receipt-ledger connections. Run it with the focused Ariadne News Service tests.
 
 ## Live audit — 2026-11-05
 
@@ -86,31 +86,53 @@ The same error and failing node are recorded in executions #807 (2026-11-10),
 again when an eligible **Videos to Watch** candidate reaches delivery.
 
 The two enabled sources assigned to **Videos to Watch** are Maxinomics and
-Statrys. Their destination webhook is present in Ariadne's Windows Credential
-Manager, but creating the destination in Ariadne does not provision a matching
-n8n credential or update the collector's static route. As a result, each failed
-run persisted the affected receipt as `inflight` before the validator threw.
-Three such receipts remain in the n8n delivery ledger, from Nov 10, 14, and 15;
-none reached a sender. They need a controlled retry after the route is published.
+Statrys. At that point, creating the destination in Ariadne did not update the
+collector's static route. The failures persisted delivery receipts as
+`inflight` before the validator threw. Later read-only verification tied seven
+such rows to three pre-send failures; none reached a sender. They need a
+controlled retry after the config becomes readable by n8n.
 
-The local export now contains the fourth validator allowlist entry, Switch rule,
-and sender node, bound to the new `Discord Webhook account 5` credential shown
-in the live n8n create form.
-The active workflow still requires that credential to be provisioned and the
-updated export to be published in n8n. Keep the webhook URL encrypted in the
-n8n credential store and out of workflow exports, logs, and Git.
+The later live candidate moved to dynamic file-based routing and a one-minute
+schedule. Its active version is `f7df7a43-0c08-4190-a464-a6d580ab68ad`. Read-only
+inspection of n8n's SQLite database confirmed executions #1355–#1428 fail at
+`Load Following Registry` with
+`The Synology Following configuration file is unavailable or invalid.` The
+valid host-side configuration exists on V: (7,495 bytes, 27 sources, 4
+destinations), and `/volume1/docker/n8n-compose/compose.yaml` declares its
+read-only bind mount. Before Compose recreation, Docker inspection showed the
+running `n8n-n8n-1` container had only the persistent database mount at
+`/home/node/.n8n`; the Following mount was absent. After recreation, the
+read-only bind mount appeared, but the n8n process (`uid=1000`, `gid=1000`)
+still could not read the file. A root inspection inside the container showed
+both the mounted directory and file as mode `0700`, owned by `uid=1026`,
+`gid=100`. Thus there were two sequential faults: a stale container without
+the mount, followed by restrictive host file permissions that deny the
+container user traversal and read access. The permission repair is still
+pending; the config has not been made broadly readable. Direct host `sudo`
+inspection commands are not authorized by the NAS sudo rule, which permits
+Docker only.
+
+The same database confirms seven unsent attempts remain `inflight` with no HTTP
+status or Discord message ID. Executions #807, #1160, and #1270 all failed at
+`Code in JavaScript4` with `Unknown delivery destination`; the Discord sender
+nodes did not execute in any of those runs. In #1270, all five candidates were
+marked inflight before the batch validator failed. That includes video
+`ibbxQPhhRaA`, “I Planned My Retirement for a World That No Longer Exists,”
+assigned to Wazza's Video Blog and published at `2026-11-15T02:19:02Z`.
+These entries are confirmed unsent and can be retried after restoring config
+access by changing their existing receipts to `failed` while preserving
+attempt history. Do not replay any other inflight entry without its execution
+showing that no sender ran.
 
 ### Adding a custom destination
 
 The Ariadne Discord Settings **Add Destination** action stores the webhook URL
-in Windows Credential Manager and the destination ID/name/reference in
-`news-service.sqlite3`. It does not update n8n. For each new destination, create
-a new n8n `discordWebhookApi` credential, add the destination ID to
-`Code in JavaScript4`, add a Switch rule and sender node using that credential,
-then verify the receipt-ledger connection and publish the workflow. Never reuse
-the existing generic test webhook credential. If a run failed after writing an
-`inflight` row but before a sender ran, verify the failing node before resetting
-that receipt for retry.
+in Windows Credential Manager and its reference in `news-service.sqlite3`.
+Ariadne then atomically synchronizes the current registry and webhook map to
+the restricted V: share. n8n reads the new map on its next run. No destination
+credential or routing-table edit in n8n is required. If a run fails after
+writing an `inflight` row, inspect the execution before retrying; only a
+confirmed pre-send failure is safe to mark `failed` for retry.
 
 ## RSS outage audit and fallback — 2026-11-12
 

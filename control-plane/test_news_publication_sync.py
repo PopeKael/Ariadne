@@ -6,7 +6,10 @@ from unittest.mock import patch
 from contextlib import closing
 from pathlib import Path
 
-from news_publication_sync import import_snapshot, registry_snapshot, pull_snapshot
+from news_publication_sync import (
+    import_snapshot, registry_snapshot, pull_snapshot,
+    following_config_snapshot, sync_following_config,
+)
 from news_service import NewsService
 
 CID = 'UC' + 'a' * 22
@@ -46,6 +49,22 @@ class SyncTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT discord_status FROM publications WHERE id='youtube:abcdefghijk'").fetchone()[0], 'sent')
             self.assertEqual(db.execute('SELECT count(*) FROM publications').fetchone()[0], 2)
+
+    def test_following_config_exports_current_routes_and_credentials_without_plaintext_logs(self):
+        secret = 'https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz'
+        with patch('news_publication_sync.credential_store.get_credential', return_value=secret), \
+             patch('news_publication_sync._webhook_channel_id', return_value='888888888888888888'):
+            snapshot = following_config_snapshot(self.path)
+            with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as directory:
+                target = Path(directory) / 'following-config.json'
+                result = sync_following_config(self.path, target)
+                written = json.loads(target.read_text(encoding='utf-8'))
+        self.assertEqual(result['sources'], 1)
+        self.assertEqual(result['destinations'], 2)
+        self.assertEqual(snapshot['sources'][0]['id'], CID)
+        self.assertEqual(snapshot['sources'][0]['discord_channel_id'], '888888888888888888')
+        self.assertEqual(len(snapshot['webhooks']), 2)
+        self.assertEqual(written['webhooks']['ai_noise'], secret)
 
     def test_invalid_source_rolls_back_entire_batch(self):
         item = self.item('01234567890','2026-01-02T00:00:00Z')

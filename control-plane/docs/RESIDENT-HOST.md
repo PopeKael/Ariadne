@@ -120,6 +120,28 @@ file size is not used as a VRAM estimate, and partial CPU offload is not
 admitted. The Knowledge Vault's explicit session start enables calibration for
 its 16K context; its session lease still covers the full page session.
 
+## Planned release requirement: Ollama model lifecycle checks
+
+Future Ariadne releases should check model lifecycle state across the Ollama
+library, Ollama's installed catalogue, and Ariadne's task assignments. The
+check should:
+
+- Show the exact installed model name and digest, its Ariadne assignments, and
+  whether a newer library version is available for that same model tag.
+- Verify that every configured assignment resolves to an installed model after
+  a model update or tag change; report missing or ambiguous assignments.
+- Keep model downloads explicit. After an update, verify the installed digest
+  and assignment again, then require a residency profile for that exact digest
+  before normal inference resumes.
+- Report custom or locally created models as not checked against the Ollama
+  library when no upstream version can be established.
+
+Release acceptance should cover unchanged models, an available upstream
+update, a completed update with a changed digest, a missing assigned model,
+and a custom model without a library version. Ariadne must continue to show
+which model is active and whether it is ready to serve requests throughout the
+check and update lifecycle.
+
 ## Avatar assets
 
 The renderer reads `assets/avatar/avatar_states.json`, then resolves the

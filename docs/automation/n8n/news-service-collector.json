@@ -14,7 +14,8 @@
     },
     {
       "parameters": {
-        "jsCode": "const snapshot = $input.first()?.json;\nif (snapshot?.version !== 1 || !Array.isArray(snapshot.sources) || typeof snapshot.stage3_activated_at !== 'string') throw new Error('Ariadne registry snapshot was invalid');\nreturn snapshot.sources\n  .filter(source => source.enabled === true && typeof source.id === 'string' && typeof source.video_id === 'string' && typeof source.published_at === 'string')\n  .map(source => ({json:{source_id:source.id, destination:source.destination, enabled:true, creator:source.friendly_name || source.name, discord_channel_id:source.discord_channel_id, checkpoint_video_id:source.video_id, checkpoint_published_at:source.published_at, stage3_activated_at:snapshot.stage3_activated_at}}));"
+        "mode": "runOnceForAllItems",
+        "jsCode": "const source=$('Code in JavaScript3').first()?.json;if(!source?.source_id)throw new Error('Round robin source selection was not persisted');return [{json:source}];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -46,7 +47,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const normalized=$input.all().flatMap((item, i) => {\n  let source;\n  try { source = $('Code in JavaScript').itemMatching(i)?.json; } catch {}\n  if (!source) { try { source = $('Code in JavaScript3').itemMatching(i)?.json; } catch {} }\n  const source_id = source?.source_id;\n  const video_id = String(item.json?.id || '').replace(/^yt:video:/, '');\n  const published_at = item.json?.isoDate;\n  if (!/^UC[A-Za-z0-9_-]{22}$/.test(source_id || '') || !/^[A-Za-z0-9_-]{11}$/.test(video_id) || !item.json?.title || !published_at) return [];\n  return [{json:{source_id, video_id, title:item.json.title, published_at, summary:'', creator:source.creator || source.source_id, destination:source.destination, enabled:source.enabled === true, discord_channel_id:source.discord_channel_id, checkpoint_video_id:source.checkpoint_video_id, checkpoint_published_at:source.checkpoint_published_at, stage3_activated_at:source.stage3_activated_at, original_url:`https://www.youtube.com/watch?v=${video_id}`, image_url:`https://i.ytimg.com/vi/${video_id}/hqdefault.jpg`}}];\n});\nreturn normalized.length ? normalized : [{json:{collection_placeholder:true}}];"
+        "jsCode": "const normalized=$input.all().flatMap((item, i) => {\n  let source;\n  try { source = $('Code in JavaScript3').itemMatching(i)?.json; } catch {}\n  if (!source) { try { source = $('Code in JavaScript').itemMatching(i)?.json; } catch {} }\n  const source_id = source?.source_id;\n  const video_id = String(item.json?.id || '').replace(/^yt:video:/, '');\n  const published_at = item.json?.isoDate;\n  if (!/^UC[A-Za-z0-9_-]{22}$/.test(source_id || '') || !/^[A-Za-z0-9_-]{11}$/.test(video_id) || !item.json?.title || !published_at) return [];\n  return [{json:{source_id, video_id, title:item.json.title, published_at, summary:'', creator:source.creator || source.source_id, destination:source.destination, enabled:source.enabled === true, discord_channel_id:source.discord_channel_id, checkpoint_video_id:source.checkpoint_video_id, checkpoint_published_at:source.checkpoint_published_at, stage3_activated_at:source.stage3_activated_at, original_url:`https://www.youtube.com/watch?v=${video_id}`, image_url:`https://i.ytimg.com/vi/${video_id}/hqdefault.jpg`}}];\n});\nreturn normalized.length ? normalized : [{json:{collection_placeholder:true}}];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -158,7 +159,7 @@
           "interval": [
             {
               "field": "minutes",
-              "minutesInterval": 15
+              "minutesInterval": 1
             }
           ]
         }
@@ -171,30 +172,6 @@
       ],
       "id": "cd38bca5-bafe-4112-84ee-ae39f9bfd258",
       "name": "Schedule Trigger"
-    },
-    {
-      "parameters": {
-        "url": "https://ariadne.dia.net.au:18765/api/news-service/n8n/registry",
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth",
-        "options": {
-          "timeout": 10000
-        }
-      },
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.5,
-      "position": [
-        3744,
-        2544
-      ],
-      "id": "d9c1bb38-5dc5-4b56-b2b1-10d0a4de83e4",
-      "name": "HTTP Request",
-      "credentials": {
-        "httpHeaderAuth": {
-          "name": "Header Auth account"
-        }
-      },
-      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
@@ -242,7 +219,8 @@
           "name": "Header Auth account"
         }
       },
-      "onError": "continueErrorOutput"
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
     },
     {
       "parameters": {
@@ -265,7 +243,8 @@
     },
     {
       "parameters": {
-        "jsCode": "const row = $input.all().map(item => item.json).find(value => value.source_id === '__registry__' && typeof value.state_json === 'string');\nif (!row) throw new Error('No last-known source registry is available');\nconst snapshot = JSON.parse(row.state_json.replace(/^=/, ''));\nif (snapshot?.version !== 1 || !Array.isArray(snapshot.sources) || typeof snapshot.stage3_activated_at !== 'string') throw new Error('Cached source registry is invalid');\nreturn snapshot.sources\n  .filter(source => source.enabled === true && typeof source.id === 'string' && typeof source.video_id === 'string' && typeof source.published_at === 'string')\n  .map(source => ({json:{source_id:source.id, destination:source.destination, enabled:true, creator:source.friendly_name || source.name, discord_channel_id:source.discord_channel_id, checkpoint_video_id:source.video_id, checkpoint_published_at:source.published_at, stage3_activated_at:snapshot.stage3_activated_at}}));"
+        "mode": "runOnceForAllItems",
+        "jsCode": "const registry=$('Load Following Registry').first()?.json;\nif(registry?.version!==1||!Array.isArray(registry.sources)||typeof registry.stage3_activated_at!=='string')throw new Error('Synology Following configuration is invalid');\nconst sources=registry.sources.filter(s=>s?.enabled===true&&typeof s.id==='string'&&typeof s.destination==='string'&&typeof s.discord_channel_id==='string').sort((a,b)=>a.id.localeCompare(b.id));\nif(!sources.length)throw new Error('No enabled Following sources are configured');\nconst rows=$('Get row(s)').all().map(x=>x.json||{});\nconst prior=rows.find(x=>x.source_id==='__round_robin__'&&typeof x.state_json==='string');\nlet state={};try{if(prior)state=JSON.parse(String(prior.state_json).replace(/^=/,''))}catch{}\nconst lastIndex=sources.findIndex(s=>s.id===state.last_source_id);\nconst index=lastIndex>=0?(lastIndex+1)%sources.length:(Number.isInteger(state.next_index)?((state.next_index%sources.length)+sources.length)%sources.length:0);\nconst source=sources[index];\nconst selected={source_id:source.id,destination:source.destination,enabled:true,creator:source.friendly_name||source.name,discord_channel_id:source.discord_channel_id,checkpoint_video_id:source.video_id,checkpoint_published_at:source.published_at,stage3_activated_at:registry.stage3_activated_at};\nreturn [{json:{...selected,rr_state_json:JSON.stringify({last_source_id:source.id,next_index:(index+1)%sources.length,updated_at:new Date().toISOString()})}}];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -511,7 +490,7 @@
     {
       "parameters": {
         "mode": "runOnceForEachItem",
-        "jsCode": "const candidate=$('Prepare Discord Candidates').itemMatching($itemIndex)?.json || $('Prepare Discord Candidates').all()[$itemIndex]?.json || {};\nconst response=$json?.body && typeof $json.body === 'object' ? $json.body : $json;\nconst status=Number($json?.statusCode || $json?.status || (response?.id ? 200 : 0));\nconst errorText=typeof $json?.error === 'string' ? $json.error : String($json?.error?.message || $json?.message || '');\nconst finished_at=new Date().toISOString();\nlet result='uncertain', retry_after=null;\nif (errorText.includes('The value in the \"JSON Body\" field is not valid JSON')) result='failed';\nelse if(status >= 200 && status < 300 && response?.id) result='sent';\nelse if(status === 429) { result='rate_limited'; const seconds=Number(response?.retry_after || 1); retry_after=Date.now()/1000 + (Number.isFinite(seconds) ? Math.max(1,seconds) : 1); }\nelse if(status >= 400 && status < 500) result='rejected';\nconst state={delivery_key:candidate.delivery_key,delivery_id:`${candidate.delivery_key}#${candidate.attempt}`,video_id:candidate.video_id,source_id:candidate.source_id,published_at:candidate.published_at,payload:candidate.payload,destination:candidate.destination,discord_channel_id:String(candidate.discord_channel_id),status:result,attempts:candidate.attempt,started_at:candidate.started_at,finished_at,http_status:status || null,discord_message_id:response?.id ? String(response.id) : null,discord_timestamp:response?.timestamp || null,retry_after};\nreturn {json:{delivery_key:candidate.delivery_key,state_json:JSON.stringify(state)}};"
+        "jsCode": "const candidate=$('Prepare Discord Candidates').itemMatching($itemIndex)?.json || $('Prepare Discord Candidates').all()[$itemIndex]?.json || {};\nconst response=$json?.body && typeof $json.body === 'object' ? $json.body : $json;\nconst status=Number($json?.statusCode || $json?.status || (response?.id ? 200 : 0));\nconst errorText=typeof $json?.error === 'string' ? $json.error : String($json?.error?.message || $json?.message || '');\nconst finished_at=new Date().toISOString();\nlet result='uncertain', retry_after=null;\nif ($json?.preSendFailure === true || errorText.includes('The value in the \"JSON Body\" field is not valid JSON')) result='failed';\nelse if(status >= 200 && status < 300 && response?.id) result='sent';\nelse if(status === 429) { result='rate_limited'; const seconds=Number(response?.retry_after || 1); retry_after=Date.now()/1000 + (Number.isFinite(seconds) ? Math.max(1,seconds) : 1); }\nelse if(status >= 400 && status < 500) result='rejected';\nconst state={delivery_key:candidate.delivery_key,delivery_id:`${candidate.delivery_key}#${candidate.attempt}`,video_id:candidate.video_id,source_id:candidate.source_id,published_at:candidate.published_at,payload:candidate.payload,destination:candidate.destination,discord_channel_id:String(candidate.discord_channel_id),status:result,attempts:candidate.attempt,started_at:candidate.started_at,finished_at,http_status:status || null,discord_message_id:response?.id ? String(response.id) : null,discord_timestamp:response?.timestamp || null,retry_after};\nreturn {json:{delivery_key:candidate.delivery_key,state_json:JSON.stringify(state)}};"
       },
       "id": "8cadd70a-cc16-43a9-86be-0653f715d4c5",
       "name": "Build Delivery Receipt",
@@ -721,201 +700,8 @@
     },
     {
       "parameters": {
-        "rules": {
-          "values": [
-            {
-              "conditions": {
-                "options": {
-                  "caseSensitive": true,
-                  "leftValue": "",
-                  "typeValidation": "strict",
-                  "version": 3
-                },
-                "conditions": [
-                  {
-                    "leftValue": "={{$json.destination}}",
-                    "rightValue": "ai_noise",
-                    "operator": {
-                      "type": "string",
-                      "operation": "equals"
-                    },
-                    "id": "cce3a682-bc36-4c36-b4c3-fd2bd58ba316"
-                  }
-                ],
-                "combinator": "and"
-              }
-            },
-            {
-              "conditions": {
-                "options": {
-                  "caseSensitive": true,
-                  "leftValue": "",
-                  "typeValidation": "strict",
-                  "version": 3
-                },
-                "conditions": [
-                  {
-                    "id": "c63b3161-a34b-4fe5-81bc-a33ef30bdacf",
-                    "leftValue": "={{$json.destination}}",
-                    "rightValue": "thailand_news",
-                    "operator": {
-                      "type": "string",
-                      "operation": "equals",
-                      "name": "filter.operator.equals"
-                    }
-                  }
-                ],
-                "combinator": "and"
-              }
-            },
-            {
-              "conditions": {
-                "options": {
-                  "caseSensitive": true,
-                  "leftValue": "",
-                  "typeValidation": "strict",
-                  "version": 3
-                },
-                "conditions": [
-                  {
-                    "id": "4c13be02-c5b2-482f-a189-193964df79ff",
-                    "leftValue": "={{$json.destination}}",
-                    "rightValue": "news_3cf8b10043ab9e794da82060",
-                    "operator": {
-                      "type": "string",
-                      "operation": "equals",
-                      "name": "filter.operator.equals"
-                    }
-                  }
-                ],
-                "combinator": "and"
-              }
-            },
-            {
-              "conditions": {
-                "options": {
-                  "caseSensitive": true,
-                  "leftValue": "",
-                  "typeValidation": "strict",
-                  "version": 3
-                },
-                "conditions": [
-                  {
-                    "leftValue": "={{$json.destination}}",
-                    "rightValue": "news_d997167fc9cb243735d0fcc1",
-                    "operator": {
-                      "type": "string",
-                      "operation": "equals",
-                      "name": "filter.operator.equals"
-                    },
-                    "id": "7a4e3c7b-0a9f-41e4-baa1-280dc5052d36"
-                  }
-                ],
-                "combinator": "and"
-              }
-            }
-          ]
-        },
-        "options": {}
-      },
-      "type": "n8n-nodes-base.switch",
-      "typeVersion": 3.4,
-      "position": [
-        3328,
-        2336
-      ],
-      "id": "63d220fc-92db-4a36-9248-ea93b9eec15c",
-      "name": "Switch"
-    },
-    {
-      "parameters": {
-        "destination": "ai_noise"
-      },
-      "type": "n8n-nodes-ariadne-discord.ariadneDiscordWebhook",
-      "typeVersion": 1,
-      "position": [
-        3552,
-        2336
-      ],
-      "id": "bbf741f2-b844-462c-943b-0c8a171ace5e",
-      "name": "Ariadne Discord Webhook",
-      "credentials": {
-        "discordWebhookApi": {
-          "name": "Discord Webhook account 3"
-        }
-      }
-    },
-    {
-      "parameters": {
-        "destination": "thailand_news"
-      },
-      "type": "n8n-nodes-ariadne-discord.ariadneDiscordWebhook",
-      "typeVersion": 1,
-      "position": [
-        3952,
-        2336
-      ],
-      "id": "8fbb5dcb-51b4-4cfa-a775-85bed79b7475",
-      "name": "Ariadne Discord Webhook1",
-      "credentials": {
-        "discordWebhookApi": {
-          "name": "Discord Webhook account 2"
-        }
-      }
-    },
-    {
-      "parameters": {
-        "destination": "news_3cf8b10043ab9e794da82060"
-      },
-      "type": "n8n-nodes-ariadne-discord.ariadneDiscordWebhook",
-      "typeVersion": 1,
-      "position": [
-        4592,
-        2560
-      ],
-      "id": "7ac7abf8-808b-4b7e-81a9-cfe4f36c5e03",
-      "name": "Ariadne Discord Webhook2",
-      "credentials": {
-        "discordWebhookApi": {
-          "name": "Discord Webhook account 4"
-        }
-      }
-    },
-    {
-      "parameters": {
-        "destination": "news_d997167fc9cb243735d0fcc1"
-      },
-      "type": "n8n-nodes-ariadne-discord.ariadneDiscordWebhook",
-      "typeVersion": 1,
-      "position": [
-        4592,
-        2784
-      ],
-      "id": "3332c904-a746-4c2b-9dbf-d712859d87eb",
-      "name": "Ariadne Discord Webhook Videos to Watch",
-      "credentials": {
-        "discordWebhookApi": {
-          "name": "Discord Webhook account 5"
-        }
-      }
-    },
-    {
-      "parameters": {
-        "jsCode": "return $input.all().map(({json}) => {\n  let state;\n  try { state = JSON.parse(json.state_json); } catch { throw new Error('Delivery state is not valid JSON'); }\n  const destination = state?.destination;\n  if (!['ai_noise', 'thailand_news', 'news_3cf8b10043ab9e794da82060', 'news_d997167fc9cb243735d0fcc1'].includes(destination)) throw new Error('Unknown delivery destination');\n  return { json: { ...json, destination } };\n});"
-      },
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        5456,
-        3216
-      ],
-      "id": "8772583f-0e51-4126-9001-ad66dd281ee5",
-      "name": "Code in JavaScript4"
-    },
-    {
-      "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const sourceRows=[];for(const n of ['Code in JavaScript3','Code in JavaScript']){try{sourceRows.push(...$(n).all().map(x=>x.json||{}))}catch{}}const sources=new Map(sourceRows.filter(x=>x?.source_id&&x.enabled===true).map(x=>[x.source_id,x]));const feed=$('RSS Read').all().map(x=>x.json||{}),groups=new Map();for(let i=0;i<feed.length;i++){let s;for(const n of ['Code in JavaScript','Code in JavaScript3']){try{s=$(n).itemMatching(i)?.json;if(s?.source_id)break}catch{}}if(!s?.source_id)continue;const a=groups.get(s.source_id)||[];a.push(feed[i]);groups.set(s.source_id,a)}const fallback=new Map();for(const x of $('Parse Fallback Publications').all().map(x=>x.json||{}))if(x.source_id&&x.fallback_status)fallback.set(x.source_id,x);const prior=new Map();try{for(const x of $('Get Delivery Ledger').all().map(x=>x.json||{})){if(x.delivery_key?.startsWith('__feed__:')&&typeof x.state_json==='string')try{prior.set(x.delivery_key,JSON.parse(x.state_json.replace(/^=/,'')))}catch{}}}catch{}const now=new Date().toISOString(),exec=String($execution.id||'');let rssBad=0,recovered=0,usable=0;const out=[];for(const s of sources.values()){const rows=groups.get(s.source_id)||[],errors=rows.filter(x=>x.error||x?.json?.error||x.errorMessage),entries=rows.filter(x=>/^[A-Za-z0-9_-]{11}$/.test(String(x.id||'').replace(/^yt:video:/,''))&&x.title&&Number.isFinite(Date.parse(x.isoDate))),fb=fallback.get(s.source_id),ok=fb?.fallback_status==='recovered';if(errors.length||!entries.length)rssBad++;if(ok)recovered++;if(entries.length||ok)usable++;const key='__feed__:'+s.source_id,p=prior.get(key)||{},latest=entries.slice().sort((a,b)=>Date.parse(b.isoDate)-Date.parse(a.isoDate))[0],status=ok&&(errors.length||!entries.length)?'degraded_recovered':entries.length?'ok':errors.length||fb?.fallback_status==='failed'?'failed':'empty_feed';const state={delivery_key:key,audit_type:'feed_check',execution_id:exec,source_id:s.source_id,source_name:s.creator||s.name||s.source_id,status,checked_at:now,rss_entry_count:entries.length,rss_error_count:errors.length,fallback_status:fb?.fallback_status||'missing',newest_video_id:ok?fb.video_id:latest?String(latest.id).replace(/^yt:video:/,''):null,newest_published_at:ok?fb.published_at:latest?.isoDate||null,last_error:errors.length?String(errors[0].error?.message||errors[0].error||errors[0].errorMessage||fb?.fallback_error||'RSS error').slice(0,300):fb?.fallback_error||p.last_error||null,last_error_at:errors.length?now:p.last_error_at||null,consecutive_rss_error_runs:errors.length?Number(p.consecutive_rss_error_runs||0)+1:0};out.push({json:{audit_key:key,state_json:JSON.stringify(state)}})}const overall={delivery_key:'__feed__:__collection__',audit_type:'collection_check',execution_id:exec,checked_at:now,status:usable===0?'failed':rssBad?'degraded':'ok',source_count:sources.size,rss_failure_count:rssBad,fallback_recovered_count:recovered,usable_source_count:usable};out.push({json:{audit_key:overall.delivery_key,state_json:JSON.stringify(overall)}});return out;"
+        "jsCode": "const sourceRows=[];for(const n of ['Code in JavaScript3','Code in JavaScript']){try{sourceRows.push(...$(n).all().map(x=>x.json||{}))}catch{}}const sources=new Map(sourceRows.filter(x=>x?.source_id&&x.enabled===true).map(x=>[x.source_id,x]));const feed=$('RSS Read').all().map(x=>x.json||{}),groups=new Map();for(let i=0;i<feed.length;i++){let s;for(const n of ['Code in JavaScript3','Code in JavaScript']){try{s=$(n).itemMatching(i)?.json;if(s?.source_id)break}catch{}}if(!s?.source_id)continue;const a=groups.get(s.source_id)||[];a.push(feed[i]);groups.set(s.source_id,a)}const fallback=new Map();for(const x of $('Parse Fallback Publications').all().map(x=>x.json||{}))if(x.source_id&&x.fallback_status)fallback.set(x.source_id,x);const prior=new Map();try{for(const x of $('Get Delivery Ledger').all().map(x=>x.json||{})){if(x.delivery_key?.startsWith('__feed__:')&&typeof x.state_json==='string')try{prior.set(x.delivery_key,JSON.parse(x.state_json.replace(/^=/,'')))}catch{}}}catch{}const now=new Date().toISOString(),exec=String($execution.id||'');let rssBad=0,recovered=0,usable=0;const out=[];for(const s of sources.values()){const rows=groups.get(s.source_id)||[],errors=rows.filter(x=>x.error||x?.json?.error||x.errorMessage),entries=rows.filter(x=>/^[A-Za-z0-9_-]{11}$/.test(String(x.id||'').replace(/^yt:video:/,''))&&x.title&&Number.isFinite(Date.parse(x.isoDate))),fb=fallback.get(s.source_id),ok=fb?.fallback_status==='recovered';if(errors.length||!entries.length)rssBad++;if(ok)recovered++;if(entries.length||ok)usable++;const key='__feed__:'+s.source_id,p=prior.get(key)||{},latest=entries.slice().sort((a,b)=>Date.parse(b.isoDate)-Date.parse(a.isoDate))[0],status=ok&&(errors.length||!entries.length)?'degraded_recovered':entries.length?'ok':errors.length||fb?.fallback_status==='failed'?'failed':'empty_feed';const state={delivery_key:key,audit_type:'feed_check',execution_id:exec,source_id:s.source_id,source_name:s.creator||s.name||s.source_id,status,checked_at:now,rss_entry_count:entries.length,rss_error_count:errors.length,fallback_status:fb?.fallback_status||'missing',newest_video_id:ok?fb.video_id:latest?String(latest.id).replace(/^yt:video:/,''):null,newest_published_at:ok?fb.published_at:latest?.isoDate||null,last_error:errors.length?String(errors[0].error?.message||errors[0].error||errors[0].errorMessage||fb?.fallback_error||'RSS error').slice(0,300):fb?.fallback_error||p.last_error||null,last_error_at:errors.length?now:p.last_error_at||null,consecutive_rss_error_runs:errors.length?Number(p.consecutive_rss_error_runs||0)+1:0};out.push({json:{audit_key:key,state_json:JSON.stringify(state)}})}const overall={delivery_key:'__feed__:__collection__',audit_type:'collection_check',execution_id:exec,checked_at:now,status:usable===0?'failed':rssBad?'degraded':'ok',source_count:sources.size,rss_failure_count:rssBad,fallback_recovered_count:recovered,usable_source_count:usable};out.push({json:{audit_key:overall.delivery_key,state_json:JSON.stringify(overall)}});return out;"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -1082,7 +868,7 @@
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const sourceRows=[];for(const name of ['Code in JavaScript3','Code in JavaScript']){try{sourceRows.push(...$(name).all().map(x=>x.json||{}))}catch{}}\nconst sources=new Map(sourceRows.filter(x=>x?.source_id&&x.enabled===true).map(x=>[x.source_id,x]));const grouped=new Map(),feed=$input.all().map(x=>x.json||{});\nfor(let i=0;i<feed.length;i++){let s;for(const n of ['Code in JavaScript','Code in JavaScript3']){try{s=$(n).itemMatching(i)?.json;if(s?.source_id)break}catch{}}if(!s?.source_id)continue;sources.set(s.source_id,s);const a=grouped.get(s.source_id)||[];a.push(feed[i]);grouped.set(s.source_id,a)}\nconst tasks=[];for(const s of sources.values()){const rows=grouped.get(s.source_id)||[],errors=rows.filter(x=>x.error||x?.json?.error||x.errorMessage),entries=rows.filter(x=>/^[A-Za-z0-9_-]{11}$/.test(String(x.id||'').replace(/^yt:video:/,''))&&x.title&&Number.isFinite(Date.parse(x.isoDate)));if(errors.length||!entries.length)for(const tab of ['videos','shorts','streams'])tasks.push({json:{...s,tab,needs_fallback:true,rss_error:errors.length?String(errors[0].error?.message||errors[0].error||errors[0].errorMessage||'RSS error').slice(0,300):'No usable RSS entries'}})}\nreturn tasks.length?tasks:[{json:{no_fallback:true,fallback_status:'not_needed'}}];"
+        "jsCode": "const sourceRows=[];for(const name of ['Code in JavaScript3','Code in JavaScript']){try{sourceRows.push(...$(name).all().map(x=>x.json||{}))}catch{}}\nconst sources=new Map(sourceRows.filter(x=>x?.source_id&&x.enabled===true).map(x=>[x.source_id,x]));const grouped=new Map(),feed=$input.all().map(x=>x.json||{});\nfor(let i=0;i<feed.length;i++){let s;for(const n of ['Code in JavaScript3','Code in JavaScript']){try{s=$(n).itemMatching(i)?.json;if(s?.source_id)break}catch{}}if(!s?.source_id)continue;sources.set(s.source_id,s);const a=grouped.get(s.source_id)||[];a.push(feed[i]);grouped.set(s.source_id,a)}\nconst tasks=[];for(const s of sources.values()){const rows=grouped.get(s.source_id)||[],errors=rows.filter(x=>x.error||x?.json?.error||x.errorMessage),entries=rows.filter(x=>/^[A-Za-z0-9_-]{11}$/.test(String(x.id||'').replace(/^yt:video:/,''))&&x.title&&Number.isFinite(Date.parse(x.isoDate)));if(errors.length||!entries.length)for(const tab of ['videos','shorts','streams'])tasks.push({json:{...s,tab,needs_fallback:true,rss_error:errors.length?String(errors[0].error?.message||errors[0].error||errors[0].errorMessage||'RSS error').slice(0,300):'No usable RSS entries'}})}\nreturn tasks.length?tasks:[{json:{no_fallback:true,fallback_status:'not_needed'}}];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -1229,6 +1015,104 @@
       ],
       "id": "7331b823-efeb-4aa5-9a4d-661be821cb1a",
       "name": "Merge Collected Publications"
+    },
+    {
+      "parameters": {
+        "operation": "readRegistry"
+      },
+      "type": "n8n-nodes-ariadne-discord.ariadneDiscordWebhook",
+      "typeVersion": 1,
+      "position": [
+        360,
+        320
+      ],
+      "id": "b390f9e7-caf9-4415-925f-948db024cc87",
+      "name": "Load Following Registry"
+    },
+    {
+      "parameters": {
+        "mode": "append",
+        "numberInputs": 2,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        570,
+        430
+      ],
+      "id": "f9b8c948-a971-4049-b4f1-5cda6ce75a60",
+      "name": "Merge Registry and Round Robin State"
+    },
+    {
+      "parameters": {
+        "operation": "send"
+      },
+      "type": "n8n-nodes-ariadne-discord.ariadneDiscordWebhook",
+      "typeVersion": 1,
+      "position": [
+        2310,
+        950
+      ],
+      "id": "26a05804-5f58-4cff-94ea-4989d5c0127a",
+      "name": "Ariadne Discord Webhook"
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "1pwK3p2P9Gdqo1Ek",
+          "mode": "id"
+        },
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "source_id",
+              "keyValue": "__round_robin__"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "source_id": "__round_robin__",
+            "state_json": "={{$json.rr_state_json}}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "source_id",
+              "displayName": "source_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "state_json",
+              "displayName": "state_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        320
+      ],
+      "id": "e04fc789-99e2-4063-a6a6-62cb6de98702",
+      "name": "Persist Round Robin Cursor"
     }
   ],
   "pinData": {
@@ -1314,24 +1198,6 @@
         ]
       ]
     },
-    "HTTP Request": {
-      "main": [
-        [
-          {
-            "node": "Code in JavaScript",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Get row(s)",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
     "Upsert row(s)": {
       "main": [
         [
@@ -1363,9 +1229,9 @@
       "main": [
         [
           {
-            "node": "Code in JavaScript3",
+            "node": "Merge Registry and Round Robin State",
             "type": "main",
-            "index": 0
+            "index": 1
           }
         ]
       ]
@@ -1374,7 +1240,7 @@
       "main": [
         [
           {
-            "node": "RSS Read",
+            "node": "Persist Round Robin Cursor",
             "type": "main",
             "index": 0
           }
@@ -1434,7 +1300,12 @@
       "main": [
         [
           {
-            "node": "HTTP Request",
+            "node": "Load Following Registry",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get row(s)",
             "type": "main",
             "index": 0
           }
@@ -1467,7 +1338,7 @@
       "main": [
         [
           {
-            "node": "Code in JavaScript4",
+            "node": "Ariadne Discord Webhook",
             "type": "main",
             "index": 0
           }
@@ -1523,82 +1394,6 @@
         [
           {
             "node": "Upsert row(s)",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Switch": {
-      "main": [
-        [
-          {
-            "node": "Ariadne Discord Webhook",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Ariadne Discord Webhook1",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Ariadne Discord Webhook2",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Ariadne Discord Webhook Videos to Watch",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Ariadne Discord Webhook": {
-      "main": [
-        [
-          {
-            "node": "Build Delivery Receipt",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Ariadne Discord Webhook1": {
-      "main": [
-        [
-          {
-            "node": "Build Delivery Receipt",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Ariadne Discord Webhook2": {
-      "main": [
-        [
-          {
-            "node": "Build Delivery Receipt",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Code in JavaScript4": {
-      "main": [
-        [
-          {
-            "node": "Switch",
             "type": "main",
             "index": 0
           }
@@ -1716,7 +1511,40 @@
         ]
       ]
     },
-    "Ariadne Discord Webhook Videos to Watch": {
+    "Load Following Registry": {
+      "main": [
+        [
+          {
+            "node": "Merge Registry and Round Robin State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Registry and Round Robin State": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Persist Round Robin Cursor": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ariadne Discord Webhook": {
       "main": [
         [
           {

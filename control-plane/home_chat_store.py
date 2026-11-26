@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -26,6 +27,9 @@ RESPONSE_FEEDBACK_MEANINGS = {
     "repetitive": "repeated itself or known information",
     "overreaching": "went beyond the evidence or request",
 }
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[str, threading.RLock] = {}
+_PROCESS_LOCK_DEPTH = threading.local()
 
 
 def utc_now() -> datetime:
@@ -156,34 +160,53 @@ def _atomic_bytes(path: Path, data: bytes) -> None:
 
 @contextmanager
 def _process_lock(path: Path) -> Iterator[None]:
-    """Hold a small cross-process lock for the short read/modify/write window."""
+    """Serialize threads locally, then processes, for a short read/modify/write window."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as handle:
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"0")
-            handle.flush()
-        handle.seek(0)
-        if os.name == "nt":
-            import msvcrt
+    key = os.path.normcase(str(path.resolve()))
+    with _PROCESS_LOCKS_GUARD:
+        local_lock = _PROCESS_LOCKS.setdefault(key, threading.RLock())
+    with local_lock:
+        depths = getattr(_PROCESS_LOCK_DEPTH, "values", None)
+        if depths is None:
+            depths = {}
+            _PROCESS_LOCK_DEPTH.values = depths
+        depth = depths.get(key, 0)
+        if depth:
+            depths[key] = depth + 1
+            try:
+                yield
+            finally:
+                depths[key] -= 1
+            return
 
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
+        with path.open("a+b") as handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
             if os.name == "nt":
                 import msvcrt
 
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
             else:
                 import fcntl
 
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            depths[key] = 1
+            try:
+                yield
+            finally:
+                depths.pop(key, None)
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 class ChatStore:

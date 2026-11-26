@@ -27,7 +27,7 @@ class RetrievalV1Tests(unittest.TestCase):
             "tags": ["MCP"],
         }
 
-    def run_fake(self, query, content, *, index=None, record=None):
+    def run_fake(self, query, content, *, index=None, record=None, retrieval_query=None):
         temporary = tempfile.TemporaryDirectory()
         path = Path(temporary.name) / "test.md"
         path.write_text(content, encoding="utf-8")
@@ -42,7 +42,10 @@ class RetrievalV1Tests(unittest.TestCase):
             item.start()
         self.addCleanup(lambda: [item.stop() for item in reversed(patches)])
         self.addCleanup(temporary.cleanup)
-        return ariadne_mcp.retrieve_evidence({"query": query, "limit": 5})
+        arguments = {"query": query, "limit": 5}
+        if retrieval_query is not None:
+            arguments["retrieval_query"] = retrieval_query
+        return ariadne_mcp.retrieve_evidence(arguments)
 
     def test_evidence_set_is_bounded_and_provenance_rich(self):
         result = self.run_fake(
@@ -87,6 +90,18 @@ class RetrievalV1Tests(unittest.TestCase):
         self.assertEqual(result["telemetry"]["embedding_error"], "offline")
         self.assertGreaterEqual(result["selected_count"], 1)
         self.assertIn("lexical", result["results"][0]["retrieval_method"])
+
+    def test_catalogue_hints_do_not_trigger_full_project_state_content_scan(self):
+        with patch.object(ariadne_mcp, "cached_processed_content") as scan:
+            self.run_fake(
+                "How can Ariadne support a useful conversation?",
+                "# Ariadne\n\nA conversational assistant project.",
+                retrieval_query=(
+                    "How can Ariadne support a useful conversation?\n\n"
+                    "Resolved project context: current architecture and decision status."
+                ),
+            )
+        scan.assert_not_called()
 
 
 if __name__ == "__main__":

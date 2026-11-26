@@ -1,19 +1,27 @@
-"""Manual News Service registry export and transactional publication import.
+"""Ariadne Following registry sync and transactional publication import.
 
-This module never polls or opens an HTTP endpoint. Its manual pull uses public
-metadata over LAN HTTP and requires a separately verified LAN-only endpoint.
+This module atomically publishes the source/destination registry to Synology
+and can import a bounded publication snapshot from a LAN-only endpoint.
 """
 import re
 import sqlite3
 import json
 import ipaddress
+import os
+import tempfile
+import http.client
 import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlsplit
+
+import credential_store
 
 CHANNEL = re.compile(r'UC[A-Za-z0-9_-]{22}\Z')
 VIDEO = re.compile(r'[A-Za-z0-9_-]{11}\Z')
 MAX_SNAPSHOT_BYTES = 5_000_000
+SHARED_CONFIG_ENV = 'ARIADNE_FOLLOWING_SHARED_CONFIG'
+DEFAULT_SHARED_CONFIG = r'V:\ariadne-news-backend\following-config\following-config.json'
 
 
 def pull_snapshot(path, url, timeout=5, *, headers=None, enabled_source_ids=None):
@@ -105,6 +113,124 @@ def registry_snapshot(path):
                 'sources': sources}
     finally:
         db.close()
+
+
+def _webhook_channel_id(secret):
+    """Read a webhook's channel ID without returning or logging its URL."""
+    from news_discord_local import validate_webhook
+
+    webhook_path = validate_webhook(secret)
+    connection = http.client.HTTPSConnection('discord.com', timeout=12)
+    try:
+        connection.request('GET', webhook_path, headers={'User-Agent': 'Ariadne-NewsService/1.0'})
+        response = connection.getresponse()
+        raw = response.read(65537)
+        if response.status != 200 or len(raw) > 65536:
+            raise ValueError('Discord destination metadata is unavailable.')
+        value = json.loads(raw.decode('utf-8'))
+        channel_id = value.get('channel_id') if isinstance(value, dict) else None
+        if not isinstance(channel_id, str) or not re.fullmatch(r'\d{15,22}', channel_id):
+            raise ValueError('Discord destination metadata is invalid.')
+        return channel_id
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError('Discord destination metadata is unavailable.') from exc
+    finally:
+        connection.close()
+
+
+def following_config_snapshot(path):
+    """Build the public source/destination registry and private webhook map."""
+    from news_destinations import list_destinations, reference
+    from news_discord_local import validate_webhook
+
+    database = Path(path)
+    registry = registry_snapshot(database)
+    destinations = list_destinations(database)
+    source_channel_ids = {}
+    for source in registry['sources']:
+        channel_id = source.get('discord_channel_id')
+        if channel_id:
+            source_channel_ids.setdefault(source['destination'], channel_id)
+
+    public_destinations = []
+    webhooks = {}
+    for destination in destinations:
+        identifier = destination['id']
+        credential_ref = reference(database, identifier)
+        if not credential_ref:
+            raise ValueError('A configured Discord destination has no credential reference.')
+        secret = credential_store.get_credential(credential_ref, allow_environment=False)
+        if not secret:
+            raise ValueError('A configured Discord destination credential is unavailable.')
+        try:
+            validate_webhook(secret)
+        except ValueError as exc:
+            raise ValueError('A configured Discord destination credential is invalid.') from exc
+        channel_id = source_channel_ids.get(identifier)
+        if not channel_id:
+            channel_id = _webhook_channel_id(secret)
+        public_destinations.append({
+            'id': identifier,
+            'name': destination['name'],
+            'discord_channel_id': channel_id,
+        })
+        webhooks[identifier] = secret
+
+    channel_by_destination = {
+        destination['id']: destination['discord_channel_id']
+        for destination in public_destinations
+    }
+    sources = []
+    for source in registry['sources']:
+        sources.append({
+            'id': source['id'],
+            'name': source['name'],
+            'friendly_name': source.get('friendly_name'),
+            'destination': source['destination'],
+            'enabled': source['enabled'],
+            'video_id': source.get('video_id'),
+            'published_at': source.get('published_at'),
+            'discord_channel_id': channel_by_destination.get(source['destination']),
+        })
+    return {
+        'version': 1,
+        'updated_at': datetime.now(timezone.utc).isoformat(),
+        'stage3_activated_at': registry['stage3_activated_at'],
+        'sources': sources,
+        'destinations': public_destinations,
+        'webhooks': webhooks,
+    }
+
+
+def sync_following_config(path, target=None):
+    """Atomically publish current Following routing and webhook config to V:."""
+    target = Path(target or os.environ.get(SHARED_CONFIG_ENV) or DEFAULT_SHARED_CONFIG)
+    snapshot = following_config_snapshot(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(snapshot, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix='.following-config-', suffix='.tmp',
+                                         dir=target.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+    return {
+        'ok': True,
+        'path': str(target),
+        'sources': len(snapshot['sources']),
+        'enabled_sources': sum(source['enabled'] for source in snapshot['sources']),
+        'destinations': len(snapshot['destinations']),
+    }
 
 
 def import_snapshot(path, snapshot):

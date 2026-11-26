@@ -58,7 +58,9 @@ class TurnAssemblyTests(unittest.TestCase):
         self.assertIn("uncertainties", context)
         self.assertEqual(job["response_objective"], "acknowledge_update")
         history = assembled_history([{"role": "assistant", "content": OLD_CLAIM}], job)
-        self.assertEqual(history, [])
+        self.assertEqual(len(history), 1)
+        self.assertIn("Prior assistant reply being corrected (unverified", history[0]["content"])
+        self.assertNotIn(OLD_CLAIM, history[0]["content"])
         self.assertEqual(record["messages"][0]["content"], OLD_CLAIM)
 
     def test_only_grounded_user_quotes_enter_state(self):
@@ -233,6 +235,7 @@ class HomeTurnAssemblyTests(unittest.TestCase):
         self.assertEqual(recipe["generation"]["status"], "complete")
         self.assertFalse(recipe["vault"]["used"])
         self.assertNotIn(OLD_CLAIM, json.dumps(self.mcp.chat_calls[-1]))
+        self.assertIn("Prior assistant reply being corrected (unverified", json.dumps(self.mcp.chat_calls[-1]))
         self.assertIn("support team", json.dumps(self.mcp.chat_calls[-1]))
 
     def test_model_failure_keeps_recipe_and_updated_state(self):

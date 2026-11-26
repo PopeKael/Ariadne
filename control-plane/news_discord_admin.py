@@ -68,6 +68,13 @@ def connection_test(secret):
         return False, 'Connection failed. Check the saved webhook and network.'
     finally: conn.close()
 
+def sync_shared_config(database):
+    try:
+        from news_publication_sync import sync_following_config
+        return sync_following_config(database)
+    except Exception:
+        return {'ok':False,'message':'Synology Following configuration sync is unavailable.'}
+
 def handle(handler, path, database):
     """Return True if request was handled. Only this module's paths are accepted."""
     if not path.startswith('/api/news-admin/'): return False
@@ -122,7 +129,8 @@ def handle(handler, path, database):
         if path == '/api/news-admin/add-destination':
             with lock:
                 identifier=add_destination(database,body.get('name'),body.get('webhook'),validate_webhook)
-            respond(handler,200,{'ok':True,'id':identifier,'message':'Destination and credential saved.'}); return True
+            config_sync=sync_shared_config(database)
+            respond(handler,200,{'ok':True,'id':identifier,'message':'Destination and credential saved.','following_config_sync':config_sync}); return True
         if path == '/api/news-admin/status':
             exists=credential_store.credential_exists(destination_ref)
             respond(handler,200,{'ok':True,'status':'Stored' if exists else 'Missing'}); return True
@@ -135,7 +143,8 @@ def handle(handler, path, database):
                 if exists != (body.get('replace') is True):
                     respond(handler,409,{'ok':False,'message':'Credential state changed; check status and confirm replacement.'}); return True
                 credential_store.save_credential(destination_ref,secret)
-            respond(handler,200,{'ok':True,'message':'Credential stored in Windows Credential Manager.'}); return True
+            config_sync=sync_shared_config(database)
+            respond(handler,200,{'ok':True,'message':'Credential stored in Windows Credential Manager.','following_config_sync':config_sync}); return True
         if path == '/api/news-admin/test':
             secret=credential_store.get_credential(destination_ref,allow_environment=False)
             if not secret: respond(handler,404,{'ok':False,'message':'Credential is missing or unavailable.'}); return True

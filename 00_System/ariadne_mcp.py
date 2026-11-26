@@ -49,6 +49,8 @@ TOKEN_RE = re.compile(r"[\w-]+", re.UNICODE)
 EMBEDDING_INDEX_CACHE: tuple[float, dict[str, Any] | None] | None = None
 PROCESSED_CONTENT_CACHE: dict[str, tuple[int, str, set[str]]] = {}
 PROCESSED_CONTENT_TERM_FREQUENCY: dict[str, int] | None = None
+LIBRARY_CACHE: tuple[int, list[dict[str, Any]]] | None = None
+IDENTITY_QUERY_CACHE: dict[str, list[tuple[str, tuple[str, ...], bool, frozenset[str]]]] = {}
 PERSON_ALIASES_PATH = ROOT / "00_System" / "PersonAliases.json"
 PERSON_IDENTITY_INDEX_PATH = ROOT / "00_System" / "PersonIdentityIndex.json"
 IDENTITY_ALIASES_CACHE: tuple[tuple[int, int], dict[str, set[str]]] | None = None
@@ -143,6 +145,13 @@ def error(request_id: Any, code: int, message: str) -> None:
 
 
 def load_library() -> list[dict[str, Any]]:
+    global LIBRARY_CACHE
+    try:
+        stamp = LIBRARY_PATH.stat().st_mtime_ns
+    except OSError as exc:
+        raise RuntimeError(f"Authoritative library index is missing: {LIBRARY_PATH}") from exc
+    if LIBRARY_CACHE and LIBRARY_CACHE[0] == stamp:
+        return LIBRARY_CACHE[1]
     try:
         data = json.loads(LIBRARY_PATH.read_text(encoding="utf-8-sig"))
     except FileNotFoundError as exc:
@@ -151,7 +160,9 @@ def load_library() -> list[dict[str, Any]]:
         raise RuntimeError(f"Authoritative library index is invalid JSON: {exc}") from exc
     if not isinstance(data, list):
         raise RuntimeError("Authoritative library index must contain a JSON array.")
-    return [item for item in data if isinstance(item, dict)]
+    LIBRARY_CACHE = (stamp, [item for item in data if isinstance(item, dict)])
+    IDENTITY_QUERY_CACHE.clear()
+    return LIBRARY_CACHE[1]
 
 
 def tokens(value: str) -> list[str]:
@@ -222,6 +233,38 @@ def identity_matches(record: dict[str, Any], query: str) -> list[str]:
     query_key = _identity_key(query)
     if not query_key:
         return []
+    requested_profile = IDENTITY_QUERY_CACHE.get(query_key)
+    if requested_profile is None:
+        query_compact = query_key.replace(" ", "")
+        query_component_terms = meaningful_tokens(query)
+        requested_profile = []
+        for canonical, aliases in identity_aliases().items():
+            if canonical in RETRIEVAL_STOPWORDS or len(canonical) < 3:
+                continue
+            variants = tuple({canonical, *aliases})
+            exact_requested = any(
+                variant and (variant in query_key or variant.replace(" ", "") in query_compact)
+                for variant in variants
+            )
+            component_requested: set[str] = set()
+            if not exact_requested:
+                for variant in variants:
+                    spaced_variant = re.sub(r"([a-z])([A-Z])", r"\1 \2", variant)
+                    component_requested.update(query_component_terms.intersection(meaningful_tokens(spaced_variant)))
+                    compact_variant = variant.replace(" ", "")
+                    component_requested.update(
+                        term for term in query_component_terms
+                        if len(term) >= 4 and term in compact_variant
+                    )
+                    if len(component_requested) >= 2:
+                        break
+            if exact_requested or component_requested:
+                requested_profile.append((canonical, variants, exact_requested, frozenset(component_requested)))
+        if len(IDENTITY_QUERY_CACHE) >= 128:
+            IDENTITY_QUERY_CACHE.clear()
+        IDENTITY_QUERY_CACHE[query_key] = requested_profile
+    if not requested_profile:
+        return []
     searchable = " ".join(
         string_list(record.get(field)) if isinstance(record.get(field), list)
         else str(record.get(field) or "")
@@ -229,33 +272,19 @@ def identity_matches(record: dict[str, Any], query: str) -> list[str]:
     )
     searchable_key = _identity_key(searchable)
     matches = []
-    query_compact = query_key.replace(" ", "")
     searchable_compact = searchable_key.replace(" ", "")
-    for canonical, aliases in identity_aliases().items():
-        if canonical in RETRIEVAL_STOPWORDS or len(canonical) < 3:
-            continue
-        variants = {canonical, *aliases}
-        requested = [
-            variant for variant in variants
-            if variant and (variant in query_key or variant.replace(" ", "") in query_compact)
-        ]
-        found = [
-            variant for variant in variants
-            if variant and (variant in searchable_key or variant.replace(" ", "") in searchable_compact)
-        ]
-        component_requested = set()
-        component_found = set()
-        query_component_terms = meaningful_tokens(query)
-        searchable_component_terms = meaningful_tokens(searchable)
-        for variant in variants:
-            spaced_variant = re.sub(r"([a-z])([A-Z])", r"\1 \2", variant)
-            parts = meaningful_tokens(spaced_variant)
-            component_requested.update(query_component_terms.intersection(parts))
-            component_found.update(searchable_component_terms.intersection(parts))
-            compact_variant = variant.replace(" ", "")
-            component_requested.update(term for term in query_component_terms if len(term) >= 4 and term in compact_variant)
-            component_found.update(term for term in searchable_component_terms if len(term) >= 4 and term in compact_variant)
-        if (requested and found) or (len(component_requested) >= 2 and component_found):
+    searchable_component_terms = None
+    for canonical, variants, exact_requested, requested_components in requested_profile:
+        found = exact_requested and any(
+            variant and (variant in searchable_key or variant.replace(" ", "") in searchable_compact)
+            for variant in variants
+        )
+        component_found = False
+        if requested_components:
+            if searchable_component_terms is None:
+                searchable_component_terms = meaningful_tokens(searchable)
+            component_found = bool(searchable_component_terms.intersection(requested_components))
+        if found or component_found:
             matches.append(canonical)
     return sorted(set(matches))
 
@@ -716,6 +745,7 @@ def retrieve_evidence(arguments: dict[str, Any]) -> dict[str, Any]:
         "query_chars": len(original_query),
         "retrieval_query_chars": len(query),
         "query_expanded": query != original_query,
+        "state_content_scan": is_project_state_query(original_query),
         "semantic_context": {
             key: semantic_context.get(key)
             for key in ("intent", "needs_personal_history", "personal_context", "reasoning_complexity", "ambiguity", "confidence")
@@ -732,7 +762,11 @@ def retrieve_evidence(arguments: dict[str, Any]) -> dict[str, Any]:
     content_lexical_matches: dict[str, set[str]] = {}
     global PROCESSED_CONTENT_TERM_FREQUENCY
     content_term_document_frequency = PROCESSED_CONTENT_TERM_FREQUENCY or {}
-    content_scan_required = is_project_state_query(query)
+    # Catalogue-derived subject hints can contain words such as "current",
+    # "decision", or "status". They help disambiguate a search, but must not
+    # turn an ordinary conversational lookup into a full-corpus project-state
+    # scan. Only the user's original request authorizes that expensive pass.
+    content_scan_required = bool(telemetry["state_content_scan"])
     for record in records:
         document_id = str(record.get("document_id"))
         alias_profile = identity_matches(record, query)
@@ -761,7 +795,10 @@ def retrieve_evidence(arguments: dict[str, Any]) -> dict[str, Any]:
     records_by_id = {record.get("document_id"): record for record in records}
     lexical_ids = {
         record.get("document_id")
-        for score, record in ranked_records[: max(limit * 24, 128)]
+        # The top few dozen catalogue matches give the passage scorer enough
+        # breadth. Scanning every chunk in 128 full documents made a five-passage
+        # retrieval spend tens of seconds scoring thousands of chunks.
+        for score, record in ranked_records[: max(limit * 4, 24)]
         if score > 0
     }
     content_ranked = sorted(
@@ -813,7 +850,7 @@ def retrieve_evidence(arguments: dict[str, Any]) -> dict[str, Any]:
                     seen_semantic_documents.add(document_id)
                 if len(semantic_ranked_documents) >= 50:
                     break
-            for semantic, entry in scored[: max(limit * 16, 64)]:
+            for semantic, entry in scored[: max(limit * 8, 40)]:
                 if semantic > 0:
                     semantic_by_chunk[str(entry.get("chunk_id"))] = semantic
         except (RuntimeError, ValueError) as exc:
@@ -828,6 +865,7 @@ def retrieve_evidence(arguments: dict[str, Any]) -> dict[str, Any]:
         )
         if isinstance(entry, dict)
     }
+    telemetry["candidate_document_count"] = len(candidate_ids)
     candidates = []
     scoring_started = time.perf_counter()
     query_terms = meaningful_tokens(query)
@@ -863,30 +901,51 @@ def retrieve_evidence(arguments: dict[str, Any]) -> dict[str, Any]:
                 continue
         if not content:
             continue
-        for index_number, chunk_data in enumerate(markdown_chunks(content)):
+        document_chunks = markdown_chunks(content)
+        passage_scores = []
+        for index_number, chunk_data in enumerate(document_chunks):
+            chunk_id = f"{record.get('document_id')}#chunk-{index_number}"
+            semantic = semantic_by_chunk.get(chunk_id, 0.0)
+            passage_score = retrieval_passage_score(chunk_data["heading"] + "\n" + chunk_data["content"], query)
+            passage_scores.append((passage_score + (10.0 * semantic), index_number, chunk_data, passage_score))
+        if content_scan_required:
+            selected_chunks = passage_scores
+        else:
+            # Preserve every semantic hit and the strongest lexical passages,
+            # then run the expensive evidence/quality checks only on that
+            # bounded set. Large imported conversation notes can contain
+            # thousands of chunks in one document.
+            best_lexical = sorted(passage_scores, key=lambda item: (-item[0], item[1]))[:max(limit * 4, 24)]
+            selected_indices = {item[1] for item in best_lexical}
+            selected_indices.update(
+                index_number for index_number, chunk_data in enumerate(document_chunks)
+                if f"{record.get('document_id')}#chunk-{index_number}" in semantic_by_chunk
+            )
+            selected_chunks = [item for item in passage_scores if item[1] in selected_indices]
+
+        date_signal = metadata_score(record, query)
+        graph = max(graph_score(record, query), date_signal)
+        title_text = " ".join([
+            str(record.get("page_title") or ""),
+            str(record.get("source_name") or ""),
+            str(record.get("processed_path") or ""),
+        ])
+        title_terms = meaningful_tokens(title_text)
+        title_matches = query_terms.intersection(title_terms)
+        title_coverage = len(title_matches) / max(1, len(query_terms))
+        title_anchor_score = min(1.0, float(len(title_matches)))
+        title_state_signal = min(1.0, len(title_terms.intersection(STATE_EVIDENCE_TERMS)) / 1.0)
+        authoritative_title_signal = min(1.0, len(title_terms.intersection(AUTHORITATIVE_TITLE_TERMS)) / 1.0)
+        state_query = content_scan_required
+
+        for _, index_number, chunk_data, passage_score in selected_chunks:
             heading = chunk_data["heading"]
             chunk = chunk_data["content"]
             chunk_id = f"{record.get('document_id')}#chunk-{index_number}"
-            passage_score = retrieval_passage_score(heading + "\n" + chunk, query)
             passage_anchor = min(1.0, passage_score / 10.0)
             semantic = semantic_by_chunk.get(chunk_id, 0.0)
-            graph = graph_score(record, query)
-            date_signal = metadata_score(record, query)
-            graph = max(graph, date_signal)
-            title_text = " ".join([
-                str(record.get("page_title") or ""),
-                str(record.get("source_name") or ""),
-                str(record.get("processed_path") or ""),
-            ])
-            title_terms = meaningful_tokens(title_text)
-            title_matches = query_terms.intersection(title_terms)
-            title_coverage = len(title_matches) / max(1, len(query_terms))
-            title_anchor_score = min(1.0, float(len(title_matches)))
-            state_query = is_project_state_query(query)
             state_terms = meaningful_tokens(" ".join([heading, chunk]))
             state_signal = min(1.0, len(state_terms.intersection(STATE_EVIDENCE_TERMS)) / 2.0)
-            title_state_signal = min(1.0, len(title_terms.intersection(STATE_EVIDENCE_TERMS)) / 1.0)
-            authoritative_title_signal = min(1.0, len(title_terms.intersection(AUTHORITATIVE_TITLE_TERMS)) / 1.0)
             state_signal = max(state_signal, title_state_signal if state_query else 0.0)
             lexical = (
                 document_score

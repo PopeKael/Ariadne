@@ -2,18 +2,39 @@
 
 ## Purpose
 
-`packages/n8n-nodes-ariadne-discord` reuses n8n's encrypted
-`discordWebhookApi` credentials for News Service card delivery. It uses the
-existing Components V2 payload and delivery ledger; it does not introduce a
-bot token, webhook URL field, destination registry, or second delivery history.
+`packages/n8n-nodes-ariadne-discord` provides the dynamic Following registry
+reader and Discord sender used by the Synology collector. It reads
+`ARIADNE_FOLLOWING_CONFIG_PATH`, defaulting to
+`/home/node/.n8n-files/following/following-config.json`.
 
-The node checks that the candidate's `state_json.destination` matches its
-configured destination, posts the prepared payload unchanged with
-`wait=true&with_components=true`, and returns the message ID and timestamp in
-the fields consumed by `Build Delivery Receipt`. The transport strips raw
-responses and replaces request exceptions with a generic uncertain-outcome
-error. The workflow's existing inflight/receipt/deduplication rules remain the
-retry authority.
+Ariadne maintains sources, destinations, and the webhook credential references
+in its local database and Windows Credential Manager. When Following changes,
+Ariadne atomically syncs the current registry and webhook map to
+`V:\ariadne-news-backend\following-config\following-config.json`. The n8n
+Compose project bind-mounts this directory read-only. The file contains private
+webhook URLs, so keep the Synology share ACL restricted. Never commit it, export
+it, or include its values in execution logs or diagnostic output.
+
+The node supports three operations:
+
+- **Read Following Registry** returns only source and destination metadata.
+- **Send Card** reads the candidate's destination and sends its existing
+  Components V2 payload. Each input item is handled independently, so one
+  destination failure does not stop later candidates.
+- **Inspect Webhook Destination** makes a GET request and returns safe Discord
+  destination metadata without posting a message.
+
+The node never includes webhook URLs in workflow output. File read errors expose
+only a safe operating-system error code such as `ENOENT` or `EACCES`. Network
+errors remain uncertain outcomes and must be reconciled through the existing
+delivery ledger before retrying.
+
+The workflow retains its existing activation checkpoint, publication table,
+delivery keys, receipt history, and n8n encrypted credential rows. The dynamic
+sender uses the shared private webhook map; it does not require a Switch rule,
+static destination allowlist, or new n8n credential whenever Ariadne adds a
+destination. The existing n8n database and encryption configuration must stay
+together during any Compose update.
 
 ## Build and test
 
@@ -26,55 +47,37 @@ npm test
 npm pack --pack-destination "D:\Downloads\N8N Automations\artifacts"
 ```
 
-The package requires the n8n instance's existing `n8n-workflow` runtime as a
-peer. `discordWebhookApi` is supplied by n8n and is not bundled. The `n8n.nodes`
-manifest path must match the compiler output at
+The package requires n8n's existing `n8n-workflow` runtime as a peer. The
+`n8n.nodes` manifest path must match the emitted file at
 `dist/AriadneDiscordWebhook/AriadneDiscordWebhook.node.js`.
 
 ## Synology installation
 
 The existing n8n project bind-mounts `/volume1/docker/n8n/data` to
-`/home/node/.n8n`. Install package contents under
+`/home/node/.n8n` and the Following config folder to
+`/home/node/.n8n-files/following` as read-only. Install the package under
 `/volume1/docker/n8n/data/nodes/node_modules/n8n-nodes-ariadne-discord`, then
-restart the existing `n8n` project from Synology Container Manager. The Windows
-SMB mapping `V:` exposes `/volume1/docker`; copying to the bind mount does not
-require SSH.
+recreate/restart the existing **n8n** Compose project. Do not run a second n8n
+instance against its SQLite database.
 
-Verify the node JavaScript file exists and the manifest points to that emitted
-path before restarting. Then verify `/healthz` returns `{"status":"ok"}` and
-search for **Ariadne Discord Webhook** in the n8n node picker.
+Before restarting, verify the package manifest and emitted node file are
+present on the existing data mount. After restart, verify `/healthz`, confirm
+that the node loads, and execute **Read Following Registry** in production
+mode. It must return the configured source and destination counts without any
+webhook values. Confirm the schedule is one minute and that the round-robin
+cursor advances by one enabled source per run.
 
-The Container Manager terminal can run the normal package installation when it
-can attach to the container:
+## Recovering an unsent delivery
 
-```sh
-npm install /home/node/.n8n/nodes/n8n-nodes-ariadne-discord-1.0.0.tgz --prefix /home/node/.n8n/nodes
-```
-
-If its terminal cannot attach, extract the same archive into the package
-directory through the verified SMB mapping, preserving its contents and
-manifest. Restart only the existing `n8n` project from Container Manager.
-
-Keep the existing delivery branch gated while installing. Use each saved
-`Discord Webhook` credential's **Inspect Webhook Destination** operation to map
-its returned `channel_id` to the source registry's three configured
-destinations. Then replace the failed bot sender with three destination-
-specific node instances, each bound to an existing `discordWebhookApi`
-credential. Keep the existing production guard, `Mark Delivery Inflight`,
-`Build Delivery Receipt`, `Persist Delivery Receipt`, and activation checkpoint
-unchanged. Do not export credential values or place webhook URLs in node
-parameters.
-
-Before opening the production delivery guard, verify one eligible new card
-reaches its assigned channel, record the returned Discord message ID in the
-existing delivery ledger, and rerun synchronization to confirm the sent key is
-skipped. Then verify a non-dry-run Ariadne synchronization shows the newest two
-cards per source, newest first.
+Do not retry an `inflight` entry based on age alone. Inspect the corresponding
+execution first. If it failed before any Discord sender node ran, preserve the
+row and mark its existing receipt `failed`; the workflow will retry it with the
+next attempt number. If a sender ran or the transport outcome is uncertain,
+reconcile against Discord before changing the ledger.
 
 ## Local test coverage
 
-The six tests verify URL validation, Components V2 request options and payload,
-safe webhook inspection, fail-closed destination matching, and secret-free
-transport failures. They use a stub request helper and do not constitute a
-live Discord delivery test. The emitted node path is checked separately during
-installation.
+The package tests validate URL parsing, registry filtering, Components V2
+payloads, per-item failure isolation, safe inspection output, and safe file
+read-error reporting. They use a stub request helper; they are not evidence of
+live Synology collection or Discord delivery.

@@ -59,7 +59,7 @@ def test_export_keeps_schedule_and_active_table_schema():
     assert "webhookUri" not in exported
     trigger = node("Schedule Trigger")
     assert trigger["parameters"]["rule"]["interval"] == [
-        {"field": "minutes", "minutesInterval": 15}
+        {"field": "minutes", "minutesInterval": 1}
     ]
     upsert = node("Upsert row(s)")["parameters"]["columns"]
     assert upsert["mappingMode"] == "defineBelow"
@@ -68,34 +68,30 @@ def test_export_keeps_schedule_and_active_table_schema():
     assert node("Persist Publication Deduplication")
     assert node("Prune Retired Publications")["parameters"]["operation"] == "deleteRows"
     assert "Post Discord Card" not in {item["name"] for item in workflow()["nodes"]}
-    switch = node("Switch")
-    assert switch["typeVersion"] == 3.4
-    rules = switch["parameters"]["rules"]["values"]
-    assert [rule["conditions"]["conditions"][0]["rightValue"] for rule in rules] == [
-        "ai_noise", "thailand_news", "news_3cf8b10043ab9e794da82060",
-        "news_d997167fc9cb243735d0fcc1",
-    ]
-    assert all(rule["conditions"]["conditions"][0]["leftValue"] == "={{$json.destination}}" for rule in rules)
-    assert all(rule["conditions"]["options"]["version"] == 3 for rule in rules)
+    assert "Switch" not in {item["name"] for item in workflow()["nodes"]}
+    assert "Code in JavaScript4" not in {item["name"] for item in workflow()["nodes"]}
     connections = workflow()["connections"]
-    assert connections["Mark Delivery Inflight"]["main"][0][0]["node"] == "Code in JavaScript4"
-    extractor = node("Code in JavaScript4")["parameters"]["jsCode"]
-    assert "JSON.parse(json.state_json)" in extractor
-    assert "json: { ...json, destination }" in extractor
-    assert "news_d997167fc9cb243735d0fcc1" in extractor
-    assert connections["Code in JavaScript4"]["main"][0][0]["node"] == "Switch"
-    for name, credential in (
-        ("Ariadne Discord Webhook", "Discord Webhook account 3"),
-        ("Ariadne Discord Webhook1", "Discord Webhook account 2"),
-        ("Ariadne Discord Webhook2", "Discord Webhook account 4"),
-        ("Ariadne Discord Webhook Videos to Watch", "Discord Webhook account 5"),
-    ):
-        sender = node(name)
-        assert sender["type"] == "n8n-nodes-ariadne-discord.ariadneDiscordWebhook"
-        assert sender["credentials"]["discordWebhookApi"]["name"] == credential
-        assert "id" not in sender["credentials"]["discordWebhookApi"]
-        assert connections[name]["main"][0][0]["node"] == "Build Delivery Receipt"
-    assert connections["Switch"]["main"][3][0]["node"] == "Ariadne Discord Webhook Videos to Watch"
+    load_registry = node("Load Following Registry")
+    assert load_registry["parameters"]["operation"] == "readRegistry"
+    assert connections["Persist Stage 4 Activation"]["main"][0][0]["node"] == "Load Following Registry"
+    assert connections["Load Following Registry"]["main"][0][0]["node"] == "Merge Registry and Round Robin State"
+    assert connections["Get row(s)"]["main"][0][0]["node"] == "Merge Registry and Round Robin State"
+    assert connections["Merge Registry and Round Robin State"]["main"][0][0]["node"] == "Code in JavaScript3"
+    selector = node("Code in JavaScript3")["parameters"]["jsCode"]
+    assert "last_source_id" in selector and "$('Load Following Registry')" in selector
+    assert "$('Get row(s)')" in selector
+    assert connections["Code in JavaScript3"]["main"][0][0]["node"] == "Persist Round Robin Cursor"
+    cursor = node("Persist Round Robin Cursor")["parameters"]
+    assert cursor["operation"] == "upsert"
+    assert cursor["dataTableId"]["value"] == "1pwK3p2P9Gdqo1Ek"
+    assert cursor["columns"]["value"]["source_id"] == "__round_robin__"
+    assert connections["Persist Round Robin Cursor"]["main"][0][0]["node"] == "Code in JavaScript"
+    sender = node("Ariadne Discord Webhook")
+    assert sender["type"] == "n8n-nodes-ariadne-discord.ariadneDiscordWebhook"
+    assert sender["parameters"]["operation"] == "send"
+    assert "credentials" not in sender
+    assert connections["Mark Delivery Inflight"]["main"][0][0]["node"] == "Ariadne Discord Webhook"
+    assert connections["Ariadne Discord Webhook"]["main"][0][0]["node"] == "Build Delivery Receipt"
     assert connections["Build Delivery Receipt"]["main"][0][0]["node"] == "Persist Delivery Receipt"
     assert node("RSS Read")["retryOnFail"] is True
     assert node("RSS Read")["maxTries"] == 2
@@ -119,15 +115,40 @@ def test_export_keeps_schedule_and_active_table_schema():
     sync_header = node("HTTP Request1")["parameters"]["headerParameters"]["parameters"][0]
     assert sync_header["name"] == "X-Ariadne-Dry-Run"
     assert sync_header["value"] == "=  {{$execution.mode !== 'production' ? 'true' : 'false'}}"
+    assert node("HTTP Request1")["onError"] == "continueRegularOutput"
 
 
-def test_route_validator_accepts_videos_to_watch_destination():
-    code = node("Code in JavaScript4")["parameters"]["jsCode"]
-    state = {"destination": "news_d997167fc9cb243735d0fcc1"}
-    result = run_node_js("Code in JavaScript4", code, {
-        "input": [{"json": {"state_json": json.dumps(state)}}],
-    })
-    assert result[0]["json"]["destination"] == state["destination"]
+def test_round_robin_uses_live_config_and_persists_by_last_source_id():
+    code = node("Code in JavaScript3")["parameters"]["jsCode"]
+    sources = [
+        {"id": "UC" + letter * 22, "name": letter, "destination": "news", "enabled": True,
+         "video_id": "Previous001", "published_at": "2026-11-01T00:00:00Z",
+         "discord_channel_id": "123456789012345678"}
+        for letter in "ABC"
+    ]
+    sources.append({**sources[2], "id": "UC" + "D" * 22, "enabled": False})
+    registry = {"version": 1, "stage3_activated_at": "2026-11-01T00:00:00Z", "sources": sources}
+    harness = r"""
+const vm=require('node:vm');const f=JSON.parse(process.argv[1]);
+const refs={
+ 'Load Following Registry':{first:()=>({json:f.registry})},
+ 'Get row(s)':{all:()=>f.rows.map(json=>({json}))}
+};const $=name=>refs[name];
+const result=vm.runInNewContext('(function(){'+f.code+'\n})()',{$,Date,Map,String,Number,Array});
+process.stdout.write(JSON.stringify(result));
+"""
+    rows = [{"source_id": "__registry__", "state_json": "{}"},
+            {"source_id": "__round_robin__", "state_json": json.dumps({"last_source_id": sources[0]["id"]})}]
+    result = subprocess.run(
+        [shutil.which("node"), "-e", harness, json.dumps({"code": code, "registry": registry, "rows": rows})],
+        check=True, capture_output=True, text=True, timeout=10,
+    )
+    selected = json.loads(result.stdout)[0]["json"]
+    assert selected["source_id"] == sources[1]["id"]
+    state = json.loads(selected["rr_state_json"])
+    assert state["last_source_id"] == sources[1]["id"]
+    assert state["next_index"] == 2
+    assert selected["stage3_activated_at"] == registry["stage3_activated_at"]
 
 
 def test_candidate_gate_excludes_activation_history_disabled_and_prior_delivery():
@@ -295,7 +316,7 @@ def test_receipt_retries_only_known_preflight_failures():
                  "discord_channel_id": "123456789012345678", "payload": {"components": []},
                  "attempt": 1, "started_at": "2027-01-16T00:00:00Z"}
     preflight = run_node_js("Build Delivery Receipt", code, {"candidate": candidate,
-        "output": {"error": 'The value in the "JSON Body" field is not valid JSON'}})
+        "output": {"preSendFailure": True, "error": "Destination credential is unavailable or invalid"}})
     assert json.loads(preflight["json"]["state_json"])["status"] == "failed"
     ambiguous = run_node_js("Build Delivery Receipt", code, {"candidate": candidate,
         "output": {"error": {"message": "socket timed out"}}})
@@ -470,32 +491,7 @@ process.stdout.write(JSON.stringify(result));
     assert set(state["video_ids"]) == {row["video_id"] for row in rows}
 
 
-def test_cached_registry_fallback_works_without_ariadne_and_exports_sorted_cards():
-    fallback_code = node("Code in JavaScript3")["parameters"]["jsCode"]
-    snapshot = {
-        "version": 1,
-        "stage3_activated_at": "2025-01-01T00:00:00Z",
-        "sources": [
-            {"id": "UC" + "A" * 22, "enabled": True, "video_id": "NewestVid01",
-             "published_at": "2025-01-03T00:00:00Z", "destination": "news", "discord_channel_id": "123456789012345678"},
-            {"id": "UC" + "B" * 22, "enabled": False, "video_id": "Disabled001",
-             "published_at": "2025-01-03T00:00:00Z", "destination": "news", "discord_channel_id": "123456789012345678"},
-        ],
-    }
-    harness = r"""
-const vm=require('node:vm');const f=JSON.parse(process.argv[1]);
-const $input={all:()=>[{json:{source_id:'__registry__',state_json:JSON.stringify(f.snapshot)}}]};
-const result=vm.runInNewContext('(function(){'+f.code+'\n})()',{$input,Date,String,Array});
-process.stdout.write(JSON.stringify(result));
-"""
-    result = subprocess.run([shutil.which("node"), "-e", harness,
-        json.dumps({"code": fallback_code, "snapshot": snapshot})], check=True,
-        capture_output=True, text=True, timeout=10)
-    sources = json.loads(result.stdout)
-    assert len(sources) == 1
-    assert sources[0]["json"]["source_id"] == snapshot["sources"][0]["id"]
-    assert sources[0]["json"]["discord_channel_id"] == "123456789012345678"
-
+def test_sorted_publication_window_and_delivery_history_are_preserved():
     sort_code = node("Code in JavaScript2")["parameters"]["jsCode"]
     feed = [
         {"source_id": "UC" + "A" * 22, "video_id": "RegularVid1", "title": "Regular", "published_at": "2025-01-02T00:00:00Z"},

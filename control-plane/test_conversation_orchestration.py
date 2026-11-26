@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 from ariadne_config import DEFAULT_STORAGE, save_configuration, configuration_snapshot
-from conversation_orchestration import normalize_intensity, personality_mode, validate_focus, generation_messages
+from conversation_orchestration import assemble_turn, normalize_intensity, personality_mode, validate_focus, generation_messages
 
 
 class OrchestrationTests(unittest.TestCase):
@@ -29,6 +29,29 @@ class OrchestrationTests(unittest.TestCase):
         for query, plan, expected in [("Hello", {}, "normal"), ("Explain", {"intent": "system_diagnostics"}, "diagnostics"), ("Brainstorm ideas", {}, "creative"), ("TLDR", {}, "factual")]:
             self.assertEqual(personality_mode(query, plan), expected)
         self.assertEqual(personality_mode("Explain", {}, True), "factual")
+
+    def test_ordinary_conversation_keeps_harness_names_internal(self):
+        job = assemble_turn({}, "Let's think this through.", {}, "test-turn")
+        messages = generation_messages(
+            [{"role": "system", "content": "Identity"}, {"role": "user", "content": "Evidence"}],
+            None, "Let's think this through.", "normal", 60,
+            job,
+        )
+        self.assertIn("CONVERSATIONAL FOUNDATION", messages[0]["content"])
+        self.assertIn("compare the correction with your immediately preceding answer", messages[0]["content"])
+        self.assertIn("do not attribute a claim to yourself that is not there", messages[0]["content"])
+        self.assertIn("distinguish learned model knowledge from material retrieved or attached on this turn", messages[0]["content"])
+        self.assertIn("authoritative current-turn source state overrides earlier assistant claims", messages[0]["content"])
+
+    def test_conversational_foundation_applies_without_a_structured_task(self):
+        messages = generation_messages(
+            [{"role": "system", "content": "Identity"}, {"role": "user", "content": "Hello."}],
+            None, "Hello.", "normal", 60,
+        )
+        self.assertIn("CONVERSATIONAL FOUNDATION", messages[0]["content"])
+        self.assertIn("Never fill gaps about a named place", messages[0]["content"])
+        self.assertIn("Do not invent a training cutoff", messages[0]["content"])
+        self.assertNotIn("Response objective:", messages[0]["content"])
 
     def test_rendered_selection_and_untrusted_focus(self):
         record = {"messages": [{"role": "assistant", "state": "complete", "turn_id": "one", "content": "A **clear** answer."}]}

@@ -82,6 +82,27 @@ ssh -t -o BatchMode=no -o PubkeyAuthentication=no -o PreferredAuthentications=pa
 Enter the NAS password in the terminal. On success, the prompt must be the
 NAS shell. Windows sudo is unrelated and must not be enabled for this task.
 
+### Codex integrated PowerShell on 2026-11-15
+
+The integrated terminal used `C:\Program Files (x86)\PowerShell\7\pwsh.exe`
+(32-bit PowerShell). In that process, `ssh` is not on `PATH`, and
+`%WINDIR%\System32\OpenSSH\ssh.exe` is redirected to the 32-bit system
+directory where it is absent. The verified client path is
+`%WINDIR%\Sysnative\OpenSSH\ssh.exe`; OpenSSH 9.5p2 ran there, and TCP port 22
+to KStore was reachable. Use this password-only command in that terminal:
+
+```powershell
+& "$env:WINDIR\Sysnative\OpenSSH\ssh.exe" -t -o BatchMode=no -o PubkeyAuthentication=no -o PreferredAuthentications=password Wazza@192.168.1.200
+```
+
+The normal Codex agent shell is a separate 64-bit sandbox process. It reported
+the same Windows account name, but could not see the user's `V:` mapping or
+read the configured SSH private key. An approved elevated read-only check did
+see `V:` mapped to `\\kstore\docker`. Do not use a missing `V:` drive in the
+normal agent sandbox as evidence that the user's session cannot access it.
+`Sysnative` is a 32-bit-process alias; use the ordinary `System32` path from
+64-bit PowerShell.
+
 ## Prepared Signal update
 
 This command changes the existing Signal deployment, so use only when its

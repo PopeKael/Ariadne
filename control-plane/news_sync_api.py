@@ -180,7 +180,13 @@ def handle_get(handler, path, db_path):
         # Give newly enabled channels the existing one-time baseline before
         # exposing their checkpoints to n8n, preventing old backlog imports.
         baseline(db_path)
-        _send(handler, {"ok": True, **registry_snapshot(db_path)})
+        try:
+            from news_publication_sync import sync_following_config
+            shared_sync = sync_following_config(db_path)
+        except Exception:
+            shared_sync = {"ok": False, "message": "Synology Following configuration sync is unavailable."}
+        _send(handler, {"ok": True, **registry_snapshot(db_path),
+                       "following_config_sync": shared_sync})
     except (OSError, ValueError):
         _send(handler, {"ok": False, "message": "News Service registry is unavailable."}, 503)
     return True

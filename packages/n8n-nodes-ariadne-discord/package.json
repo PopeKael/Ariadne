@@ -1,7 +1,7 @@
 {
   "name": "n8n-nodes-ariadne-discord",
-  "version": "1.0.0",
-  "description": "Credential-safe Discord Components V2 delivery for Ariadne News Service",
+  "version": "1.1.0",
+  "description": "Config-driven, credential-safe Discord Components V2 delivery for Ariadne News Service",
   "license": "UNLICENSED",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

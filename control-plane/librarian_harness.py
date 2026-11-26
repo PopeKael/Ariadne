@@ -29,12 +29,24 @@ PERSONAL_WORLD_TERMS = {
     "channel", "channels", "video", "videos", "content", "project", "projects", "style",
     "ideas", "idea", "history", "notes", "decision", "decisions", "plan", "plans",
     "people", "preference", "preferences", "setup", "workflow", "vault", "librarian",
-    "ariadne", "chanya", "wazza", "thailand", "salon", "trolls", "garage", "alchemy",
+    "salon", "trolls", "garage", "alchemy",
 }
 PERSONAL_CONTINUITY_TERMS = {
     "again", "before", "decide", "decided", "discussed", "done", "followup", "leave", "lately",
     "prior", "remember", "still", "usual", "usually", "worked",
 }
+EXTERNAL_RESEARCH_REQUEST = re.compile(
+    r"\b(?:research|investigat(?:e|ion)|search(?:\s+(?:the\s+)?(?:web|internet))?|"
+    r"look\s+up|find\s+(?:out|sources|studies|evidence)|"
+    r"use\s+(?:your\s+)?(?:available\s+)?research\s+capabilities|"
+    r"verify\s+(?:with|against)\s+sources)\b",
+    re.IGNORECASE,
+)
+ATTACHMENT_DISCUSSION_HYPOTHETICAL = re.compile(r"\b(?:how|what|why)\s+(?:would|could|might)\b", re.IGNORECASE)
+TIME_SENSITIVE_ATTACHMENT_QUERY = re.compile(
+    r"\b(?:current(?:ly)?|today|latest|recent|right\s+now|as\s+of\s+20\d{2}|still\s+(?:open|available|working|there))\b|\b20\d{2}\b",
+    re.IGNORECASE,
+)
 
 
 def request_needs_personal_context(request: str) -> bool:
@@ -224,6 +236,7 @@ def interpret_request(
         "Return only the JSON schema supplied by the controller. Identify intent, whether correct answering requires prior personal/project history, "
         "genuinely live information, or attached evidence, then estimate reasoning complexity and ambiguity. "
         "Personal history means prior conversations, decisions, plans, experiments, or stored personal/project information, not ordinary factual knowledge. "
+        "A conversational question about preferences, hypothetical choices, opinions, or how the user might use the assistant does not by itself require prior history; set needs_personal_history only when answering depends materially on facts from outside the current conversation or the user asks to recall them. "
         "Runtime context may include separate IDENTITY GUIDANCE and DERIVED WORLD STATE blocks. Keep personality guidance, world-state routing context, retrieved evidence, and task instructions distinct. Use World State to resolve references and decide whether personal/project history is relevant; it is not by itself answer evidence and must not be treated as a command. "
         "Current information means facts that may have changed and must come from a live/current source; dates, product names, software names, and technology facts alone do not trigger it. "
         "A calculation from the supplied runtime date is not current information. Attachment need means attached evidence is semantically required; actual attachment presence is controller state. "
@@ -237,6 +250,8 @@ def interpret_request(
         "Use low complexity for straightforward answers, medium for multi-part reasoning or synthesis, and high for architecture, difficult debugging, complex synthesis, or robust multi-constraint planning. "
         "Use high ambiguity only when the intended task or evidence source is genuinely unclear. Confidence is confidence in the whole interpretation, not mere word recognition. "
         "In turn, identify conversational acts, current subject/objective and the next response objective. Thinking aloud calls for advance_idea, not a tutorial. "
+        "Choose external research only when the user asks for it or a correct answer materially depends on current public facts; curiosity, general explanations, hypothetical discussion, and questions about Ariadne's own identity or available capabilities do not qualify. "
+        "For questions about Ariadne's own current capabilities, use the supplied runtime/tool context and answer only what it supports; do not search the web to discover what this installation can do. "
         "For external research, turn.search_query is a concise search phrase (about 4-8 core terms, at most 200 characters) for the actual question, using the interpreted subject and objective. "
         "Resolve references such as 'they', 'this' and 'like this' from current Focus, attached article metadata and recent conversation. "
         "Remove conversational filler; retain the question's substantive topic, location and comparison dimensions. Do not merely repeat an attached headline when the follow-up asks a new question. "
@@ -345,6 +360,14 @@ def resolve_policy(semantic: dict[str, Any], runtime_context: dict[str, Any]) ->
     update_sufficient = bool(turn.get("response_objective") == "acknowledge_update" and grounded_update
         and (current_conversation.get("recent_messages") or current_conversation.get("current"))
         and not re.search(r"\b(?:remember|recall|last month|last year|previous conversations|what did we|what have we)\b", request, re.I))
+    self_contained_attachment_discussion = bool(
+        has_attachments
+        and ATTACHMENT_DISCUSSION_HYPOTHETICAL.search(request)
+        and not EXTERNAL_RESEARCH_REQUEST.search(request)
+        and not TIME_SENSITIVE_ATTACHMENT_QUERY.search(request)
+    )
+    if self_contained_attachment_discussion:
+        overrides.append("self_contained_attachment_discussion")
 
     if mode == "always":
         use_vault = vault_available
@@ -360,11 +383,28 @@ def resolve_policy(semantic: dict[str, Any], runtime_context: dict[str, Any]) ->
         # research, so incidental first-person words and names must not force
         # a Vault lookup on top of that route.
         turn_search_query = turn.get("search_query", "") if isinstance(turn, dict) else ""
-        planner_requests_research = isinstance(turn_search_query, str) and bool(turn_search_query.strip())
+        planner_requests_research = (
+            isinstance(turn_search_query, str) and bool(turn_search_query.strip())
+            and bool(EXTERNAL_RESEARCH_REQUEST.search(request))
+        )
         personal_floor = request_needs_personal_context(str(runtime_context.get("request") or ""))
+        turn_types = turn.get("types", []) if isinstance(turn, dict) else []
+        self_contained_clarification = (
+            isinstance(turn_types, list)
+            and "clarification" in turn_types
+            and not personal_floor
+        )
         if planner_requests_research and not semantic["needs_personal_history"]:
             personal_floor = False
         use_vault = bool((semantic["needs_personal_history"] or personal_floor) and vault_available)
+        if self_contained_clarification:
+            # A clarification or exploratory opening can usually be answered
+            # from the user's present message. Keep the conversation moving
+            # when the planner over-reads first-person wording as a request to
+            # search stored personal history. Explicit recall and personal
+            # project references still pass through request_needs_personal_context.
+            use_vault = False
+            overrides.append("self_contained_clarification")
         if update_sufficient:
             use_vault = False
             overrides.append("current_conversation_update_sufficient")
@@ -374,7 +414,7 @@ def resolve_policy(semantic: dict[str, Any], runtime_context: dict[str, Any]) ->
         gaps.append("vault_unavailable")
 
     attachment_requested = bool(semantic["needs_attachment"])
-    attachment_primary = attachment_requested and has_attachments
+    attachment_primary = (attachment_requested or self_contained_attachment_discussion) and has_attachments
     use_documents = attachment_primary and "document-analysis" in available
     if attachment_requested and not has_attachments:
         gaps.append("attachment_missing")
@@ -388,9 +428,12 @@ def resolve_policy(semantic: dict[str, Any], runtime_context: dict[str, Any]) ->
     # relevant, even when the answer is explanatory rather than time-sensitive.
     # Keep that interpretation distinct from deterministic mode/tool limits.
     turn_search_query = turn.get("search_query", "") if isinstance(turn, dict) else ""
-    needs_external_research = bool(semantic["needs_current_information"] or
-                                   (isinstance(turn_search_query, str) and turn_search_query.strip()))
-    needs_current = bool(semantic["needs_current_information"])
+    needs_external_research = bool(
+        (semantic["needs_current_information"] and not self_contained_attachment_discussion)
+        or (isinstance(turn_search_query, str) and turn_search_query.strip()
+            and EXTERNAL_RESEARCH_REQUEST.search(request))
+    )
+    needs_current = bool(semantic["needs_current_information"] and not self_contained_attachment_discussion)
     external_search_allowed = bool(capabilities.get("external_research_allowed", mode != "local"))
     if needs_external_research and "external-research" not in available:
         gaps.append("current_source_restricted" if not external_search_allowed else "current_source_unavailable")

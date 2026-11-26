@@ -230,6 +230,25 @@ class HomeSourceRoutingTests(unittest.TestCase):
                 self.assertIn(source_text, "\n".join(message["content"] for message in self.mcp.chat_calls[-1]))
         self.assertEqual(interpreted, [original_question, followup_challenge])
 
+    def test_anaphoric_followup_recovers_attachment_evidence_from_same_chat(self):
+        source = {
+            "source_type": "attachment", "document_id": "doc-1", "filename": "AI video patent.md",
+            "title": "AI video patent", "heading": "Patent scope",
+            "content": "The patent describes personalized video prompts based on viewing history and current news.",
+            "citation_text": "Attachment: AI video patent — Patent scope",
+        }
+        documents, sources = server._conversation_attachment_context({"messages": [{
+            "role": "assistant", "state": "complete", "sources": [source],
+        }]})
+        history = [
+            {"role": "user", "content": "Summarize the attached patent."},
+            {"role": "assistant", "content": "It describes a personalized video system."},
+        ]
+        followup = "How would it deal with scientific information and real-world events?"
+        self.assertTrue(server._implicit_article_followup(followup, documents, history))
+        self.assertEqual(documents[0]["filename"], "AI video patent.md")
+        self.assertEqual(sources[0]["content"], source["content"])
+
     def test_php_followup_reports_the_provider_limit_after_retry_is_exhausted(self):
         challenge = (
             "Ariadne, I'm challenging your last response. I didn't ask you to guess. I asked you to investigate how the PHP "
@@ -469,6 +488,46 @@ class HomeSourceRoutingTests(unittest.TestCase):
         self.assertIs(server._referenced_attached_article(
             "Search related information about this article: " + article["metadata"]["title"], [article, other]), article)
 
+    def test_implicit_article_discussion_survives_wrong_research_plan_and_failed_search(self):
+        chat = server.HOME_CHAT_STORE.create()
+        chat_id = chat["chat_id"]
+        server.attach_document(server.DOCUMENT_WORK_ROOT, chat_id, "article.md",
+            "---\ntype: source-article\narticle_cache: hera-news-backend\n"
+            "article_status: ready\narticle_id: article-" + "a" * 28 +
+            "\ntitle: Google patent for synthetic video feeds\n---\n\n"
+            "A patent describes personalised synthetic video feeds. It does not establish safeguards for science reporting.")
+        chat["messages"] = [{"role": "user", "content": "Summarise the article", "turn_id": "previous"},
+                            {"role": "assistant", "content": "The article describes synthetic video feeds.",
+                             "state": "complete", "turn_id": "previous"}]
+        (server.HOME_CHAT_STORE.root / (chat_id + ".json")).write_text(json.dumps(chat), encoding="utf-8")
+        server.home_planner_request = lambda *a, **k: {
+            "plan": {"primary_source": "external", "tools": ["external-research"], "use_vault": False},
+            "semantic": {"needs_attachment": False, "needs_current_information": True,
+                         "needs_personal_history": False, "confidence": .9},
+            "fallback": False, "world_state": {}, "telemetry": {}}
+        self.search.search = lambda *a, **k: {"ok": False, "results": [], "attempts": []}
+        answer = "Synthetic entertainment differs from reporting real discoveries. The article doesn't establish safeguards."
+        def model(messages, **kwargs):
+            self.mcp.chat_calls.append(messages)
+            return answer
+        self.mcp.ollama_chat = model
+        query = ("I'm sure that sort of engineering could satisfy people who are doomscrolling now, "
+                 "but how would it deal with science journals and real-world events? I don't want stuff made up.")
+        result = server.home_chat_payload(query, [], "all", chat_id, [])
+        self.assertEqual(result["answer"], answer)
+        self.assertTrue(result["used_documents"])
+        prompt = self.mcp.chat_calls[-1]
+        self.assertIn("safeguards for science reporting", prompt[-1]["content"])
+        self.assertIn("offer useful, clearly qualified reasoning", prompt[0]["content"])
+        self.assertNotIn("answer the latest question from live evidence first", prompt[0]["content"])
+        self.assertFalse(server._implicit_article_followup("What's the weather in Bangkok and is it raining?",
+            server.list_documents(server.DOCUMENT_WORK_ROOT, chat_id), [{"role": "user", "content": "hello"}]))
+
+    def test_failed_search_message_is_topic_neutral(self):
+        message = server._home_search_failure_message({"attempts": [{"provider_id": "test", "http_status": 200}]})
+        self.assertIn("couldn't verify", message)
+        self.assertNotIn("attack", message)
+
     def test_spoken_insurance_followup_searches_interpreted_task_and_generates_from_evidence(self):
         from search_providers import SearchProviderRegistry, default_search_providers
         from librarian_harness import resolve_policy
@@ -616,7 +675,9 @@ class HomeSourceRoutingTests(unittest.TestCase):
         self.assertEqual(planner_history[-1]["content"], stale)
         self.assertEqual(result["runtime_source_state"]["attachment_chunks_used"], 6)
         self.assertEqual(result["runtime_source_state"]["web_search_result_count"], 0)
-        self.assertEqual(result["answer"], server._NO_CURRENT_LIVE_SOURCES)
+        self.assertIn("SearXNG returned an HTML no-results page", result["answer"])
+        self.assertIn("retried once with a broader query", result["answer"])
+        self.assertNotIn("Article analysis still matters.", result["answer"])
         attempts = result["retrieval"]["live_search"]["attempts"]
         self.assertEqual(len(attempts), 2)
         self.assertEqual([attempt["query_pass"] for attempt in attempts], [1, 2])

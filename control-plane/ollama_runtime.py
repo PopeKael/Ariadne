@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
+from ctypes import wintypes
 from typing import Callable
 
 
@@ -251,6 +252,92 @@ def stop_owned_ollama() -> None:
 atexit.register(stop_owned_ollama)
 
 
+def _windows_named_pipe_exchange(pipe_name: str, request: dict[str, object], *,
+                                timeout: float, max_response_bytes: int = 32 * 1024) -> dict[str, object]:
+    """Exchange one newline-delimited JSON message over a local Windows pipe."""
+    if os.name != "nt":
+        raise RuntimeError("Windows named-pipe IPC is only available on Windows.")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    deadline = time.monotonic() + max(1.0, timeout)
+    invalid_handle = ctypes.c_void_p(-1).value
+    handle = None
+    while handle is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out waiting for the Rust host runtime pipe: {pipe_name}")
+        wait_ms = max(1, min(int(remaining * 1000), 1_000))
+        if not kernel32.WaitNamedPipeW(pipe_name, wait_ms):
+            error = ctypes.get_last_error()
+            if error in {2, 121, 231}:  # not found yet, timed out, or all pipe instances busy
+                continue
+            raise OSError(error, ctypes.FormatError(error), pipe_name)
+        candidate = kernel32.CreateFileW(
+            pipe_name, 0xC0000000, 0, None, 3, 0, None  # GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING
+        )
+        if candidate == invalid_handle or not candidate:
+            error = ctypes.get_last_error()
+            if error in {2, 121, 231}:
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                continue
+            raise OSError(error, ctypes.FormatError(error), pipe_name)
+        handle = candidate
+
+    try:
+        payload = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
+        payload_buffer = ctypes.create_string_buffer(payload)
+        written = wintypes.DWORD()
+        if not kernel32.WriteFile(handle, payload_buffer, len(payload), ctypes.byref(written), None):
+            error = ctypes.get_last_error()
+            raise OSError(error, ctypes.FormatError(error), pipe_name)
+        if written.value != len(payload):
+            raise OSError("The Rust host received only part of a runtime request.")
+
+        response = bytearray()
+        while len(response) <= max_response_bytes:
+            buffer = ctypes.create_string_buffer(4096)
+            read = wintypes.DWORD()
+            if not kernel32.ReadFile(handle, buffer, len(buffer), ctypes.byref(read), None):
+                error = ctypes.get_last_error()
+                if error == 109 and response:  # ERROR_BROKEN_PIPE after a complete response
+                    break
+                raise OSError(error, ctypes.FormatError(error), pipe_name)
+            if read.value == 0:
+                break
+            response.extend(buffer.raw[:read.value])
+            newline = response.find(b"\n")
+            if newline >= 0:
+                response = response[:newline]
+                break
+        if len(response) > max_response_bytes:
+            raise RuntimeError("The Rust host returned an oversized runtime response.")
+        parsed = json.loads(response.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("The Rust host returned a malformed runtime response.")
+        return parsed
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _request_host_ollama(
     endpoint: str,
     store: str,
@@ -261,12 +348,6 @@ def _request_host_ollama(
     if os.name != "nt":
         raise RuntimeError("The Rust Ollama supervisor is only available on Windows.")
     pipe_name = r"\\.\pipe\ariadne-runtime"
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
-    kernel32.WaitNamedPipeW.restype = ctypes.c_int
-    wait_ms = max(1, min(int(timeout * 1000), 60_000))
-    if not kernel32.WaitNamedPipeW(pipe_name, wait_ms):
-        raise RuntimeError("The Rust host runtime supervisor is not accepting requests.")
     request = {
         "v": 1,
         "type": "ensure_ollama",
@@ -275,20 +356,7 @@ def _request_host_ollama(
         "required_models": list(dict.fromkeys(required_models)),
     }
     try:
-        with open(pipe_name, "r+b", buffering=0) as pipe:
-            pipe.write(json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n")
-            response = bytearray()
-            deadline = time.monotonic() + max(1.0, timeout)
-            while time.monotonic() < deadline:
-                byte = pipe.read(1)
-                if not byte:
-                    break
-                if byte == b"\n":
-                    break
-                response.extend(byte)
-                if len(response) > 32 * 1024:
-                    raise RuntimeError("The Rust runtime supervisor returned an oversized response.")
-        payload = json.loads(response.decode("utf-8"))
+        payload = _windows_named_pipe_exchange(pipe_name, request, timeout=timeout)
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"Could not complete Ollama ownership request with the Rust host: {exc}") from exc
     if not isinstance(payload, dict) or payload.get("v") != 1 or not payload.get("ok"):
@@ -319,11 +387,6 @@ def _request_host_model(kind: str, *, endpoint: str, model: str | None = None,
     if os.name != "nt":
         raise RuntimeError("Rust-host GPU admission is only available on Windows.")
     pipe_name = r"\\.\pipe\ariadne-runtime"
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
-    kernel32.WaitNamedPipeW.restype = ctypes.c_int
-    if not kernel32.WaitNamedPipeW(pipe_name, max(1, min(int(timeout * 1000), 60_000))):
-        raise RuntimeError("The Rust host residency custodian is not accepting requests; local inference is blocked.")
     request: dict[str, object] = {"v": 1, "type": kind, "endpoint": endpoint}
     if model is not None:
         request["model"] = model
@@ -348,18 +411,7 @@ def _request_host_model(kind: str, *, endpoint: str, model: str | None = None,
     if owner_pid is not None:
         request["owner_pid"] = int(owner_pid)
     try:
-        with open(pipe_name, "r+b", buffering=0) as pipe:
-            pipe.write(json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n")
-            response = bytearray()
-            deadline = time.monotonic() + max(1.0, timeout)
-            while time.monotonic() < deadline:
-                byte = pipe.read(1)
-                if not byte or byte == b"\n":
-                    break
-                response.extend(byte)
-                if len(response) > 32 * 1024:
-                    raise RuntimeError("The Rust host returned an oversized residency response.")
-        payload = json.loads(response.decode("utf-8"))
+        payload = _windows_named_pipe_exchange(pipe_name, request, timeout=timeout)
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"Rust-host residency request failed; local inference is blocked: {exc}") from exc
     if not isinstance(payload, dict) or payload.get("v") != 1 or not payload.get("ok"):

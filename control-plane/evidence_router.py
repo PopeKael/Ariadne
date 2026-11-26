@@ -14,7 +14,7 @@ from typing import Any
 
 VERIFY_WORDS = frozenset({"check", "verify", "research", "look", "lookup", "find"})
 CURRENT_WORDS = frozenset({
-    "current", "currently", "now", "today", "still", "latest", "recent", "recently",
+    "current", "currently", "today", "still", "latest", "recent", "recently",
     "status", "price", "prices", "version", "versions", "release", "released", "update",
     "updated", "available", "exists", "working", "works", "open", "closed",
 })
@@ -119,18 +119,33 @@ def _remove_known_personal_terms(query: str) -> str:
     return re.sub(pattern, "", query, flags=re.IGNORECASE)
 
 
+def _remove_assistant_invocation(query: str) -> str:
+    """Keep a direct address to Ariadne from being treated as a named subject."""
+    return re.sub(
+        r"^\s*(?:(?:hey|okay|hi|hello)[,!]?\s+)?ariadne\s*[,!:]\s*",
+        "",
+        query,
+        flags=re.IGNORECASE,
+    )
+
+
 def classify_request(query: str, planner_result: dict[str, Any] | None = None) -> dict[str, Any]:
     words = _words(query)
     word_set = set(words)
     planner = planner_result if isinstance(planner_result, dict) else {}
     semantic = planner.get("semantic") if isinstance(planner.get("semantic"), dict) else {}
     plan = planner.get("plan") if isinstance(planner.get("plan"), dict) else {}
-    turn = semantic.get("turn") if isinstance(semantic.get("turn"), dict) else {}
+    policy = planner.get("policy") if isinstance(planner.get("policy"), dict) else {}
+    policy_overrides = policy.get("policy_overrides") if isinstance(policy.get("policy_overrides"), list) else []
+    self_contained_attachment_discussion = "self_contained_attachment_discussion" in policy_overrides
     reasons: list[str] = []
 
     explicit = bool(re.search(r"\b(?:search|browse)\b.*\b(?:web|internet|online)\b|\bweb\s+(?:search|research)\b", query.casefold())) or bool(word_set.intersection(VERIFY_WORDS)) or bool(re.search(r"\blook\s+up\b|\bfind\s+out\b", query.casefold()))
     conversational_greeting = bool(re.search(r"\bhow\s+(are|is)\s+you\b|\bhow'?s\s+it\s+going\b", query.casefold()))
-    current = (bool(word_set.intersection(CURRENT_WORDS)) or bool(re.search(r"\b20\d{2}\b|\bthis\s+(month|week|year)\b", query.casefold()))) and not conversational_greeting
+    current = (
+        bool(word_set.intersection(CURRENT_WORDS))
+        or bool(re.search(r"\b20\d{2}\b|\bthis\s+(month|week|year)\b|\bright\s+now\b", query.casefold()))
+    ) and not conversational_greeting
     asks_when = "when" in word_set and (
         query.strip().endswith("?")
         or bool(re.match(r"\s*(?:when|what\s+date)\b", query, re.IGNORECASE))
@@ -138,22 +153,32 @@ def classify_request(query: str, planner_result: dict[str, Any] | None = None) -
     )
     precise = bool(word_set.intersection(PRECISION_WORDS)) or asks_when
     conflict = bool(word_set.intersection(CONFLICT_WORDS))
-    personal_context = _personal_context_present(query, semantic)
+    subject_query = _remove_assistant_invocation(query)
+    personal_context = _personal_context_present(subject_query, semantic)
+    self_contained_clarification = "self_contained_clarification" in policy_overrides
+    if self_contained_clarification:
+        # Follow the controller's explicit decision to answer from the current
+        # message. Raw planner history flags must not silently re-enable Vault
+        # retrieval in the evidence router.
+        personal_context = False
     planner_requests_research = bool(
         plan.get("primary_source") == "external"
         or "external-research" in (plan.get("tools") if isinstance(plan.get("tools"), list) else [])
-        or (isinstance(turn.get("search_query"), str) and turn["search_query"].strip())
     )
     # A name used to address Ariadne is not evidence that the user wants a
     # personal-history lookup. Respect the planner's public-research reading.
     if planner_requests_research and not bool(semantic.get("needs_personal_history")):
         personal_context = False
     personal_fact_verification = _personal_fact_verification(query, personal_context, explicit)
-    named = _capitalized_name_phrase(_remove_known_personal_terms(query)) if personal_context else _capitalized_name_phrase(query)
+    named_query = subject_query
+    named = (
+        _capitalized_name_phrase(_remove_known_personal_terms(named_query))
+        if personal_context else _capitalized_name_phrase(named_query)
+    )
     if not named:
         meaningful = [word for word in words if len(word) >= 4 and word not in GENERIC_NAMED_WORDS]
         named = len(meaningful) >= 2 and bool(word_set.intersection({"place", "town", "city", "person", "product", "company", "organisation", "organization", "clock", "museum", "station", "building"}))
-    planner_current = bool(semantic.get("needs_current_information"))
+    planner_current = bool(semantic.get("needs_current_information")) and not self_contained_attachment_discussion
     planner_low_confidence = isinstance(semantic.get("confidence"), (int, float)) and float(semantic["confidence"]) < 0.55
     planner_ambiguous = str(semantic.get("ambiguity") or "").casefold() == "high"
     factual = bool(words and words[0] in FACTUAL_STARTERS) and not conversational_greeting
@@ -254,7 +279,10 @@ def decide(
         # for other verification and explicit personal/planner context.
         web_first = mode not in {"local", "never"} and (classification["current_information"] or classification["explicit_verification"])
         plan = planner_result.get("plan", {}) if isinstance(planner_result, dict) else {}
-        planner_memory = bool(semantic.get("needs_personal_history") or (
+        self_contained_clarification = "self_contained_clarification" in (
+            policy.get("policy_overrides") if isinstance(policy.get("policy_overrides"), list) else []
+        )
+        planner_memory = not self_contained_clarification and bool(semantic.get("needs_personal_history") or (
             plan.get("use_vault") and plan.get("primary_source") == "vault"))
         use_vault = vault_available and (personal or planner_memory or (
             mode == "local" and classification["verification_required"]))

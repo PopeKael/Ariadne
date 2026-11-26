@@ -30,6 +30,19 @@ class EvidenceFirstTests(unittest.TestCase):
         self.assertFalse(result.use_vault)
         self.assertFalse(result.external_search)
 
+    def test_direct_assistant_address_is_not_a_named_fact_to_verify(self):
+        query = "Okay, Ariadne, what sort of things can you tell me about yourself? What can you do now?"
+        classification = classify_request(query)
+        self.assertFalse(classification["named_or_obscure"])
+        self.assertFalse(classification["verification_required"])
+        self.assertFalse(classification["personal_context"])
+        decision = decide(query, planner_result={
+            "plan": {"primary_source": "user_message", "tools": []},
+            "semantic": {"needs_personal_history": False, "needs_current_information": False,
+                          "confidence": 0.95},
+        }, vault_mode="all", vault_available=True, search_available=True)
+        self.assertFalse(decision.external_search)
+
     def test_all_sources_uses_web_for_current_information_when_available(self):
         result = decide(
             "Check the latest Bangkok Post coverage of flooding in Thailand.",
@@ -86,6 +99,42 @@ class EvidenceFirstTests(unittest.TestCase):
         self.assertTrue(decision.use_vault)
         self.assertTrue(decision.quiet_personal_context)
         self.assertFalse(decision.external_search)
+
+    def test_controller_self_contained_clarification_stays_out_of_vault(self):
+        query = (
+            "I'm trying to make Ariadne useful for everyday conversations. "
+            "What is hardest, and what would you want to learn about how I use it?"
+        )
+        decision = decide(
+            query,
+            planner_result={
+                "plan": {"use_vault": False, "primary_source": "user_message", "tools": []},
+                "semantic": {"needs_personal_history": True, "needs_current_information": False,
+                             "confidence": 0.95, "turn": {"types": ["clarification"]}},
+                "policy": {"policy_overrides": ["self_contained_clarification"]},
+            },
+            vault_mode="all", vault_available=True, search_available=True,
+        )
+        self.assertFalse(decision.use_vault)
+        self.assertFalse(decision.personal_context)
+        self.assertFalse(decision.quiet_personal_context)
+
+    def test_attachment_discussion_override_suppresses_planner_current_search(self):
+        decision = decide(
+            "How would this system deal with scientific information and physical real-world events?",
+            planner_result={
+                "plan": {"use_vault": False, "primary_source": "attachment", "tools": ["document-analysis"]},
+                "semantic": {"needs_personal_history": False, "needs_current_information": True,
+                             "needs_attachment": False, "confidence": 0.95,
+                             "turn": {"search_query": "verify scientific grounding in generative video systems"}},
+                "policy": {"policy_overrides": ["self_contained_attachment_discussion"]},
+            },
+            vault_mode="all", vault_available=True, search_available=True,
+            attachments_present=True,
+        )
+        self.assertFalse(decision.external_search)
+        self.assertFalse(decision.current_information)
+        self.assertFalse(decision.verification_required)
 
     def test_personal_fact_check_is_vault_gated_without_live_search(self):
         decision = decide(
@@ -236,6 +285,9 @@ class EvidenceFirstTests(unittest.TestCase):
 
     def test_failed_verification_blocks_model_guess(self):
         class EmptyMcp:
+            def __init__(self):
+                self.chat_calls = 0
+
             def identity_system_prefix(self):
                 return "IDENTITY", {"id": "ariadne", "version": "1.1.0", "scope": "user"}
 
@@ -243,7 +295,8 @@ class EvidenceFirstTests(unittest.TestCase):
                 return {"results": [], "candidate_count": 0, "selected_count": 0, "match_count": 0}
 
             def ollama_chat(self, messages, **kwargs):
-                raise AssertionError("The response model must not be called without verification evidence.")
+                self.chat_calls += 1
+                return "I found current sources confirming the Hornsby Water Clock is still operating."
 
         class EmptySearch:
             def route(self):
@@ -259,7 +312,8 @@ class EvidenceFirstTests(unittest.TestCase):
             original_search = server.SEARCH_PROVIDER_REGISTRY
             original_adaptive = server.home_adaptive_context_for_query
             server.HOME_CHAT_STORE = ChatStore(Path(temporary))
-            server._home_mcp = lambda: EmptyMcp()
+            empty_mcp = EmptyMcp()
+            server._home_mcp = lambda: empty_mcp
             server.home_planner_request = lambda *args, **kwargs: {
                 "plan": {"use_vault": False, "tools": [], "needs_current_information": False},
                 "semantic": {"needs_personal_history": False, "needs_current_information": False, "confidence": 0.9},
@@ -277,6 +331,7 @@ class EvidenceFirstTests(unittest.TestCase):
                 server.SEARCH_PROVIDER_REGISTRY = original_search
                 server.home_adaptive_context_for_query = original_adaptive
         self.assertIn("couldn't verify", result["answer"])
+        self.assertEqual(empty_mcp.chat_calls, 1)
         self.assertEqual(result["sources"], [])
 
     def test_casual_personal_context_does_not_trigger_search_or_hard_fallback(self):

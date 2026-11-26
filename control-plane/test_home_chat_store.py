@@ -1,6 +1,7 @@
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -9,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from home_chat_store import ChatStore, isoformat, title_from_document  # noqa: E402
+from home_chat_store import ChatStore, _process_lock, isoformat, title_from_document  # noqa: E402
 
 
 class HomeChatStoreTests(unittest.TestCase):
@@ -21,6 +22,37 @@ class HomeChatStoreTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_process_lock_is_reentrant_and_serializes_threads(self):
+        lock_path = self.vault / "chat-lock"
+        active = 0
+        peak = 0
+        guard = threading.Lock()
+        errors = []
+
+        def work():
+            nonlocal active, peak
+            try:
+                with _process_lock(lock_path):
+                    with _process_lock(lock_path):
+                        with guard:
+                            active += 1
+                            peak = max(peak, active)
+                        time.sleep(0.005)
+                        with guard:
+                            active -= 1
+            except Exception as exc:  # pragma: no cover - asserted below
+                errors.append(exc)
+
+        import time
+        threads = [threading.Thread(target=work) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=3)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(peak, 1)
 
     def test_lab_run_is_durable_idempotent_and_exported_with_exact_source(self):
         chat = self.store.create()

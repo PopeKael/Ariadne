@@ -162,6 +162,58 @@ class LibrarianHarnessTests(unittest.TestCase):
         self.assertEqual(result["plan"]["primary_source"], "vault")
         self.assertIn("personal_context_floor", result["policy_overrides"])
 
+    def test_self_contained_clarification_does_not_wait_for_personal_history(self):
+        request = (
+            "I'm trying to make Ariadne useful for everyday conversations. "
+            "What is hardest, and what would you want to learn about how I use it?"
+        )
+        result = resolve_policy(
+            semantic(needs_personal_history=True, turn={
+                "types": ["clarification"], "search_query": "",
+                "response_objective": "answer", "changes": [],
+            }),
+            context(active_knowledge_source="all", request=request),
+        )
+        self.assertFalse(result["plan"]["use_vault"])
+        self.assertEqual(result["plan"]["primary_source"], "user_message")
+        self.assertIn("self_contained_clarification", result["policy_overrides"])
+
+    def test_recall_in_clarification_still_uses_personal_history(self):
+        result = resolve_policy(
+            semantic(needs_personal_history=True, turn={
+                "types": ["clarification"], "search_query": "",
+                "response_objective": "answer", "changes": [],
+            }),
+            context(active_knowledge_source="all", request="What did we decide about Ariadne last time?"),
+        )
+        self.assertTrue(result["plan"]["use_vault"])
+        self.assertNotIn("self_contained_clarification", result["policy_overrides"])
+
+    def test_hypothetical_attachment_discussion_uses_article_without_unsolicited_search(self):
+        request = (
+            "How would this system deal with scientific information and physical real-world events? "
+            "I don't want made-up material."
+        )
+        result = resolve_policy(
+            semantic(needs_current_information=True, needs_attachment=False, turn={
+                "types": ["clarification"], "search_query": "verify scientific grounding in generative video systems",
+                "response_objective": "answer", "changes": [],
+            }),
+            context(
+                request=request,
+                attachments=[{"filename": "AI video patent.md", "metadata": {"title": "AI video patent"}}],
+                available_tools=[{"tool_id": "document-analysis", "enabled": True},
+                                 {"tool_id": "external-research", "enabled": True}],
+                capabilities={"vault_available": True, "external_research_available": True,
+                              "external_research_allowed": True},
+            ),
+        )
+        self.assertEqual(result["plan"]["primary_source"], "attachment")
+        self.assertIn("document-analysis", result["plan"]["tools"])
+        self.assertNotIn("external-research", result["plan"]["tools"])
+        self.assertFalse(result["plan"]["needs_current_information"])
+        self.assertIn("self_contained_attachment_discussion", result["policy_overrides"])
+
     def test_unavailable_current_capability_does_not_change_semantics(self):
         result = resolve_policy(
             semantic(needs_current_information=True),
@@ -201,6 +253,39 @@ class LibrarianHarnessTests(unittest.TestCase):
         self.assertEqual(result["plan"]["primary_source"], "external")
         self.assertEqual(result["plan"]["tools"], ["external-research"])
         self.assertNotIn("personal_context_floor", result["policy_overrides"])
+
+    def test_planner_query_alone_does_not_start_unsolicited_research(self):
+        value = semantic(needs_current_information=False)
+        value["turn"] = {"search_query": "Ariadne assistant capabilities"}
+        result = resolve_policy(
+            value,
+            context(
+                request="What can you tell me about yourself? What can you do now?",
+                active_knowledge_source="all",
+                available_tools=[{"tool_id": "external-research", "enabled": True}],
+                capabilities={"vault_available": True, "external_research_available": True,
+                    "external_research_allowed": True},
+            ),
+        )
+        self.assertEqual(result["plan"]["primary_source"], "user_message")
+        self.assertEqual(result["plan"]["tools"], [])
+        self.assertNotIn("obtain relevant external research", result["plan"]["tasks"])
+
+    def test_explicit_research_request_routes_interpreted_search_query(self):
+        value = semantic(needs_current_information=False)
+        value["turn"] = {"search_query": "PHP vulnerability exploit attack mechanisms"}
+        result = resolve_policy(
+            value,
+            context(
+                request="Investigate the PHP vulnerabilities and explain the attack mechanisms.",
+                active_knowledge_source="all",
+                available_tools=[{"tool_id": "external-research", "enabled": True}],
+                capabilities={"vault_available": True, "external_research_available": True,
+                    "external_research_allowed": True},
+            ),
+        )
+        self.assertEqual(result["plan"]["primary_source"], "external")
+        self.assertEqual(result["plan"]["tools"], ["external-research"])
 
     def test_exact_php_followup_challenge_keeps_public_research_out_of_vault(self):
         request = (

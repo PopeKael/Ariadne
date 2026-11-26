@@ -1,23 +1,23 @@
-# Ariadne Discord webhook node
+# Ariadne Discord Webhook
 
-This installable n8n node posts the `payload` already prepared in `state_json`
-by the Ariadne News Service workflow. It uses n8n's existing
-`discordWebhookApi` credential and requires the candidate's destination to
-match the node's configured destination.
+This n8n custom node reads Ariadne's synchronized Following configuration and
+sends the Components V2 payload already prepared by the News Service workflow.
+The configured destination is resolved dynamically from the private registry
+file, so adding a destination in Ariadne does not require editing n8n routing
+code.
 
-The sender appends `wait=true&with_components=true`, sends the Components V2
-payload unchanged, and returns only the HTTP status, Discord message metadata,
-and rate-limit headers needed by the existing delivery receipt step. It never
-returns the credential URL or raw HTTP response. Transport errors are replaced
-with a generic uncertain-outcome error so the workflow's existing ledger
-remains the authority for retry decisions.
+The node reads `ARIADNE_FOLLOWING_CONFIG_PATH`, defaulting to
+`/home/node/.n8n-files/following/following-config.json`. The file contains
+webhook URLs and must remain on the ACL-restricted Synology share, mounted
+read-only into the n8n container. It is not stored in this package, workflow
+exports, Git, or execution output.
 
-The **Inspect Webhook Destination** operation makes a GET request using the
-same saved credential and returns only Discord's webhook ID, channel ID, name,
-and type. Use it to map each saved credential to the configured destination;
-it does not post a message.
+Each delivery item is isolated: a failed destination does not stop later
+deliveries. Successful responses contain only the metadata required by the
+existing receipt ledger. Transport errors remain uncertain and should be
+reconciled before retrying.
 
-Build and test:
+Build and verify locally:
 
 ```sh
 npm install
@@ -27,4 +27,4 @@ npm pack
 ```
 
 See [`docs/automation/n8n/ariadne-discord-webhook-node.md`](../../docs/automation/n8n/ariadne-discord-webhook-node.md)
-for the existing Synology deployment procedure and workflow wiring contract.
+for the Compose installation and live verification procedure.
