@@ -109,4 +109,5 @@ def process_trace(enabled):
     run_id = os.environ.get("ARIADNE_STARTUP_RUN_ID", "")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", run_id):
         run_id = None
-    return StartupTrace(run_id=run_id, enabled=enabled)
+    directory = os.environ.get("ARIADNE_STARTUP_DIR", "").strip() or None
+    return StartupTrace(directory=directory, run_id=run_id, enabled=enabled)
