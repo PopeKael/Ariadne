@@ -168,11 +168,16 @@ test('Closed coding workbench reopens from the edge tab and on hover', () => {
     fire(name) { this.handlers[name]?.({}); }
   }
   const elements = Object.fromEntries([
-    '#workbench-toggle', '#workbench-close', '#workbench-reopen',
+    '#workbench-toggle', '#workbench-close', '#workbench-maximize', '#workbench-reopen',
     '#diagnostics-toggle', '#diagnostics-close', '#workbench', '#diagnostics-drawer'
   ].map(selector => [selector, new Button()]));
   elements['#workbench-toggle'].attributes['aria-expanded'] = 'false';
   elements['#diagnostics-toggle'].attributes['aria-expanded'] = 'false';
+  const drawerClasses = new Set();
+  elements['#workbench'].classList = {
+    contains(name) { return drawerClasses.has(name); },
+    toggle(name, force) { if (force) drawerClasses.add(name); else drawerClasses.delete(name); }
+  };
   const classes = new Set();
   const context = vm.createContext({
     document: {body: {classList: {
@@ -191,6 +196,12 @@ test('Closed coding workbench reopens from the edge tab and on hover', () => {
   elements['#workbench-close'].fire('click');
   assert.equal(elements['#workbench'].hidden, true);
   assert.equal(elements['#workbench-reopen'].hidden, false);
+  elements['#workbench-maximize'].fire('click');
+  assert.equal(drawerClasses.has('workbench-maximized'), true);
+  assert.equal(elements['#workbench-maximize'].attributes['aria-label'], 'Restore Workbench');
+  elements['#workbench-maximize'].fire('click');
+  assert.equal(drawerClasses.has('workbench-maximized'), false);
+  assert.equal(elements['#workbench-maximize'].attributes['aria-label'], 'Maximise Workbench');
 });
 
 test('collapsed chat sidebar gives chat-panel a single full-width grid track', () => {

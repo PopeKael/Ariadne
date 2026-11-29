@@ -63,7 +63,10 @@
       const final = snapshot();
       const usable = initial.text.length > 0 || initial.controls.length > 0
         || [...document.querySelectorAll("canvas,svg,input")].some(visible);
-      send("verification", {passed: usable && errors.length === 0, usable,
+      const meaningfulInteraction = actions.length > 0 && actions.some(action => action.changed);
+      if (!actions.length) warnings.push("No visible control could be exercised in the browser preview.");
+      else if (!meaningfulInteraction) warnings.push("The exercised controls produced no visible state change; review the app manually.");
+      send("verification", {passed: usable && errors.length === 0 && meaningfulInteraction, usable,
         initial, final, controls: initial.controls, actions, warnings, errors: [...errors]});
     } catch (error) {
       recordError(error.message || error);

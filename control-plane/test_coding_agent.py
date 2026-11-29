@@ -177,6 +177,20 @@ class CodingAgentTests(unittest.TestCase):
         )
         self.assertEqual(len(missing_read_errors), 1)
 
+    def test_repeated_unrecovered_guard_rejections_are_verification_gaps(self):
+        rejection = "Qwen Code tool rejected: use the absolute workspace path."
+        repeated = [
+            {"name": "read_file", "input": {"file_path": "src/app.js"}, "result": rejection, "is_error": True},
+            {"name": "read_file", "input": {"file_path": "src/app.js"}, "result": rejection, "is_error": True},
+        ]
+        errors = coding_agent._unresolved_tool_rejection_errors(repeated)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("repeated read_file tool rejections", errors[0])
+        self.assertEqual(coding_agent._unresolved_tool_rejection_errors(repeated + [
+            {"name": "read_file", "input": {"file_path": r"C:\\workspace\\src\\app.js"}, "result": "file contents", "is_error": False},
+        ]), [])
+        self.assertEqual(coding_agent._unresolved_tool_rejection_errors([repeated[0]]), [])
+
     def test_expire_sessions_preserves_active_processing_session(self):
         with server.SESSION_LOCK:
             old_sessions = dict(server.SESSIONS)
@@ -814,7 +828,7 @@ class CodingAgentTests(unittest.TestCase):
             )
             self.assertEqual(len(seen_prompts), 2)
             self.assertIn("app.js", seen_prompts[1])
-            self.assertIn("Remaining verification gaps", seen_prompts[1])
+            self.assertIn("Gaps to resolve", seen_prompts[1])
             self.assertTrue(str(seen_runtime_dirs[1]).endswith("pass-2"))
             self.assertEqual(result["child_diagnostics"]["verification_passes"], 2)
             self.assertEqual(result["model_calls"], 6)
@@ -1011,6 +1025,8 @@ class CodingAgentTests(unittest.TestCase):
         for text in (prompt, followup):
             for forbidden in ("puzzles or games", "solvability", "Pause, Restart, Fast-Forward", "wanderer"):
                 self.assertNotIn(forbidden, text)
+        self.assertIn("If a tool is rejected", prompt)
+        self.assertNotIn("under ~350 lines", prompt)
 
     def test_coding_job_ui_renders_live_tests_executions_and_exit_codes(self):
         node = coding_agent._resolve_qwen_node()

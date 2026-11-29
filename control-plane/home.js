@@ -2094,6 +2094,27 @@ function addMessage(role, content, metadata) {
     readButton.title = "Copy this answer to the Windows reader and send Alt+F1";
     readButton.addEventListener("click", () => readAnswer(messageBody, readButton));
     meta.append(readButton);
+    const copyResponseButton = el("button", "read-button", "Copy Response");
+    copyResponseButton.type = "button";
+    copyResponseButton.title = "Copy the complete response as Markdown";
+    copyResponseButton.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(String(content || ""));
+        copyResponseButton.textContent = "Copied";
+        window.setTimeout(() => { copyResponseButton.textContent = "Copy Response"; }, 1600);
+      } catch (_) {
+        const field = el("textarea", "copy-response-fallback");
+        field.value = String(content || "");
+        field.setAttribute("readonly", "");
+        field.style.position = "fixed"; field.style.opacity = "0";
+        document.body.append(field); field.select();
+        const copied = document.execCommand("copy"); field.remove();
+        copyResponseButton.textContent = copied ? "Copied" : "Copy failed";
+        if (!copied) document.querySelector("#ask-status").textContent = "Clipboard access was denied.";
+        window.setTimeout(() => { copyResponseButton.textContent = "Copy Response"; }, 1600);
+      }
+    });
+    meta.append(copyResponseButton);
     if (String(content || "").includes("```") || /!\[[^\]]*\]\([^)]*\)/.test(String(content || ""))) {
       const hasCode = String(content || "").includes("```");
       const workbenchButton = el("button", "read-button", metadata.lab_run_id ? "Open saved code" : hasCode ? "Open code" : "Open in Workbench");
@@ -2720,6 +2741,7 @@ async function initializeChatPage() {
 }
 const workbenchToggle = document.querySelector("#workbench-toggle");
 const workbenchClose = document.querySelector("#workbench-close");
+const workbenchMaximize = document.querySelector("#workbench-maximize");
 const workbenchReopen = document.querySelector("#workbench-reopen");
 const diagnosticsToggle = document.querySelector("#diagnostics-toggle");
 const diagnosticsClose = document.querySelector("#diagnostics-close");
@@ -2822,6 +2844,14 @@ window.setCodingWorkbenchAvailable = available => {
 };
 if (workbenchToggle) workbenchToggle.addEventListener("click", () => setWorkbenchOpen(workbenchToggle.getAttribute("aria-expanded") !== "true"));
 if (workbenchClose) workbenchClose.addEventListener("click", () => setWorkbenchOpen(false));
+if (workbenchMaximize) workbenchMaximize.addEventListener("click", () => {
+  const maximized = !document.querySelector("#workbench")?.classList.contains("workbench-maximized");
+  document.querySelector("#workbench")?.classList.toggle("workbench-maximized", maximized);
+  workbenchMaximize.setAttribute("aria-pressed", String(maximized));
+  workbenchMaximize.setAttribute("aria-label", maximized ? "Restore Workbench" : "Maximise Workbench");
+  workbenchMaximize.title = maximized ? "Restore Workbench" : "Maximise Workbench";
+  workbenchMaximize.textContent = maximized ? "❐" : "□";
+});
 if (workbenchReopen) {
   workbenchReopen.addEventListener("click", () => { setWorkbenchOpen(true); workbenchClose?.focus(); });
   workbenchReopen.addEventListener("mouseenter", () => setWorkbenchOpen(true));
