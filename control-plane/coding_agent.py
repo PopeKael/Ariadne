@@ -249,6 +249,62 @@ def _jsonl_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _qwen_attempt_diagnostics(runtime_dir: Path, stdout: str, stderr: str) -> dict[str, Any]:
+    """Summarize provider and Qwen stream activity without recording prompt or response bodies."""
+    audit = _jsonl_records(runtime_dir / "ollama-api-boundary.jsonl")
+    requests: dict[str, dict[str, Any]] = {}
+    statuses: dict[str, int] = {}
+    for event in audit:
+        request_id = str(event.get("request_id") or "")
+        if event.get("event") == "request":
+            requests[request_id] = {
+                "max_tokens": event.get("max_tokens"),
+                "tool_count": event.get("tool_count"),
+                "message_count": event.get("message_count"),
+            }
+        elif event.get("event") == "response":
+            status = str(event.get("status", "unknown"))
+            statuses[status] = statuses.get(status, 0) + 1
+    retry_events = 0
+    final_events = 0
+    result_errors = 0
+    native_tool_calls = 0
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "system" and event.get("subtype") == "retry":
+            retry_events += 1
+        elif event.get("type") == "assistant":
+            message = event.get("message") if isinstance(event.get("message"), dict) else {}
+            blocks = message.get("content") if isinstance(message.get("content"), list) else []
+            native_tool_calls += sum(1 for block in blocks if isinstance(block, dict) and block.get("type") == "tool_use")
+        elif event.get("type") == "result":
+            final_events += 1
+            result_errors += int(bool(event.get("is_error")))
+    diag = {
+        "ollama_requests": len(requests),
+        "ollama_responses": sum(statuses.values()),
+        "http_status_counts": statuses,
+        "request_shapes": list(requests.values())[:20],
+        "qwen_retry_events": retry_events,
+        "qwen_final_result_events": final_events,
+        "qwen_result_errors": result_errors,
+        "native_tool_calls": native_tool_calls,
+        "empty_response_errors": (stdout + "\n" + stderr).count("Model stream ended with empty response text"),
+    }
+    try:
+        path = runtime_dir / "ariadne-harness-diagnostics.jsonl"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"event": "qwen_attempt_summary", **diag}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return diag
+
+
 def create_context_model_profile(model: str, context_tokens: int, endpoint: str = DEFAULT_ENDPOINT) -> tuple[str, bool]:
     """Create a temporary Ollama model alias when OpenAI wire lacks num_ctx.
 
@@ -961,15 +1017,17 @@ def _build_coding_prompt(
     """Build the primary coding prompt with Windows workspace and verification rules."""
     default_constraints = [
         "Keep all project reads, writes, generated files, and commands inside the assigned workspace.",
-        "Inspect existing files before editing. Make the smallest complete change that satisfies the task.",
-        "Use registered tools directly. If a tool is rejected, read the reason and correct the input; do not repeat the same rejected call.",
-        "Run relevant checks available in this workspace, fix failures, and inspect the final changes.",
+        "Plan the file structure and key design invariants concisely, then implement complete files without placeholders or stubs.",
+        "For multi-file apps or frontend projects, split logic into small focused modules (for example config, state, core logic, and UI/renderer) instead of large monolithic inline scripts.",
+        "Write automated unit/integration/behavioral tests or verification scripts covering all requested functionality, run them, fix any failures, and rerun until passing.",
         "Do not delete unrelated files or access other repositories.",
     ]
+    if has_existing_files:
+        default_constraints.insert(1, "Inspect existing workspace files before editing.")
     task_intro = (
-        "Ariadne coding task. The assigned workspace is empty; implement the request and run relevant checks.\n\n"
+        "Ariadne coding task. The assigned workspace is empty; plan, create the requested files, write and run tests/verification, fix any issues, and verify completion.\n\n"
         if not has_existing_files else
-        "Ariadne coding task. Inspect the assigned workspace, implement the request, and run relevant checks.\n\n"
+        "Ariadne coding task. Inspect the assigned workspace, implement the requested change or fix, run tests/verification, fix any failures, and verify completion.\n\n"
     )
     return (
         task_intro
@@ -977,18 +1035,40 @@ def _build_coding_prompt(
         f"Assigned Windows workspace root: {workspace_path}\n"
         f"Verified Python interpreter: \"{python_path}\"\n"
         f"Verified Node.js runtime: \"{node_path}\"\n"
-        "Qwen Code runs on Windows in this assigned workspace. Keep file operations inside the exact root below; use workspace paths accepted by registered tools. "
-        "For shell commands, omit the working directory or use the exact workspace root. Never use virtual POSIX paths or inline shell code. "
-        "Choose checks that fit this project and the available tools. The Workbench runs its browser preview checks after this coding process finishes, so do not claim browser checks from this tool session. "
-        "After all tool work, emit one concise plain-text summary of changes and checks.\n\n"
-        f"Assigned workspace root: {workspace_path}\nVerified Python: \"{python_path}\"\nVerified Node.js: \"{node_path}\"\n"
-        f"Selected model: {model}; context window: {context_tokens} tokens.\n\n"
+        "Qwen Code is running directly on Windows in this workspace. For file tools (`read_file`, "
+        "`write_file`, `edit`), use an absolute Windows path beginning with this exact root. For "
+        "`run_shell_command`, use relative script paths from this workspace and either omit `directory` "
+        f"or set `directory` to this exact absolute Windows path (`{workspace_path}`) — NEVER pass `\".\"` or a relative `directory`. "
+        "NEVER run `mkdir`, `dir`, `ls`, or `tree` in `run_shell_command` (`write_file` creates subdirectories automatically, and `glob` lists files). "
+        "Allowed verification commands include:\n"
+        f"- `\"{python_path}\" <script.py>` or `\"{python_path}\" -m unittest` / `-m pytest` / `-m py_compile <file.py>`\n"
+        f"- `\"{node_path}\" --check <file.js>` or `\"{node_path}\" <test.js>` or `\"{node_path}\" --test`\n"
+        "Never use virtual POSIX paths such as `/workspace/...`.\n"
+        "Verify core modules incrementally with `node --check` or `python -m py_compile` and headless tests BEFORE wiring large UI/HTML files; "
+        "keep individual files modular and compact (under ~350 lines / ~12 KB each; put CSS in `styles.css` and keep `index.html` concise under ~120 lines); "
+        "when modifying existing files, inspect exact lines with `read_file` and use targeted `edit` rather than rewriting entire large files repeatedly. "
+        "After writing or editing code, run BOTH syntax checks across your code files AND real automated behavioral tests via `run_shell_command` "
+        "using the exact quoted Python/Node paths above (syntax checks like `node --check` or `py_compile` alone are not sufficient when tests are requested; ensure failing assertions exit non-zero). "
+        "Do NOT use inline eval (`python -c`, `node -e`), heredocs (`<<`), `cd`, `npm list`, `head`, `type`, `echo`, `dir`, `ls`, shell redirection (`>`), pipes (`|`, `2>&1`), or `||` in `run_shell_command`; "
+        "use `glob` to list workspace files, `read_file` to inspect files, and use only direct Python/Node script runs, `-m unittest`, `-m pytest`, `-m py_compile`, or `node --check` / `node <test.js>` / `node --test` (chained with `&&` if needed). "
+        "For Node.js automated tests, use Node's built-in `node:test` (`node --test`) and `node:assert/strict` (or ONE unified `node <test.cjs>` / `node <test.mjs>` script that throws / exits non-zero on ANY failure — do NOT scatter multiple ad-hoc test scripts). ZERO external packages (`vitest`, `jest`, `mocha` are NOT installed). Export your actual classes/functions cleanly (`if (typeof module !== 'undefined' && module.exports) { ... }` with a `.cjs` test file calling `require('./app.js')`, OR ES `export` with a `.mjs` test file using `import` — NEVER call `require()` inside a `.mjs` file!). Execute real behavioral assertions against imported/required modules and live instances; NEVER scan source text with `fs.readFileSync` as a substitute for execution. "
+        "For browser HTML/JS apps tested under Node.js: make core logic/state modules headless-capable by guarding ALL `document`, `window`, and `canvas` access inside constructors, init, update, and draw/render methods with `if (typeof document !== 'undefined') { ... }` (never remove live UI/DOM/canvas wiring in the browser); export classes/functions cleanly with `if (typeof module !== 'undefined' && module.exports) { ... }`; never reference `require`, `module`, or `process` unguarded in browser `<script>` files (check `typeof require === 'function'` first). "
+        "For interactive browser apps, also verify via headless Node behavioral tests against your REAL exported modules that initial state is valid, requested controls/state transitions and CSS visibility rules (like `.hidden { display: none; }`) behave as specified, and edge cases/error states are handled properly. "
+        "If your browser JS files use ES modules (`import`/`export`), test them under Node with a `.mjs` test file or dynamic `import()`, or ensure `index.html` and modules agree cleanly and pass both `node --check` and live Node execution tests. "
+        "If any check fails, read the relevant code, fix the bug, and re-run tests until everything passes. "
+        "Inspect the resulting files with `read_file` or `glob`. When done after your final tool result, "
+        "ALWAYS write at least one plain sentence of visible assistant text outside thinking blocks summarizing what passed (thinking-only endings trigger retries).\n\n"
+        f"Selected model: {model}\nQwen Code context window: {context_tokens} tokens.\n\n"
         "Constraints:\n- " + "\n- ".join([
             *default_constraints,
-            "Do not claim an action or check that is absent from tool results.",
+            "Perform actions with the registered Qwen Code tools, not prose or textual pseudo-calls such as [tool_call: ...].",
+            "Use glob, grep_search, read_file, write_file, edit, and run_shell_command.",
+            "Do not report success unless file changes and passing verification command results are present in your tool transcript.",
             *all_constraints,
         ])
     )
+
+
 def _build_verification_followup_prompt(
     task: str,
     *,
@@ -1025,14 +1105,25 @@ def _build_verification_followup_prompt(
         failed_lines.append(f"- `{cmd}`:\n{out or 'failed'}")
     failed_section = ("\nRecent failed checks:\n" + "\n".join(failed_lines) + "\n") if failed_lines else ""
     return (
-        f"Ariadne coding repair pass ({pass_num}/{max_passes}). The previous pass left verification gaps.\n\n"
-        f"Gaps to resolve:\n{gaps_block}\n{failed_section}\n"
-        f"Workspace files:\n{files_block}\n\nOriginal task:\n{task}\n\n"
-        f"Workspace root: {workspace_path}\nPython: \"{python_path}\"\nNode.js: \"{node_path}\"\n"
-        "Inspect the relevant code and the latest tool error. Fix the underlying cause. If a tool was rejected, follow its feedback and change the request; do not repeat the rejected input. "
-        "Use only tools and paths inside this workspace. Run checks that fit this project; if the task asks for tests, run a behavioral test rather than relying only on syntax. "
-        "Do not claim browser-preview checks; Ariadne runs those separately after this process. End with a brief summary of the actual changes and passing checks.\n\n"
-        f"Selected model: {model}; context window: {context_tokens} tokens."
+        f"Ariadne coding verification and repair pass ({pass_num}/{max_passes}). "
+        "The previous coding pass wrote files in the workspace below, but automated verification is incomplete or failed.\n\n"
+        f"Remaining verification gaps to resolve:\n{gaps_block}\n"
+        f"{failed_section}\n"
+        f"Current workspace files:\n{files_block}\n\n"
+        f"Original Task:\n{task}\n\n"
+        f"Assigned Windows workspace root: {workspace_path}\n"
+        f"Verified Python interpreter: \"{python_path}\"\n"
+        f"Verified Node.js runtime: \"{node_path}\"\n"
+        "Instructions for this verification & repair pass:\n"
+        "1. Always invoke native tools (`glob`, `grep_search`, `read_file`, `edit`, `write_file`, `run_shell_command`) directly; NEVER narrate plans or pretend to write files in prose.\n"
+        "2. CONTEXT BUDGET GUARDRAIL (32,768 tokens): DO NOT read multiple large files in parallel on Turn 1! For any file >8,000 chars (especially `index.html`, large source modules, CSS, or `README.md`), use `grep_search` or `read_file` with `offset` and `limit: 120` (start with exports/tail) so prompt tokens stay low and you have full headroom to write and run tests.\n"
+        "3. Copy the exact workspace root below verbatim (`" + str(workspace_path) + "`) when passing `file_path` to file tools.\n"
+        "4. Fix any bugs, missing exports, CSS visibility gaps (e.g. `.hidden { display: none; }`), missing controls, or placeholder stubs.\n"
+        "5. Run syntax verification (`\"node.exe\" --check <file>` or `\"python.exe\" -m py_compile <file>` — NEVER append `2>&1`) AND execute ONE unified real behavioral test suite via `run_shell_command` (throw / `process.exit(1)` on any failure; `node --check` alone does NOT count).\n"
+        "6. Fix every bug or failing assertion you uncover. Export real functions/classes (`if (typeof module !== 'undefined' && module.exports)` tested from a `.cjs` file using `require('./...')`, OR ES `export` tested from `.mjs` using `import` — NEVER use `require()` inside `.mjs` or `new Function(readFileSync(...))`), keep browser DOM access guarded with `typeof document !== 'undefined'`, and use built-in `node:test`/`node:assert/strict` (NO `vitest`/`jest`, NO source-text scanning).\n"
+        "7. Do NOT use `cd`, `dir`, `ls`, `mkdir`, `npm list`, `head`, `type`, heredocs (`<<`), `python -c`, `node -e`, `echo`, pipes, or redirection (`2>&1`, `>`) in `run_shell_command`. Never pass `directory: \".\"`.\n"
+        "8. End with a concise plain-text summary (outside thinking blocks) citing the exact passing commands only after all verification commands exit 0.\n\n"
+        f"Selected model: {model} (context window: {context_tokens} tokens)."
     )
 
 
@@ -1183,6 +1274,7 @@ def _execute_qwen_pass(
     summary, tool_calls, tests, errors, model_calls, usage, model_usage, final_result_error = _parse_transcript(
         stdout or "", stderr or "", exit_code
     )
+    provider_diagnostics = _qwen_attempt_diagnostics(pass_runtime_dir, stdout or "", stderr or "")
     _enrich_tool_calls_from_qwen_runtime(tool_calls, pass_runtime_dir)
     tests = _extract_test_receipts(tool_calls, workspace=workspace_path)
     executions = _shell_execution_receipts(tool_calls)
@@ -1208,6 +1300,7 @@ def _execute_qwen_pass(
         "model_calls": model_calls,
         "usage": usage,
         "model_usage": model_usage,
+        "provider_diagnostics": provider_diagnostics,
         "final_result_error": final_result_error,
         "no_progress_error": no_progress_error,
         "exit_code": exit_code,
@@ -1531,6 +1624,7 @@ def run_qwen_code_task(
             "ollama_api_boundary_log": str(last_runtime_dir / "ollama-api-boundary.jsonl"),
             "worker_lifecycle_log": str(last_runtime_dir / "ariadne-worker-lifecycle.jsonl"),
             "provider_request_recorded": bool(model_calls),
+            "provider_attempt_diagnostics": last_pass.get("provider_diagnostics", {}),
             "verification_passes": len(pass_results),
         },
     }

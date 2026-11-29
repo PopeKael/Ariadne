@@ -17,7 +17,7 @@ if not os.environ.get("ARIADNE_SPEECH_PRIVATE_ROOT"):
 import coding_agent
 import server
 from activity_state import ActivityStateStream
-from coding_agent import (WORKSPACE_ROOT, _extract_test_receipts, _parse_transcript, _shell_execution_receipts,
+from coding_agent import (WORKSPACE_ROOT, _extract_test_receipts, _parse_transcript, _qwen_attempt_diagnostics, _shell_execution_receipts,
                           _qwen_process_environment, _resolve_qwen_node, _task_evidence_errors,
                           _within_root, create_context_model_profile, is_coding_intent, run_qwen_code_task)
 from home_chat_store import ChatStore
@@ -190,6 +190,27 @@ class CodingAgentTests(unittest.TestCase):
             {"name": "read_file", "input": {"file_path": r"C:\\workspace\\src\\app.js"}, "result": "file contents", "is_error": False},
         ]), [])
         self.assertEqual(coding_agent._unresolved_tool_rejection_errors([repeated[0]]), [])
+
+    def test_qwen_attempt_diagnostics_record_shapes_and_outcomes_without_content(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime = Path(tmpdir)
+            (runtime / "ollama-api-boundary.jsonl").write_text("\n".join([
+                json.dumps({"event": "request", "request_id": "r1", "max_tokens": 4000, "tool_count": 6, "message_count": 2}),
+                json.dumps({"event": "response", "request_id": "r1", "status": 200}),
+            ]) + "\n", encoding="utf-8")
+            stdout = "\n".join([
+                json.dumps({"type": "system", "subtype": "retry", "data": {"discardedToolCalls": 0}}),
+                json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "glob"}]}}),
+                json.dumps({"type": "result", "is_error": False}),
+            ])
+            diag = _qwen_attempt_diagnostics(runtime, stdout, "")
+            self.assertEqual(diag["ollama_requests"], 1)
+            self.assertEqual(diag["http_status_counts"], {"200": 1})
+            self.assertEqual(diag["qwen_retry_events"], 1)
+            self.assertEqual(diag["native_tool_calls"], 1)
+            saved = json.loads((runtime / "ariadne-harness-diagnostics.jsonl").read_text(encoding="utf-8"))
+            self.assertNotIn("prompt", saved)
+            self.assertNotIn("response", saved)
 
     def test_expire_sessions_preserves_active_processing_session(self):
         with server.SESSION_LOCK:
@@ -828,7 +849,7 @@ class CodingAgentTests(unittest.TestCase):
             )
             self.assertEqual(len(seen_prompts), 2)
             self.assertIn("app.js", seen_prompts[1])
-            self.assertIn("Gaps to resolve", seen_prompts[1])
+            self.assertIn("Remaining verification gaps", seen_prompts[1])
             self.assertTrue(str(seen_runtime_dirs[1]).endswith("pass-2"))
             self.assertEqual(result["child_diagnostics"]["verification_passes"], 2)
             self.assertEqual(result["model_calls"], 6)
@@ -1025,8 +1046,9 @@ class CodingAgentTests(unittest.TestCase):
         for text in (prompt, followup):
             for forbidden in ("puzzles or games", "solvability", "Pause, Restart, Fast-Forward", "wanderer"):
                 self.assertNotIn(forbidden, text)
-        self.assertIn("If a tool is rejected", prompt)
-        self.assertNotIn("under ~350 lines", prompt)
+        self.assertIn("Plan the file structure and key design invariants concisely", prompt)
+        self.assertIn("Use glob, grep_search, read_file, write_file, edit, and run_shell_command", prompt)
+        self.assertIn("CONTEXT BUDGET GUARDRAIL", followup)
 
     def test_coding_job_ui_renders_live_tests_executions_and_exit_codes(self):
         node = coding_agent._resolve_qwen_node()

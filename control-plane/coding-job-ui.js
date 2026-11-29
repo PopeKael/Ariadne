@@ -339,6 +339,11 @@
     panel.append(make("p", `State: ${result.status || job?.state || "RUNNING"}`));
     panel.append(make("p", `Model/context: ${result.model || job?.model || "—"} · ${result.context_tokens || job?.context_tokens || "—"} tokens`));
     panel.append(make("p", `Elapsed: ${result.elapsed_time_seconds ?? "running"}s · model calls: ${result.model_calls ?? "not reported"} · tool calls: ${result.tool_call_count ?? "not reported"}`));
+    const provider = result.child_diagnostics?.provider_attempt_diagnostics;
+    if (provider) {
+      const statuses = Object.entries(provider.http_status_counts || {}).map(([status, count]) => `HTTP ${status}: ${count}`).join(" · ") || "no HTTP responses recorded";
+      panel.append(make("p", `Provider attempts: ${provider.ollama_requests ?? 0} · ${statuses} · Qwen retries: ${provider.qwen_retry_events ?? 0} · empty responses: ${provider.empty_response_errors ?? 0}`));
+    }
     panel.append(make("p", `Changed files: ${(result.changed_files || []).join(", ") || "none reported yet"}`));
     for (const error of result.errors || []) panel.append(make("pre", error, "coding-job-error"));
     if (result.summary) panel.append(make("p", result.summary));
