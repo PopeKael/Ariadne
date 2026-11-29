@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import select
 import socket
 import shutil
 import subprocess
@@ -143,7 +144,8 @@ PROJECT_ROOT = ROOT.parent
 HOST = os.environ.get("ARIADNE_BIND_ADDRESS", "127.0.0.1")
 PORT = int(os.environ.get("ARIADNE_PORT", "8765"))
 LM_STUDIO_PATH = Path(r"C:\Program Files\AMD\AI_Bundle\LMStudio\LM Studio.exe")
-PUBLIC_ORIGIN = "https://ariadne.dia.net.au"
+PUBLIC_ORIGIN = os.environ.get("ARIADNE_PUBLIC_ORIGIN", "https://ariadne.dia.net.au").rstrip("/")
+LOCAL_HTTP_ONLY = os.environ.get("ARIADNE_LOCAL_HTTP", "").strip() == "1"
 OLLAMA_URL = "http://127.0.0.1:11434"
 
 
@@ -5156,6 +5158,7 @@ def _expire_sessions() -> None:
     with SESSION_LOCK:
         expired = [session_id for session_id, session in SESSIONS.items()
                    if now - float(session.get("last_seen", 0)) > SESSION_TTL_SECONDS
+                   and not session.get("processing")
                    and not any(job.get("session_id") == session_id
                                and job.get("state") in {"running", "releasing"}
                                for job in JOBS.values())]
@@ -8697,9 +8700,15 @@ def _home_research_query(query: str, planner_result: dict[str, object], article:
 def home_chat_payload(query: str, history: object, vault_mode: str = "all", chat_id: str | None = None,
                       tool_ids: object = None, on_event: Callable[[dict[str, object]], None] | None = None,
                       article_tldr: bool = False, focus: object = None,
-                      coding_options: dict[str, object] | None = None) -> dict[str, object]:
-    if not article_tldr and is_coding_intent(query) and not hermes_pilot.enabled():
-        return _home_coding_chat_payload(query, chat_id, on_event, coding_options or {})
+                      coding_options: dict[str, object] | None = None,
+                      is_disconnected: Callable[[], bool] | None = None) -> dict[str, object]:
+    selected_tools = {str(item) for item in tool_ids if isinstance(item, str)} if isinstance(tool_ids, list) else set()
+    if not article_tldr and not hermes_pilot.enabled() and (is_coding_intent(query) or "coding-agent" in selected_tools):
+        resolved_options = dict(coding_options or {})
+        resolved_options.pop("_cancel_probe", None)
+        if is_disconnected is not None:
+            resolved_options["_cancel_probe"] = is_disconnected
+        return _home_coding_chat_payload(query, chat_id, on_event, resolved_options)
     request_id = uuid.uuid4().hex
     if not article_tldr:
         return _home_chat_payload_impl(
@@ -8718,6 +8727,23 @@ def _is_client_transport_error(exc: BaseException) -> bool:
     if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
         return True
     return isinstance(exc, OSError) and getattr(exc, "winerror", None) in {10053, 10054, 10058}
+
+
+def _stream_client_disconnected(connection: object) -> bool:
+    """Detect non-blocking TCP peer EOF (FIN/RST) without disturbing TLS state."""
+    if not isinstance(connection, socket.socket) or isinstance(connection, ssl.SSLSocket):
+        return False
+    try:
+        if connection.fileno() < 0:
+            return True
+        readable, _, _ = select.select([connection], [], [], 0)
+        if not readable:
+            return False
+        return connection.recv(1, socket.MSG_PEEK) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
 
 
 @contextmanager
@@ -8771,6 +8797,107 @@ def _coding_resource_admission(model: str, context_length: int, *, allow_calibra
         yield
 
 
+def _coding_context_workspace(chat_id: str, query: str, options: dict[str, object]) -> str | None:
+    explicit = options.get("workspace")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    if re.search(r"\b(?:empty\s+project\s+directory|fresh\s+workspace|new\s+project|from\s+scratch)\b", query, re.IGNORECASE):
+        return None
+    record = HOME_CHAT_STORE.get(chat_id)
+    if not isinstance(record, dict):
+        return None
+    for message in reversed(record.get("messages", [])):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        retrieval = message.get("retrieval") if isinstance(message.get("retrieval"), dict) else {}
+        workspace = retrieval.get("workspace")
+        if retrieval.get("route") == "coding-agent" and isinstance(workspace, str) and workspace.strip():
+            candidate = Path(workspace.strip())
+            if candidate.is_dir():
+                return str(candidate)
+    return None
+
+
+def _suspend_home_leases_for_coding(active_chat_id: str) -> list[dict[str, object]]:
+    """Release this chat's and idle Home sessions' model leases before coding admission."""
+    suspended: list[dict[str, object]] = []
+    with SESSION_LOCK:
+        for sid, session in SESSIONS.items():
+            if session.get("surface", "home") != "home":
+                continue
+            lease_id = str(session.get("host_model_lease_id") or "")
+            if not lease_id:
+                continue
+            if session.get("processing") and str(session.get("chat_id") or "") != active_chat_id:
+                continue
+            suspended.append({
+                "session_id": str(sid),
+                "lease_id": lease_id,
+                "model": HOME_CHAT_MODEL,
+                "context_length": HOME_CONTEXT_TOKENS,
+            })
+            session["host_model_lease_id"] = None
+    for item in suspended:
+        try:
+            host_release_model_lease(str(item["lease_id"]), OLLAMA_URL)
+        except Exception:
+            pass
+    return suspended
+
+
+def _restore_home_leases_after_coding(suspended: list[dict[str, object]]) -> None:
+    """Reattach active Home sessions to Rust Host after a coding run finishes."""
+    for item in suspended:
+        sid = str(item.get("session_id") or "")
+        with SESSION_LOCK:
+            session = SESSIONS.get(sid)
+            if not session or session.get("surface", "home") != "home" or session.get("host_model_lease_id"):
+                continue
+        try:
+            lease_id = host_acquire_model_lease(
+                str(item.get("model") or HOME_CHAT_MODEL), OLLAMA_URL,
+                context_length=int(item.get("context_length") or HOME_CONTEXT_TOKENS),
+                allow_calibration=True,
+            )
+        except Exception:
+            continue
+        with SESSION_LOCK:
+            session = SESSIONS.get(sid)
+            if session and session.get("surface", "home") == "home" and not session.get("host_model_lease_id"):
+                session["host_model_lease_id"] = lease_id
+                lease_id = ""
+        if lease_id:
+            try:
+                host_release_model_lease(lease_id, OLLAMA_URL)
+            except Exception:
+                pass
+
+
+def _resolve_default_coding_model(home_route: object, local_home_route: bool) -> str:
+    """Pick the local coding model, honoring explicit routes and fitted Home defaults."""
+    explicit_route_id = INFERENCE_REGISTRY.routes.get("coding", "").strip()
+    if explicit_route_id:
+        coding_route = INFERENCE_REGISTRY.route("coding")
+        if coding_route and coding_route.provider_type == "ollama" and coding_route.location == "desktop" and coding_route.model_id:
+            return coding_route.model_id
+    env_override = os.environ.get("ARIADNE_CODING_MODEL", "").strip()
+    if env_override:
+        return env_override
+    if local_home_route and getattr(home_route, "model_id", ""):
+        return str(home_route.model_id)
+    try:
+        installed_names = {
+            str(item.get("name") or "").strip().casefold()
+            for item in (ollama_catalog().get("models") or [])
+            if isinstance(item, dict) and item.get("name")
+        }
+    except Exception:
+        installed_names = set()
+    if any(name == "qwen3.5:9b-q4_k_m" or name.startswith("qwen3.5:9b") for name in installed_names):
+        return "qwen3.5:9b-q4_K_M"
+    return CODING_DEFAULT_MODEL
+
+
 def _home_coding_chat_payload(query: str, chat_id: str | None,
                               on_event: Callable[[dict[str, object]], None] | None,
                               options: dict[str, object]) -> dict[str, object]:
@@ -8782,11 +8909,11 @@ def _home_coding_chat_payload(query: str, chat_id: str | None,
     local_home_route = bool(
         home_route and home_route.provider_type == "ollama" and home_route.location == "desktop"
     )
-    configured_model = home_route.model_id if local_home_route else CODING_DEFAULT_MODEL
+    configured_model = _resolve_default_coding_model(home_route, local_home_route)
     configured_context = HOME_CONTEXT_TOKENS if local_home_route else CODING_DEFAULT_CONTEXT_TOKENS
     model = str(options.get("model") or configured_model)
     context_tokens = _context_for_model(model, int(options.get("context_tokens") or configured_context))
-    workspace = options.get("workspace")
+    workspace = _coding_context_workspace(chat_id, query, options)
     constraints = options.get("constraints")
     if not isinstance(constraints, (list, tuple)):
         constraints = []
@@ -8809,6 +8936,7 @@ def _home_coding_chat_payload(query: str, chat_id: str | None,
         activity_id=request_id, plugin_id="qwen-code", capability_id="coding.execute"
     )
     cancel_event = threading.Event()
+    cancel_probe = options.get("_cancel_probe") if callable(options.get("_cancel_probe")) else None
 
     def send_coding_event(payload: dict[str, object]) -> None:
         if not on_event:
@@ -8826,9 +8954,10 @@ def _home_coding_chat_payload(query: str, chat_id: str | None,
                 payload = {"detail": detail}
             if stage == "started":
                 send_coding_event({"type": "coding_started", "job": payload})
+                if isinstance(payload, dict):
+                    detail = f"Prepared coding workspace for {payload.get('model') or model}."
             else:
                 send_coding_event({"type": "coding_output", **(payload if isinstance(payload, dict) else {"line": str(payload)})})
-            if stage == "output":
                 return
         state = "started" if stage in {"admission", "started"} else "running" if stage == "running" else "completed" if stage == "completed" else "cancelled" if stage == "cancelled" else "failed"
         reporter.report(state, detail[:450], progress=0 if state == "started" else 100 if state == "completed" else None, stage=stage)
@@ -8836,18 +8965,29 @@ def _home_coding_chat_payload(query: str, chat_id: str | None,
         activity = publish_home_activity(chat_id, activity_state, detail[:450])
         send_coding_event({"type": "activity", "stage": stage, "label": detail[:450], "activity": activity})
 
+    progress("admission", f"Preparing coding workspace and model {model}.")
+    runtime_model = model
+    temporary_profile = False
+    suspended_leases: list[dict[str, object]] = []
     try:
+        try:
+            runtime_model, temporary_profile = create_context_model_profile(model, context_tokens, OLLAMA_URL)
+        except (OSError, RuntimeError, ValueError, urllib.error.URLError):
+            runtime_model, temporary_profile = model, False
+        suspended_leases = _suspend_home_leases_for_coding(chat_id)
         result = run_qwen_code_task(
             query, workspace=workspace if isinstance(workspace, str) else None,
-            model=model, context_tokens=context_tokens, constraints=constraints,
+            model=runtime_model, context_tokens=context_tokens, constraints=constraints,
             # A first-use digest/context profile is calibrated by Rust Host
             # before inference; this is an explicit local coding request and
             # Host still enforces full-GPU residency and its reserve.
             resource_admission=lambda: _coding_resource_admission(
-                model, context_tokens, allow_calibration=True,
+                runtime_model, context_tokens, allow_calibration=True,
             ),
             progress=progress,
-            cancel_requested=cancel_event.is_set,
+            cancel_requested=lambda: cancel_event.is_set() or bool(cancel_probe and cancel_probe()),
+            chat_id=chat_id,
+            turn_id=turn_id,
         )
         lines = [
             f"Coding task: {result['status']}",
@@ -8859,8 +8999,13 @@ def _home_coding_chat_payload(query: str, chat_id: str | None,
             lines.extend(["Changed files:", *[f"- {path}" for path in result["changed_files"][:60]]])
         else:
             lines.append("Changed files: none")
-        if result["tests"]:
-            lines.extend(["Verification commands:", *[f"- {item['command']} — {item.get('result', 'run')}" for item in result["tests"]]])
+        test_lines = result["tests"] or result.get("executions") or []
+        if test_lines:
+            lines.extend(["Verification commands:", *[
+                f"- {item['command']} — {item.get('result', 'run')}"
+                + (f" (exit {item['exit_code']})" if item.get("exit_code") is not None else "")
+                for item in test_lines
+            ]])
         else:
             lines.append("Verification commands: none reported by Qwen Code")
         lines.extend(["", "Summary:", str(result["summary"])])
@@ -8869,8 +9014,8 @@ def _home_coding_chat_payload(query: str, chat_id: str | None,
         answer = "\n".join(lines)
         presentation_result = {key: result.get(key) for key in (
             "run_id", "status", "workspace", "model", "context_tokens", "changed_files", "tests",
-            "elapsed_time_seconds", "tool_call_count", "model_calls", "errors", "summary",
-            "exit_code", "cancelled", "host_admission",
+            "executions", "elapsed_time_seconds", "tool_call_count", "model_calls", "errors",
+            "summary", "exit_code", "cancelled", "host_admission",
         )}
         timing = {"coding_agent": presentation_result, "total_ms": round(result["elapsed_time_seconds"] * 1000)}
         HOME_CHAT_STORE.complete_turn(
@@ -8904,6 +9049,17 @@ def _home_coding_chat_payload(query: str, chat_id: str | None,
         )
         reporter.failed(f"Coding task failed: {str(exc)[:420]}")
         raise
+    finally:
+        derived_alias = runtime_model != model and runtime_model.startswith("ariadne-agent-")
+        if temporary_profile or derived_alias:
+            try:
+                unload = host_unload_model(runtime_model, OLLAMA_URL)
+                if unload.get("ok") and temporary_profile:
+                    delete_context_model_profile(runtime_model, OLLAMA_URL)
+            except Exception:
+                pass
+        if suspended_leases:
+            _restore_home_leases_after_coding(suspended_leases)
 
 
 def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all",
@@ -10076,7 +10232,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 destination = f"/coding-preview/{run_id}/{urllib.parse.quote(entry, safe='/')}"
                 if parsed.query:
                     destination += "?" + parsed.query
-                self.send_redirect(PUBLIC_ORIGIN + destination)
+                self.send_redirect(destination)
                 return
             try:
                 preview_root, target, content = coding_preview_file(run_id, relative)
@@ -10099,9 +10255,13 @@ class AriadneHandler(BaseHTTPRequestHandler):
                         page = bootstrap + page
                     content = page.encode("utf-8")
                     content_type = "text/html; charset=utf-8"
+                    request_host = str(self.headers.get("Host") or "").strip()
+                    request_scheme = "https" if (self.headers.get("X-Forwarded-Proto") == "https" or self.headers.get("X-Ariadne-TLS") == "1") else "http"
+                    preview_scope = f"{request_scheme}://{request_host}/coding-preview/{run_id}/" if request_host else ""
+                    scope_tokens = f"'self' {preview_scope}".strip()
                     self.send_response(200)
                     self.send_header("Content-Type", content_type)
-                    self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline' 'self'; img-src data: blob: 'self'; media-src data: blob: 'self'; font-src data: 'self'; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts")
+                    self.send_header("Content-Security-Policy", f"default-src 'none'; script-src 'unsafe-inline' {scope_tokens}; style-src 'unsafe-inline' {scope_tokens}; img-src data: blob: {scope_tokens}; media-src data: blob: {scope_tokens}; font-src data: {scope_tokens}; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts")
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(len(content)))
@@ -10130,7 +10290,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         # Browser entry points must retain the canonical secure origin. The
         # owned TLS gateway marks its loopback requests to avoid a redirect loop.
-        if (path in {"/news-service", "/", "/home", "/chat", "/configuration", "/setup", "/plugins", "/rabbit-hole", "/watchlist", "/create", "/image", "/system", "/system-details", "/details", "/knowledge-vault", "/music", "/sequence", "/configuration/avatar", "/workshop", "/model-lab", "/index.html", "/about"}
+        if (not LOCAL_HTTP_ONLY
+                and path in {"/news-service", "/", "/home", "/chat", "/configuration", "/setup", "/plugins", "/rabbit-hole", "/watchlist", "/create", "/image", "/system", "/system-details", "/details", "/knowledge-vault", "/music", "/sequence", "/configuration/avatar", "/workshop", "/model-lab", "/index.html", "/about"}
                 and self.headers.get("X-Forwarded-Proto") != "https"):
             self.send_redirect(PUBLIC_ORIGIN + self.path)
             return
@@ -11108,6 +11269,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache, no-store")
                 self.send_header("Connection", "close")
+                self.close_connection = True
                 self.end_headers()
 
                 def write_event(event: dict[str, object]) -> None:
@@ -11657,14 +11819,29 @@ class AriadneHandler(BaseHTTPRequestHandler):
                     context_tokens = _context_for_model(
                         coding_model, int(body.get("context_tokens") or CODING_DEFAULT_CONTEXT_TOKENS)
                     )
-                    result = run_qwen_code_task(
-                        task, workspace=body.get("workspace") if isinstance(body.get("workspace"), str) else None,
-                        model=coding_model, context_tokens=context_tokens,
-                        constraints=constraints,
-                        resource_admission=lambda: _coding_resource_admission(
-                            coding_model, context_tokens, allow_calibration=True,
-                        ),
-                    )
+                    runtime_model = coding_model
+                    temporary_profile = False
+                    try:
+                        runtime_model, temporary_profile = create_context_model_profile(coding_model, context_tokens, OLLAMA_URL)
+                    except (OSError, RuntimeError, ValueError, urllib.error.URLError):
+                        runtime_model, temporary_profile = coding_model, False
+                    try:
+                        result = run_qwen_code_task(
+                            task, workspace=body.get("workspace") if isinstance(body.get("workspace"), str) else None,
+                            model=runtime_model, context_tokens=context_tokens,
+                            constraints=constraints,
+                            resource_admission=lambda: _coding_resource_admission(
+                                runtime_model, context_tokens, allow_calibration=True,
+                            ),
+                        )
+                    finally:
+                        if temporary_profile:
+                            try:
+                                unload = host_unload_model(runtime_model, OLLAMA_URL)
+                                if unload.get("ok"):
+                                    delete_context_model_profile(runtime_model, OLLAMA_URL)
+                            except Exception:
+                                pass
                     self.send_json({"ok": True, "result": result})
                 except ValueError as exc:
                     self.send_json({"ok": False, "message": str(exc)}, 400)
@@ -11944,20 +12121,34 @@ class AriadneHandler(BaseHTTPRequestHandler):
                     SESSIONS[session_id]["used_ollama"] = True
                     SESSIONS[session_id]["processing"] = True
                 write_event = None
+                selected_tool_ids = {str(item) for item in tool_ids if isinstance(item, str)} if isinstance(tool_ids, list) else set()
+                direct_coding_route = (
+                    not article_tldr
+                    and not hermes_pilot.enabled()
+                    and (is_coding_intent(query) or "coding-agent" in selected_tool_ids)
+                )
                 try:
-                    with ai_gpu_admission():
+                    # Direct coding routes release idle Ollama residency before
+                    # acquiring their own Rust Host AI GPU and model leases.
+                    admission_ctx = nullcontext() if direct_coding_route else ai_gpu_admission()
+                    with admission_ctx:
                         if path == "/api/home/chat/stream":
                             self.send_response(200)
                             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                             self.send_header("Cache-Control", "no-cache, no-store")
                             self.send_header("Connection", "close")
+                            self.close_connection = True
                             self.end_headers()
                             def write_event(event: dict[str, object]) -> None:
+                                with SESSION_LOCK:
+                                    if session_id in SESSIONS:
+                                        SESSIONS[session_id]["last_seen"] = time.monotonic()
                                 self.wfile.write(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode("utf-8"))
                                 self.wfile.flush()
                             result = home_chat_payload(query, history, vault_mode, active_chat_id, tool_ids,
                                                        on_event=write_event, article_tldr=article_tldr, focus=body.get("focus"),
-                                                       coding_options=body.get("coding") if isinstance(body.get("coding"), dict) else None)
+                                                       coding_options=body.get("coding") if isinstance(body.get("coding"), dict) else None,
+                                                       is_disconnected=lambda: _stream_client_disconnected(self.connection))
                             write_event({"type": "final", **result})
                         else:
                             self.send_json(home_chat_payload(query, history, vault_mode, active_chat_id, tool_ids,
@@ -11979,6 +12170,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
                     with SESSION_LOCK:
                         if session_id in SESSIONS:
                             SESSIONS[session_id]["processing"] = False
+                            SESSIONS[session_id]["last_seen"] = time.monotonic()
                 return
             if path == "/api/vault/run":
                 action = body.get("action")
@@ -12032,8 +12224,9 @@ def main() -> None:
     STARTUP_TRACE.mark("imports_end")
     STARTUP_TRACE.mark("transport_config_start", "started")
     # Reject missing/invalid TLS configuration before starting owned workloads.
+    isolated_test_mode = os.environ.get("ARIADNE_ISOLATED_TEST_MODE", "").strip() == "1"
     tls = server_context()
-    gateway = load_gateway(PROJECT_ROOT / "Data" / "tls" / "https-gateway.json")
+    gateway = None if isolated_test_mode else load_gateway(PROJECT_ROOT / "Data" / "tls" / "https-gateway.json")
     HTTPS_GATEWAY = gateway
     STARTUP_TRACE.mark("transport_config_end")
     STARTUP_TRACE.mark("host_connection_start", "started")
@@ -12106,14 +12299,15 @@ def main() -> None:
     )
     # Do not start optional background AI work until the core model is resident.
     STARTUP_TRACE.mark("background_jobs_start", "started")
-    STARTUP_TRACE.mark("background_news_start", "started")
-    following_sync = _sync_following_shared_config(ROOT / "runtime" / "news-service.sqlite3")
-    if not following_sync.get("ok"):
-        print("Ariadne could not synchronize the Following configuration to Synology; it will retry when Following settings are read or changed.", file=sys.stderr)
-    STARTUP_TRACE.mark("background_images_start", "started")
-    NEWS_BRIEFING_CACHE.start_background_sync()
-    start_news_image_sync()
-    WATCHLIST.start()
+    if not isolated_test_mode:
+        STARTUP_TRACE.mark("background_news_start", "started")
+        following_sync = _sync_following_shared_config(ROOT / "runtime" / "news-service.sqlite3")
+        if not following_sync.get("ok"):
+            print("Ariadne could not synchronize the Following configuration to Synology; it will retry when Following settings are read or changed.", file=sys.stderr)
+        STARTUP_TRACE.mark("background_images_start", "started")
+        NEWS_BRIEFING_CACHE.start_background_sync()
+        start_news_image_sync()
+        WATCHLIST.start()
     expire_home_chats()
     httpd = ThreadingHTTPServer((HOST, PORT), AriadneHandler)
     if tls is not None:
