@@ -110,6 +110,14 @@ class HomeServerPersistenceTests(unittest.TestCase):
                     "vault_mode": "never",
                 })
                 self.assertEqual(answered["answer"], "A durable answer.")
+                telemetry = self.post(port, "/api/home/response-telemetry", {
+                    "session_id": started["session_id"], "chat_id": started["chat_id"],
+                    "message_id": answered["message_id"],
+                    "time_to_first_visible_token_ms": 42.5,
+                    "browser_total_elapsed_ms": 75.2,
+                })
+                self.assertTrue(telemetry["ok"])
+                self.assertEqual(telemetry["browser_total_elapsed_ms"], 75.2)
                 resumed = self.post(port, "/api/session/start", {
                     "surface": "home", "chat_id": started["chat_id"],
                 })
@@ -118,6 +126,9 @@ class HomeServerPersistenceTests(unittest.TestCase):
                     [item["content"] for item in resumed["messages"]],
                     ["Live endpoint question", "A durable answer."],
                 )
+                response_timing = resumed["messages"][-1]["timing"]
+                self.assertEqual(response_timing["time_to_first_visible_token_ms"], 42.5)
+                self.assertEqual(response_timing["browser_total_elapsed_ms"], 75.2)
                 closed = self.post(port, "/api/home/chat/close", {
                     "session_id": resumed["session_id"], "chat_id": started["chat_id"],
                 })

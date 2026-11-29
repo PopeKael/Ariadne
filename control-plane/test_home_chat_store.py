@@ -88,6 +88,25 @@ class HomeChatStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.record_lab_run(chat['chat_id'], {**run, 'run_id': 'c' * 32}, None)
 
+    def test_first_visible_token_time_is_persisted_on_completed_response(self):
+        chat = self.store.create()
+        turn_id, started = self.store.begin_turn(chat["chat_id"], "Question", "qwen3.5:9b", {})
+        message_id = next(item["message_id"] for item in started["messages"] if item.get("role") == "assistant")
+        self.store.complete_turn(chat["chat_id"], turn_id, "Answer", model="qwen3.5:9b",
+                                 used_vault=False, sources=[], retrieval={},
+                                 timing={"total_duration_ms": 1200}, identity_kernel={})
+        result = self.store.record_response_timing(
+            chat["chat_id"], message_id, first_visible_token_ms=87.36,
+            browser_total_elapsed_ms=1234.56,
+        )
+        saved = self.store.get(chat["chat_id"])
+        response = next(item for item in saved["messages"] if item.get("message_id") == message_id)
+        self.assertEqual(result["time_to_first_visible_token_ms"], 87.4)
+        self.assertEqual(response["timing"]["total_duration_ms"], 1200)
+        self.assertEqual(response["timing"]["time_to_first_visible_token_ms"], 87.4)
+        self.assertEqual(response["timing"]["browser_total_elapsed_ms"], 1234.6)
+        self.assertEqual(response["timing"]["time_to_first_visible_token_source"], "browser_render")
+
     def test_document_title_uses_metadata_and_is_not_replaced_by_later_turns(self):
         self.assertEqual(
             title_from_document({"filename": "article.md", "metadata": {"title": "Metadata title"}}),

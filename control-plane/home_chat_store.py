@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -635,6 +636,46 @@ class ChatStore:
             record["expires_at"] = isoformat(now + timedelta(days=RETENTION_DAYS))
             self._write_locked(record)
             return record
+
+    def record_response_timing(self, chat_id: str, message_id: str, *,
+                                first_visible_token_ms: float | None,
+                                browser_total_elapsed_ms: float) -> dict[str, Any]:
+        """Persist browser-measured response timing on a completed answer."""
+        if not isinstance(message_id, str) or not message_id.strip():
+            raise ValueError("A response message_id is required.")
+        measured_durations = (
+            ("First-visible-token time", first_visible_token_ms, True),
+            ("Total browser elapsed time", browser_total_elapsed_ms, False),
+        )
+        for name, elapsed, optional in measured_durations:
+            if elapsed is None and optional:
+                continue
+            if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or not math.isfinite(float(elapsed)):
+                raise ValueError(f"{name} must be a measured duration in milliseconds.")
+            if elapsed < 0 or elapsed > 3_600_000:
+                raise ValueError(f"{name} must be between 0 and 3,600,000 milliseconds.")
+        with _process_lock(self.lock_path):
+            record = self._load_locked(chat_id)
+            if not record or record.get("status") != "active":
+                raise ValueError("The durable Home chat is not active.")
+            message = next((item for item in reversed(record.get("messages", []))
+                            if isinstance(item, dict) and item.get("role") == "assistant"
+                            and (item.get("message_id") == message_id or item.get("turn_id") == message_id)), None)
+            if not message or message.get("state") != "complete":
+                raise ValueError("Response timing can only be saved for a completed Ariadne response.")
+            timing = dict(message.get("timing") if isinstance(message.get("timing"), dict) else {})
+            if first_visible_token_ms is not None:
+                timing["time_to_first_visible_token_ms"] = round(float(first_visible_token_ms), 1)
+                timing["time_to_first_visible_token_source"] = "browser_render"
+            timing["browser_total_elapsed_ms"] = round(float(browser_total_elapsed_ms), 1)
+            message["timing"] = timing
+            timestamp = isoformat(self.now_fn())
+            record["last_activity_at"] = timestamp
+            record["expires_at"] = isoformat(self.now_fn() + timedelta(days=RETENTION_DAYS))
+            self._write_locked(record)
+            return {"message_id": str(message.get("message_id") or message.get("turn_id") or message_id),
+                    "time_to_first_visible_token_ms": timing.get("time_to_first_visible_token_ms"),
+                    "browser_total_elapsed_ms": timing["browser_total_elapsed_ms"]}
 
     def record_feedback(self, chat_id: str, message_id: str, rating: str,
                         active_source_signal_ids: list[str] | None = None,

@@ -24,8 +24,12 @@ class FakeGenerationMcp:
         self.kwargs.append(kwargs)
         self.messages.append(messages)
         kwargs["metrics"].setdefault("ollama_calls", []).append({
+            "total_duration": 2_000_000_000,
+            "load_duration": 400_000_000,
             "prompt_eval_count": 3_497,
+            "prompt_eval_duration": 700_000_000,
             "eval_count": self.eval_count,
+            "eval_duration": 800_000_000,
             "done_reason": self.done_reason,
         })
         return " ".join(f"token-{index}" for index in range(self.eval_count))
@@ -66,6 +70,14 @@ class HomeGenerationTests(unittest.TestCase):
         self.assertEqual(fake.kwargs[0]["context_tokens"], server.HOME_CONTEXT_TOKENS)
         self.assertEqual(result["generation_status"], "complete")
         self.assertFalse(result["generation_truncated"])
+        self.assertEqual(result["timing"]["ollama"]["call_count"], 1)
+        self.assertEqual(result["timing"]["ollama"]["prompt_eval_count"], 3_497)
+        self.assertEqual(result["timing"]["ollama"]["eval_count"], 1_500)
+        self.assertEqual(result["timing"]["ollama"]["load_duration_ns"], 400_000_000)
+        self.assertEqual(result["timing"]["ollama"]["prompt_eval_duration_ns"], 700_000_000)
+        self.assertEqual(result["timing"]["ollama"]["eval_duration_ns"], 800_000_000)
+        self.assertEqual(result["timing"]["ollama"]["total_duration_ns"], 2_000_000_000)
+        self.assertGreaterEqual(result["timing"]["total_duration_ms"], 0)
 
     def test_length_finish_reason_is_exposed_and_offers_continue(self):
         result, _ = self.run_generation("length")

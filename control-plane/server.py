@@ -9695,14 +9695,17 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
                 "prompt_eval_duration", "eval_count", "eval_duration",
             )
             ollama_telemetry: dict[str, object] = {"call_count": len(calls)}
+            reported_call_counts: dict[str, int] = {}
             last_call = calls[-1] if isinstance(calls[-1], dict) else {}
             finish_reason = last_call.get("done_reason") or last_call.get("finish_reason")
             if isinstance(finish_reason, str) and finish_reason.strip():
                 ollama_telemetry["finish_reason"] = finish_reason.strip()
             for field in native_fields:
                 values = [call.get(field) for call in calls if isinstance(call, dict) and isinstance(call.get(field), (int, float))]
+                reported_call_counts[field] = len(values)
                 if values:
                     ollama_telemetry[f"{field}_ns" if field.endswith("duration") else field] = sum(values)
+            ollama_telemetry["reported_call_counts"] = reported_call_counts
             timing["ollama"] = ollama_telemetry
             if isinstance(ollama_telemetry.get("load_duration_ns"), (int, float)):
                 timing["load_duration_ms"] = round(float(ollama_telemetry["load_duration_ns"]) / 1_000_000)
@@ -11751,6 +11754,25 @@ class AriadneHandler(BaseHTTPRequestHandler):
                     return
                 record_home_event("document_removed", f"Temporary attachment removed from chat {active_chat_id}.")
                 self.send_json({"ok": True, "chat_id": active_chat_id, "documents": list_documents(DOCUMENT_WORK_ROOT, active_chat_id)})
+                return
+            if path == "/api/home/response-telemetry":
+                requested_chat_id = body.get("chat_id")
+                if requested_chat_id is not None and str(requested_chat_id) != active_chat_id:
+                    self.send_json({"ok": False, "message": "The requested chat is not selected."}, 409)
+                    return
+                message_id = body.get("message_id")
+                first_visible_ms = body.get("time_to_first_visible_token_ms")
+                browser_total_elapsed_ms = body.get("browser_total_elapsed_ms")
+                try:
+                    result = HOME_CHAT_STORE.record_response_timing(
+                        active_chat_id, message_id,
+                        first_visible_token_ms=first_visible_ms,
+                        browser_total_elapsed_ms=browser_total_elapsed_ms,
+                    )
+                except ValueError as exc:
+                    self.send_json({"ok": False, "message": str(exc)}, 409)
+                    return
+                self.send_json({"ok": True, "chat_id": active_chat_id, **result}, 200)
                 return
             if path == "/api/home/feedback":
                 requested_chat_id = body.get("chat_id")

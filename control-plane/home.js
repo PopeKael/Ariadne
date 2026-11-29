@@ -1807,7 +1807,7 @@ function applyChatActivity(activity, {record = false} = {}) {
   const status = document.querySelector("#ask-status");
   if (status) status.textContent = label + " · " + elapsed;
   const pendingBody = document.querySelector("#chat-log .message.assistant.activity-placeholder .message-body");
-  if (pendingBody) {
+  if (pendingBody && pendingBody.dataset.responseStreaming !== "true") {
     pendingBody.textContent = label;
     pendingBody.dataset.activitySequence = String(sequence);
   }
@@ -2228,6 +2228,10 @@ function telemetryRow(root, label, value) {
   row.append(el("dt", "", label), el("dd", "", String(value)));
   root.append(row);
 }
+function telemetryValue(value, formatter) {
+  if (value === null || value === undefined || value === "") return "Unavailable";
+  return formatter ? formatter(value) || "Unavailable" : String(value);
+}
 function positionTelemetryPopover(trigger, popover) {
   const margin = 12;
   const width = Math.min(420, Math.max(0, window.innerWidth - (margin * 2)));
@@ -2302,31 +2306,64 @@ function wireTelemetryPopover(trigger, popover) {
 function buildTelemetryPopover(metadata) {
   const timing = metadata && metadata.timing && typeof metadata.timing === "object" ? metadata.timing : {};
   const native = timing.ollama && typeof timing.ollama === "object" ? timing.ollama : {};
+  const callCount = finiteMetric(native.call_count);
+  const callScope = callCount === null
+    ? "Native Ollama · measured values"
+    : `Native Ollama · measured; ${metricInteger(callCount)} model call${callCount === 1 ? "" : "s"}${callCount > 1 ? " summed" : ""}`;
   const details = el("div", "telemetry-popover");
   details.setAttribute("role", "dialog");
   details.setAttribute("aria-label", "Response telemetry details");
   details.append(el("strong", "telemetry-heading", "Response telemetry"));
-  details.append(el("strong", "telemetry-heading telemetry-subheading", "Ollama / model"));
+  details.append(el("strong", "telemetry-heading telemetry-subheading", callScope));
   const modelRows = el("dl", "telemetry-list");
-  telemetryRow(modelRows, "Model", metadata.model);
+  telemetryRow(modelRows, "Model", telemetryValue(metadata.model));
   const inputTokens = finiteMetric(native.prompt_eval_count);
   const outputTokens = finiteMetric(native.eval_count);
-  const totalTokens = inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null;
-  telemetryRow(modelRows, "Input tokens", metricInteger(inputTokens));
-  telemetryRow(modelRows, "Output tokens", metricInteger(outputTokens));
-  telemetryRow(modelRows, "Finish reason", native.finish_reason || timing.generation_finish_reason || "");
-  telemetryRow(modelRows, "Total tokens", metricInteger(totalTokens));
-  telemetryRow(modelRows, "Prompt processing", metricDurationNs(native.prompt_eval_duration_ns));
-  telemetryRow(modelRows, "Prompt processing speed", metricRate(inputTokens, native.prompt_eval_duration_ns));
-  telemetryRow(modelRows, "Generation time", metricDurationNs(native.eval_duration_ns));
-  telemetryRow(modelRows, "Generation speed", metricRate(outputTokens, native.eval_duration_ns));
-  telemetryRow(modelRows, "Model load time", metricDurationNs(native.load_duration_ns));
-  telemetryRow(modelRows, "Total request time", metricDurationNs(native.total_duration_ns) || metricDurationMs(timing.total_duration_ms));
+  const reportedCalls = field => finiteMetric(native.reported_call_counts?.[field]);
+  const aggregateValue = (field, value, formatter) => {
+    const shown = telemetryValue(value, formatter);
+    const reported = reportedCalls(field);
+    if (shown === "Unavailable" || callCount === null) return shown;
+    if (reported === null) return `${shown} · call coverage unavailable`;
+    return reported >= callCount ? shown : `${shown} · partial ${metricInteger(reported)}/${metricInteger(callCount)} calls`;
+  };
+  const rate = (tokenField, durationField) => {
+    const tokenCalls = reportedCalls(tokenField);
+    const durationCalls = reportedCalls(durationField);
+    if (callCount !== null && (tokenCalls === null || durationCalls === null || tokenCalls !== durationCalls || tokenCalls < callCount)) return "Unavailable";
+    return telemetryValue(metricRate(tokenField === "prompt_eval_count" ? inputTokens : outputTokens,
+      native[`${durationField}_ns`])) + (callCount > 1 ? " · aggregate" : "");
+  };
+  const inputCalls = reportedCalls("prompt_eval_count");
+  const outputCalls = reportedCalls("eval_count");
+  const totalTokens = inputTokens !== null && outputTokens !== null
+    && (callCount === null || inputCalls !== null && inputCalls >= callCount)
+    && (callCount === null || outputCalls !== null && outputCalls >= callCount)
+    ? inputTokens + outputTokens : null;
+  telemetryRow(modelRows, `Input tokens${callCount > 1 ? " · summed" : ""}`, aggregateValue("prompt_eval_count", inputTokens, metricInteger));
+  telemetryRow(modelRows, `Output tokens${callCount > 1 ? " · summed" : ""}`, aggregateValue("eval_count", outputTokens, metricInteger));
+  telemetryRow(modelRows, "Total tokens", telemetryValue(totalTokens, metricInteger));
+  telemetryRow(modelRows, "Finish reason", telemetryValue(native.finish_reason || timing.generation_finish_reason));
+  telemetryRow(modelRows, `Model load time${callCount > 1 ? " · summed" : ""}`, aggregateValue("load_duration", native.load_duration_ns, metricDurationNs));
+  telemetryRow(modelRows, `Prompt processing${callCount > 1 ? " · summed" : ""}`, aggregateValue("prompt_eval_duration", native.prompt_eval_duration_ns, metricDurationNs));
+  telemetryRow(modelRows, "Prompt processing speed", rate("prompt_eval_count", "prompt_eval_duration"));
+  telemetryRow(modelRows, `Generation time${callCount > 1 ? " · summed" : ""}`, aggregateValue("eval_duration", native.eval_duration_ns, metricDurationNs));
+  telemetryRow(modelRows, "Generation speed", rate("eval_count", "eval_duration"));
+  telemetryRow(modelRows, `Model-call elapsed${callCount > 1 ? " · summed" : ""}`, aggregateValue("total_duration", native.total_duration_ns, metricDurationNs));
+  const browserElapsed = finiteMetric(timing.browser_total_elapsed_ms);
+  const serverElapsed = finiteMetric(timing.total_duration_ms);
+  telemetryRow(modelRows, "Total elapsed · submit to response", browserElapsed === null
+    ? "Unavailable" : `${metricDurationMs(browserElapsed)} · browser measured`);
+  telemetryRow(modelRows, "Server processing elapsed", serverElapsed === null
+    ? "Unavailable" : `${metricDurationMs(serverElapsed)} · server measured`);
+  const firstVisibleToken = finiteMetric(timing.time_to_first_visible_token_ms);
+  telemetryRow(modelRows, "Time to first visible token", firstVisibleToken === null
+    ? "Unavailable" : `${metricDurationMs(firstVisibleToken)} · browser measured`);
   const contextUsed = finiteMetric(timing.context_prompt_tokens);
   const contextLimit = finiteMetric(timing.context_limit_tokens);
-  if (contextUsed !== null && contextLimit !== null && contextLimit > 0) {
-    telemetryRow(modelRows, "Context usage", `${metricInteger(contextUsed)} / ${metricInteger(contextLimit)} tokens · ${metricPercent(contextUsed, contextLimit)}`);
-  }
+  telemetryRow(modelRows, "Final-call context usage", contextUsed !== null && contextLimit !== null && contextLimit > 0
+    ? `${metricInteger(contextUsed)} / ${metricInteger(contextLimit)} tokens · ${metricPercent(contextUsed, contextLimit)} · measured`
+    : "Unavailable");
   details.append(modelRows);
   const retrieval = metadata && metadata.retrieval && typeof metadata.retrieval === "object" ? metadata.retrieval : null;
   if (typeof metadata?.used_vault === "boolean" || retrieval) {
@@ -2346,23 +2383,13 @@ function formatClock(milliseconds) {
   const seconds = Math.max(0, milliseconds) / 1000;
   return seconds < 60 ? seconds.toFixed(1) + "s" : Math.floor(seconds / 60) + "m " + Math.round(seconds % 60) + "s";
 }
-function fallbackTiming(answer) {
-  const total = Math.max(1, performance.now() - state.requestStarted);
-  const estimatedTokens = Math.max(1, Math.round(String(answer || "").trim().split(/\s+/).filter(Boolean).length * 1.3));
-  return {total_duration_ms: Math.round(total), eval_count: estimatedTokens, eval_duration_ns: Math.round(total * 1000000), estimated: true};
-}
 function formatTiming(timing) {
   if (!timing) return "";
-  const total = Number(timing.total_duration_ms || timing.request_ms || 0);
+  const total = Number(timing.browser_total_elapsed_ms ?? timing.total_duration_ms ?? timing.request_ms ?? 0);
   const load = Number(timing.load_duration_ms || 0);
-  const evalCount = Number(timing.eval_count || 0);
-  const evalDuration = Number(timing.eval_duration_ns || 0) / 1e9;
-  const rate = evalCount && evalDuration > 0 ? (evalCount / evalDuration).toFixed(1) + " tok/s" : "";
   const parts = [];
-  if (timing.estimated) parts.push("estimated");
   if (timing.generation_status === "truncated") parts.push("output limit reached");
   if (load > 0) parts.push("load " + formatClock(load));
-  if (rate) parts.push(rate);
   if (total > 0) parts.push("total " + formatClock(total));
   return parts.join(" · ");
 }
@@ -2545,8 +2572,10 @@ async function ask(event) {
   state.requestAbortController = controller;
   try {
     let streamedAnswer = "";
+    let firstVisibleTokenMs = null;
     const articleTldr = state.articleTldrPending;
     state.articleTldrPending = false;
+    const requestSubmittedAt = performance.now();
     const result = await streamHomeChat({
       session_id: state.sessionId,
       chat_id: state.chatId,
@@ -2566,20 +2595,35 @@ async function ask(event) {
       } else if (event.type === "coding_result") {
         window.ariadneCodingJob?.complete(event.result);
       } else if (event.type === "delta") {
-        streamedAnswer += String(event.text || "");
+        const delta = String(event.text || "");
+        if (!delta) return;
+        streamedAnswer += delta;
+        if (streamingBody) streamingBody.dataset.responseStreaming = "true";
         if (streamingBody) streamingBody.innerHTML = renderMarkdown(streamedAnswer);
+        if (streamingBody && firstVisibleTokenMs === null) firstVisibleTokenMs = Math.max(0, performance.now() - requestSubmittedAt);
         if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 220) {
           window.scrollTo({top: document.documentElement.scrollHeight, behavior: "auto"});
         }
       }
     }, {signal: controller.signal});
+    const browserTotalElapsedMs = Math.round(Math.max(0, performance.now() - requestSubmittedAt) * 10) / 10;
     showFocus(null);
-    result.timing = result.timing || fallbackTiming(result.answer);
+    result.timing = result.timing || {};
+    result.timing.browser_total_elapsed_ms = browserTotalElapsedMs;
+    if (firstVisibleTokenMs !== null) result.timing.time_to_first_visible_token_ms = Math.round(firstVisibleTokenMs * 10) / 10;
     status.textContent = "Answering…";
     const answer = String(result.answer || streamedAnswer || "").trim();
     streamingMessage?.remove();
     state.messages.push({role: "assistant", content: answer});
     addMessage("assistant", answer, result);
+    const responseMessageId = result.message_id || result.turn_id;
+    if (responseMessageId) {
+      void postWithSessionRecovery("/api/home/response-telemetry", {
+        session_id: state.sessionId, chat_id: state.chatId, message_id: responseMessageId,
+        time_to_first_visible_token_ms: result.timing.time_to_first_visible_token_ms,
+        browser_total_elapsed_ms: browserTotalElapsedMs,
+      }).catch(() => {});
+    }
     const timing = formatTiming(result.timing);
     status.textContent = result.generation_truncated
       ? "Response stopped at the output limit. Continue is available."

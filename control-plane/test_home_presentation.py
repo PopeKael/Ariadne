@@ -120,6 +120,9 @@ class HomePresentationTests(unittest.TestCase):
         self.assertIn("article_id: item.article_id || \"\"", render_today)
         self.assertIn("sourceNames.join(\", \") || \"Original source\"", js)
         self.assertIn("generation-warning", css)
+        self.assertIn(".telemetry-list { display:grid; grid-template-columns:minmax(0,1fr);", css)
+        self.assertIn(".telemetry-row { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);", css)
+        self.assertNotIn(".telemetry-row { display:contents; }", css)
 
     def test_canonical_activity_stream_has_operational_states(self):
         self.assertEqual(
