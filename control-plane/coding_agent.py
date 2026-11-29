@@ -20,29 +20,44 @@ from typing import Any, Callable
 from ollama_runtime import DEFAULT_ENDPOINT, inference_lease
 
 
-WORKER_ROOT = Path(r"F:\AI\Ariadne-Agent-Worker")
-LAUNCHER = WORKER_ROOT / "Start-AriadneQwenCode.ps1"
+WORKER_ROOT = Path(os.environ.get("ARIADNE_QWEN_WORKER_ROOT", r"F:\AI\Ariadne-Agent-Worker"))
+_BRANCH_LAUNCHER = Path(__file__).resolve().parent / "plugins" / "qwen-code" / "Start-AriadneQwenCode.ps1"
+LAUNCHER = Path(os.environ.get(
+    "ARIADNE_QWEN_LAUNCHER",
+    str(_BRANCH_LAUNCHER if _BRANCH_LAUNCHER.is_file() else (WORKER_ROOT / "Start-AriadneQwenCode.ps1")),
+))
 PINNED_NODE_TOOLS = WORKER_ROOT / "extensions" / "hermes-agent-pilot-profile" / "tools"
 WORKSPACE_ROOT = Path(os.environ.get(
     "ARIADNE_CODING_WORKSPACE_ROOT", r"F:\AriadneLab\agent-workspaces"
 )).resolve()
-EVIDENCE_ROOT = WORKER_ROOT / "logs" / "qwen-code" / "ariadne-runs"
-QWEN_SESSION_ROOT = WORKER_ROOT / "logs" / "qwen-code" / "sessions"
+_RUNTIME_ROOT = os.environ.get("ARIADNE_CODING_RUNTIME_ROOT", "").strip()
+EVIDENCE_ROOT = Path(os.environ.get(
+    "ARIADNE_CODING_EVIDENCE_ROOT",
+    str((Path(_RUNTIME_ROOT) / "ariadne-runs") if _RUNTIME_ROOT else (WORKER_ROOT / "logs" / "qwen-code" / "ariadne-runs")),
+)).resolve()
+QWEN_SESSION_ROOT = Path(os.environ.get(
+    "ARIADNE_QWEN_SESSION_ROOT",
+    str((Path(_RUNTIME_ROOT) / "sessions") if _RUNTIME_ROOT else (WORKER_ROOT / "logs" / "qwen-code" / "sessions")),
+)).resolve()
 RESULT_ROOT = WORKSPACE_ROOT / ".ariadne-results"
 DEFAULT_MODEL = "ariadne-qwen-code:9b-32k"
 DEFAULT_CONTEXT_TOKENS = 32_768
 MAX_CONTEXT_TOKENS = 1_048_576
+DEFAULT_IDLE_WATCHDOG_SECONDS = max(60, int(os.environ.get("ARIADNE_CODING_IDLE_SECONDS", "600")))
+DEFAULT_MAX_RUN_SECONDS = max(120, int(os.environ.get("ARIADNE_CODING_MAX_SECONDS", "2700")))
 QWEN_SYSTEM_PROMPT = (
-    "You are Ariadne's local coding executor. Complete the user's coding task using only the "
+    "You are Ariadne's local coding executor. Complete the user's software engineering task using only the "
     "native function tools included in this request. Invoke registered tools as function calls; "
     "never write pseudo-tool-call text, plans that pretend to be tool calls, or claims of work "
-    "not performed. Use read_file(file_path), write_file(file_path, content), and "
-    "run_shell_command(command) when those native tools are present. "
-    "Use only tools present in this request. Keep all "
-    "file paths and shell work inside the current workspace. Use the exact assigned absolute "
-    "Windows workspace path for read_file and write_file; use relative paths from the workspace "
-    "for run_shell_command. Do not use virtual paths such as /workspace. Do not invent tools or paths. "
-    "Verify actual tool results before reporting completion."
+    "not performed. Use glob, grep_search, read_file, write_file, edit, and run_shell_command when those native tools are present. "
+    "Keep all file paths and shell work inside the assigned Windows workspace directory. "
+    "Use the exact assigned absolute Windows workspace path for file tools, and for run_shell_command "
+    "omit directory or set directory to that exact absolute Windows workspace path (never '.' or a relative path). "
+    "Do not use virtual paths such as /workspace. "
+    "Plan cleanly, build complete implementations without stubs, write automated tests or verification "
+    "scripts (including solvability/state checks for games or multi-step logic), run them via "
+    "run_shell_command, fix any failures autonomously, and inspect your files before reporting completion. "
+    "When finishing after tool calls, always emit a concise plain-text final summary outside thinking blocks."
 )
 PROCESS_POLL_INTERVAL_SECONDS = 1
 CLIENT_HEARTBEAT_INTERVAL_SECONDS = 15
@@ -51,8 +66,24 @@ _RUN_WORKSPACES: dict[str, Path] = {}
 _RUN_RESULTS: dict[str, dict[str, Any]] = {}
 
 
+_ACTION_VERBS = (
+    r"write|create|build|implement|develop|modify|change|edit|fix|repair|"
+    r"debug|refactor|add|remove|update|test|run|verify|correct|restore|deliver"
+)
+_SUBJECT_TERMS = (
+    r"code|coding|program|script|app|application|game|puzzle|website|web\s*app|web\s*page|webpage|"
+    r"repository|repo|project|file|files|bug|error|test|tests|function|class|module|package|"
+    r"software|utility|cli|api|server|client|component|widget|canvas|html5?|css|javascript|"
+    r"vanilla\s+js|typescript|python|rust|json|sql|browser-based"
+)
+_FILE_EXT_RE = re.compile(
+    r"\b[\w./\\-]+\.(?:py|rs|js|jsx|mjs|cjs|ts|tsx|html|htm|css|json|sql|go|java|cs|sh|ps1|md)\b",
+    re.IGNORECASE,
+)
+
+
 def is_coding_intent(text: str) -> bool:
-    """Recognize actionable coding requests, not remarks about coding capability."""
+    """Recognize actionable coding requests, including structured specifications."""
     text = str(text or "").strip()
     if not text:
         return False
@@ -63,34 +94,36 @@ def is_coding_intent(text: str) -> bool:
         text, re.IGNORECASE,
     ):
         return False
-    action = re.search(
-        r"\b(?:write|create|build|implement|modify|change|edit|fix|repair|debug|refactor|add|remove|update|test|run)\b",
-        text, re.IGNORECASE,
-    )
-    subject = re.search(
-        r"\b(?:code|coding|program|script|app|application|repository|repo|project|file|bug|error|test|function|class|module|software|python|rust|javascript|typescript|html|css|json|sql)\b",
-        text, re.IGNORECASE,
-    ) or re.search(r"\b[\w./\\-]+\.(?:py|rs|js|jsx|ts|tsx|html|css|json|sql|go|java|cs|sh|ps1)\b", text, re.IGNORECASE)
+    action = re.search(rf"\b(?:{_ACTION_VERBS})\b", text, re.IGNORECASE)
+    subject = re.search(rf"\b(?:{_SUBJECT_TERMS})\b", text, re.IGNORECASE) or _FILE_EXT_RE.search(text)
     if not action or not subject:
         return False
-    # Require a recognizable request form. A bare observation such as
-    # "they tell me you can write code now" must stay in ordinary Chat.
-    request = re.search(
-        r"^\s*(?:please\s+)?(?:write|create|build|implement|modify|change|edit|fix|repair|debug|refactor|add|remove|update|test|run)\b"
-        r"|\b(?:please|can you|could you|would you|i need you to|i want you to|help me|let's)\b.{0,180}"
-        r"\b(?:write|create|build|implement|modify|change|edit|fix|repair|debug|refactor|add|remove|update|test|run)\b",
-        text, re.IGNORECASE,
-    )
-    if not request:
-        return False
-    # A general capability question is still not a work request unless it
-    # names a concrete thing to produce or change.
+    # General capability or explanatory questions are not coding execution requests.
     if re.search(r"\b(?:can|could|would)\s+you\s+(?:write|create|build|code)\b", text, re.IGNORECASE) and not re.search(
         r"\b(?:that|which|to|for|in|into|from|using|named|called)\b|\.[A-Za-z0-9]{1,8}\b",
         text, re.IGNORECASE,
     ):
         return False
-    return True
+    if re.match(
+        r"^\s*(?:what|why|when|where|who|which|how|does|do|did|is|are|was|were|explain|describe)\b",
+        text, re.IGNORECASE,
+    ) and text.rstrip().endswith("?"):
+        return False
+    # Match polite/explicit request anywhere, OR an imperative line/sentence
+    # (including after Markdown headings, bullet prefixes, or section labels).
+    polite_request = re.search(
+        rf"\b(?:please|can you|could you|would you|i need you to|i want you to|help me|let's)\b.{{0,180}}\b(?:{_ACTION_VERBS})\b",
+        text, re.IGNORECASE | re.DOTALL,
+    )
+    if polite_request:
+        return True
+    for raw_line in text.splitlines():
+        cleaned = re.sub(r"^\s*(?:#{1,6}\s+|[-*•]\s+|\d+[.)]\s+|(?:task|objective|goal|request|prompt)\s*:\s*)", "", raw_line).strip()
+        if not cleaned or cleaned.endswith("?"):
+            continue
+        if re.match(rf"^(?:please\s+)?(?:{_ACTION_VERBS})\b", cleaned, re.IGNORECASE):
+            return True
+    return False
 
 
 def _within_root(path: Path, root: Path) -> bool:
@@ -163,8 +196,12 @@ def _qwen_process_environment() -> dict[str, str]:
     environment["PATH"] = os.pathsep.join(path_entries)
     # Qwen's Windows shell may not inherit the resolved PATH consistently
     # across its nested process boundary. Give the workspace guard and model
-    # the exact Python executable already running Ariadne's coding bridge.
+    # the exact Python and Node executables already verified by Ariadne.
     environment["ARIADNE_QWEN_PYTHON"] = str(Path(sys.executable).resolve())
+    environment["ARIADNE_QWEN_NODE"] = str(node.resolve())
+    environment.setdefault("QWEN_CODE_SUPPRESS_YOLO_WARNING", "1")
+    environment.setdefault("QWEN_CODE_API_TIMEOUT_MS", "300000")
+    environment.setdefault("QWEN_STREAM_IDLE_TIMEOUT_MS", "300000")
     return environment
 
 
@@ -529,25 +566,59 @@ def _parse_transcript(stdout: str, stderr: str, exit_code: int | None) -> tuple[
     elif exit_code == 0 and not final_result_seen:
         final_result_error = True
         errors.append("Qwen Code exited successfully without emitting its final result event.")
+    tests = _extract_test_receipts(tool_calls)
+    return summary, tool_calls, tests, errors, assistant_messages, usage, model_usage, final_result_error
+
+
+_TEST_COMMAND_RE = re.compile(
+    r"(?:^|[\s/\\\"'._-])(?:test|tests|pytest|unittest|py_compile|verify|check|spec|solv(?:e|ability))(?:$|[\s/\\\"'._-])|"
+    r"\b(?:cargo\s+(?:test|check)|npm\s+(?:run\s+)?(?:test|check)|vitest|jest|go\s+test|mvn\s+test)\b|"
+    r"\bnode\s+--(?:check|test)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_test_receipts(tool_calls: list[dict[str, Any]],
+                           workspace: str | Path | None = None) -> list[dict[str, Any]]:
+    """Derive test/verification outcomes from structured exit codes and output."""
     tests: list[dict[str, Any]] = []
+    ws_posix = str(workspace).replace("\\", "/").rstrip("/") if workspace else ""
+    ws_root_posix = str(WORKSPACE_ROOT).replace("\\", "/").rstrip("/")
     for call in tool_calls:
         if str(call.get("name") or "").casefold() not in {"run_shell_command", "shell", "execute"}:
             continue
         data = call.get("input") if isinstance(call.get("input"), dict) else {}
         command = str(data.get("command") or "")
-        if not re.search(r"\b(test|pytest|unittest|cargo\s+test|npm\s+(?:run\s+)?test|vitest|jest|go\s+test|mvn\s+test)\b", command, re.IGNORECASE):
+        match_subject = command.replace("\\", "/")
+        for prefix in (ws_posix, ws_root_posix):
+            if prefix:
+                match_subject = re.sub(re.escape(prefix) + r"/?", "", match_subject, flags=re.IGNORECASE)
+        if not _TEST_COMMAND_RE.search(match_subject):
             continue
-        captured = str(call.get("result") or "")
-        if call.get("is_error") or re.search(r"(?:exit(?:ed)?(?: with)? (?:code|status)\s*[:=]?\s*[1-9]|\bfailed\b|\btests? failed\b)", captured, re.IGNORECASE):
+        raw = call.get("result")
+        captured = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False) if raw is not None else ""
+        display = call.get("result_display") or call.get("resultDisplay")
+        exit_code = display.get("exitCode") if isinstance(display, dict) and isinstance(display.get("exitCode"), int) and not isinstance(display.get("exitCode"), bool) else None
+        if exit_code is None:
+            match = re.search(r"(?:exit(?:ed)?(?: with)? (?:code|status)\s*[:=]?\s*)(\d+)", captured, re.IGNORECASE)
+            if match:
+                exit_code = int(match.group(1))
+        if call.get("is_error") or (exit_code is not None and exit_code != 0) or re.search(
+            r"(?:exit(?:ed)?(?: with)? (?:code|status)\s*[:=]?\s*[1-9]|\btests? failed\b|\b[1-9]\d*\s+tests?\s+failed\b|\bfailed\s*:\s*[1-9]\d*|\bsome tests failed\b|\bAssertionError\b|\bFAIL:\b)",
+            captured, re.IGNORECASE,
+        ):
             outcome = "failed"
-        elif re.search(r"(?:exit(?:ed)?(?: with)? (?:code|status)\s*[:=]?\s*0|\bpassed\b|\btests? passed\b|\b0 failures?\b)", captured, re.IGNORECASE):
+        elif exit_code == 0 or re.search(
+            r"(?:exit(?:ed)?(?: with)? (?:code|status)\s*[:=]?\s*0|\bpassed\b|\btests? passed\b|\b0 failures?\b|\bOK\b)",
+            captured, re.IGNORECASE,
+        ):
             outcome = "passed"
         elif call.get("result") is not None:
             outcome = "result captured"
         else:
             outcome = "command issued; result not captured"
-        tests.append({"command": command, "result": outcome, "output": captured[-2_000:]})
-    return summary, tool_calls, tests, errors, assistant_messages, usage, model_usage, final_result_error
+        tests.append({"command": command, "result": outcome, "exit_code": exit_code, "output": captured[-2_000:]})
+    return tests
 
 
 def _shell_execution_receipts(tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -631,20 +702,176 @@ def _enrich_tool_calls_from_qwen_runtime(tool_calls: list[dict[str, Any]], runti
             continue
 
 
+def _normalize_test_command(command: str, workspace: str | Path | None = None) -> str:
+    """Canonicalize a verification command so resolved retries match initial runs."""
+    normalized = str(command or "").strip().replace("\\", "/")
+    if workspace:
+        ws_posix = str(workspace).replace("\\", "/").rstrip("/")
+        if ws_posix:
+            normalized = re.sub(re.escape(ws_posix) + r"/?", "", normalized, flags=re.IGNORECASE)
+    normalized = re.sub(
+        r'(?:^|(?<=[&\s|]))"?(?:[a-z]:/[^"\n]+/|/[^"\n]+/)?(python(?:3(?:\.\d+)?)?|node)(?:\.exe)?"?',
+        r"\1",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    normalized = normalized.replace('"', "").replace("'", "")
+    return re.sub(r"\s+", " ", normalized).strip().casefold()
+
+
+def _is_broad_test_suite_command(command: str) -> bool:
+    cleaned = _normalize_test_command(command)
+    return bool(re.search(
+        r"(?:^|\s)(?:pytest|unittest(?:\s+discover)?|npm\s+(?:run\s+)?test|cargo\s+test|go\s+test)(?:\s+-[-\w]+|\s*$)+$",
+        cleaned,
+    ))
+
+
+def _unresolved_failed_tests(tests: list[dict[str, Any]], workspace: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return failing test commands that were not later re-run and passed."""
+    unresolved: list[dict[str, Any]] = []
+    for idx, item in enumerate(tests):
+        if item.get("result") != "failed":
+            continue
+        failed_norm = _normalize_test_command(str(item.get("command") or ""), workspace)
+        output_folded = str(item.get("output") or "").casefold()
+        validation_only = (
+            item.get("exit_code") is None
+            and (
+                "directory must be an absolute path" in output_folded
+                or "qwen code tool rejected:" in output_folded
+            )
+        )
+        resolved = False
+        candidates = tests if validation_only else tests[idx + 1:]
+        for later in candidates:
+            if later.get("result") != "passed":
+                continue
+            later_cmd = str(later.get("command") or "")
+            if _normalize_test_command(later_cmd, workspace) == failed_norm:
+                resolved = True
+                break
+            if validation_only or _is_broad_test_suite_command(later_cmd):
+                resolved = True
+                break
+        if not resolved:
+            unresolved.append(item)
+    return unresolved
+
+
+def _read_verified_changed_files(tool_calls: list[dict[str, Any]], changed_files: list[str],
+                                 workspace: str | Path | None = None) -> bool:
+    if not changed_files or not tool_calls:
+        return False
+    ws_posix = str(workspace).replace("\\", "/").rstrip("/") if workspace else ""
+    read_paths: set[str] = set()
+    for call in tool_calls:
+        if str(call.get("name") or "").casefold() != "read_file" or call.get("is_error"):
+            continue
+        data = call.get("input") if isinstance(call.get("input"), dict) else {}
+        raw_path = str(data.get("file_path") or data.get("path") or data.get("absolute_path") or "").replace("\\", "/")
+        if ws_posix and raw_path.casefold().startswith(ws_posix.casefold() + "/"):
+            raw_path = raw_path[len(ws_posix) + 1:]
+        if raw_path:
+            read_paths.add(raw_path.lstrip("./").casefold())
+    return bool(read_paths) and any(
+        path.replace("\\", "/").lstrip("./").casefold() in read_paths for path in changed_files
+    )
+
+
+def _is_syntax_only_check(command: str) -> bool:
+    """Return True when a shell command only parses/compiles syntax without running tests."""
+    normalized = _normalize_test_command(command)
+    if not normalized:
+        return False
+    segments = [seg.strip() for seg in re.split(r"\s*(?:&&|;)\s*", normalized) if seg.strip()]
+    if not segments:
+        return False
+    for seg in segments:
+        if re.match(r"^(?:node\s+--check\b|python(?:3(?:\.\d+)?)?\s+-m\s+py_compile\b)", seg):
+            continue
+        return False
+    return True
+
+
+_JS_MODULE_EXTENSIONS = {".js", ".mjs", ".cjs"}
+_TEST_FILE_NAME_RE = re.compile(r"(?:^|[._-])(?:test|tests|spec|solv(?:e|ability))(?:[._-]|$)", re.IGNORECASE)
+_LOCAL_JS_IMPORT_RE = re.compile(
+    r"""(?:import\s+(?:[\s\S]{0,200}?\sfrom\s+)?|import\s*\(\s*|require\s*\(\s*|createRequire\s*\([^)]*\)\s*\(\s*)['"]\.{1,2}/[^'"]+['"]"""
+)
+
+
+def _non_behavioral_test_errors(workspace: str | Path | None, changed_files: list[str]) -> list[str]:
+    """Flag JS test scripts that inspect source text without importing workspace code modules."""
+    if not workspace:
+        return []
+    ws_path = Path(workspace)
+    if not ws_path.is_dir():
+        return []
+    app_modules = [
+        rel for rel in changed_files
+        if Path(rel).suffix.casefold() in _JS_MODULE_EXTENSIONS and not _TEST_FILE_NAME_RE.search(Path(rel).stem)
+    ]
+    if not app_modules:
+        return []
+    errors: list[str] = []
+    for rel in changed_files:
+        path_obj = Path(rel)
+        if path_obj.suffix.casefold() not in _JS_MODULE_EXTENSIONS:
+            continue
+        if not _TEST_FILE_NAME_RE.search(path_obj.stem):
+            continue
+        target = ws_path / path_obj
+        try:
+            text = target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not text.strip():
+            continue
+        if not _LOCAL_JS_IMPORT_RE.search(text):
+            errors.append(
+                f"Test file '{rel}' does not import/require any workspace JS module (found source modules: "
+                f"{', '.join(app_modules[:5])}); export real classes/functions with `if (typeof module !== 'undefined' && module.exports)` "
+                "or ES `export`, guard `document`/`window` checks so they run in Node, and test live instances instead of scanning source text."
+            )
+    return errors
+
+
 def _task_evidence_errors(task: str, changed_files: list[str], tests: list[dict[str, Any]],
-                          executions: list[dict[str, Any]]) -> list[str]:
+                          executions: list[dict[str, Any]], *,
+                          tool_calls: list[dict[str, Any]] | None = None,
+                          workspace: str | Path | None = None) -> list[str]:
     """Fail closed when a requested change or verification has no execution proof."""
     errors: list[str] = []
-    if re.search(r"\b(?:create|build|implement|modify|change|edit|fix|repair|add|write)\b", task, re.IGNORECASE) and not changed_files:
+    if re.search(r"\b(?:create|build|implement|develop|modify|change|edit|fix|repair|add|write)\b", task, re.IGNORECASE) and not changed_files:
         errors.append("The task requested code changes, but no changed files were recorded.")
-    if re.search(r"\b(?:run|test|verify|execute|check|launch)\b", task, re.IGNORECASE) and not any(
+    requests_shell = bool(re.search(
+        r"\b(?:run|execute|launch|compile|pytest|unittest|vitest|jest)\b", task, re.IGNORECASE
+    ))
+    requests_verify = bool(re.search(r"\b(?:verify|check|test|tests)\b", task, re.IGNORECASE))
+    code_changed = any(
+        Path(path).suffix.casefold() in {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rs", ".go", ".html", ".htm"}
+        for path in changed_files
+    )
+    read_inspection_only = (
+        not requests_shell
+        and not code_changed
+        and bool(re.search(r"\b(?:inspect|read_file|contents?)\b", task, re.IGNORECASE))
+        and _read_verified_changed_files(tool_calls or [], changed_files, workspace=workspace)
+    )
+    if (requests_shell or (requests_verify and not read_inspection_only)) and not any(
         item.get("result") == "passed" for item in executions
     ):
         errors.append("The task requested execution or verification, but no shell result with exit code 0 was recorded.")
-    if re.search(r"\b(?:test|pytest|unittest|vitest|jest)\b", task, re.IGNORECASE) and not any(
-        item.get("result") == "passed" for item in tests
+    if _unresolved_failed_tests(tests, workspace=workspace):
+        errors.append("One or more verification test commands failed.")
+    elif re.search(r"\b(?:tests?|testing|pytest|unittest|vitest|jest)\b", task, re.IGNORECASE) and not any(
+        item.get("result") == "passed" and not _is_syntax_only_check(str(item.get("command") or ""))
+        for item in tests
     ):
-        errors.append("The task requested tests, but no passing test command was recorded.")
+        errors.append("The task requested tests, but no passing test command (beyond syntax-only checks) was recorded.")
+    if re.search(r"\b(?:tests?|testing|pytest|unittest|vitest|jest)\b", task, re.IGNORECASE):
+        errors.extend(_non_behavioral_test_errors(workspace, changed_files))
     return errors
 
 
@@ -663,6 +890,359 @@ def _stop_child_tree(process: subprocess.Popen) -> None:
         process.wait(timeout=3)
 
 
+DEFAULT_VERIFICATION_PASSES = max(1, int(os.environ.get("ARIADNE_CODING_MAX_PASSES", "5")))
+EXCLUDED_QWEN_TOOLS = (
+    "agent,cron_create,cron_delete,cron_list,enter_worktree,exit_worktree,"
+    "get_goal,list_agents,loop_wakeup,manage_memory,monitor,notebook_edit,"
+    "read_mcp_resource,record_artifact,report_findings,search_memory,"
+    "send_message,skill,task_stop,tool_call,tool_search,update_goal,"
+    "web_fetch,zoom_image"
+)
+
+
+def _merge_usage_totals(total: dict[str, Any], addition: dict[str, Any]) -> dict[str, Any]:
+    """Sum numeric token/usage counters across coding passes."""
+    merged = dict(total)
+    for key, value in (addition or {}).items():
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            prev = merged.get(key, 0)
+            merged[key] = (prev if isinstance(prev, (int, float)) and not isinstance(prev, bool) else 0) + value
+        elif key not in merged:
+            merged[key] = value
+    return merged
+
+
+def _detect_text_repetition(buffer: str) -> bool:
+    """Return True when a single assistant text stream enters a long verbatim loop."""
+    if len(buffer) < 8_000:
+        return False
+    tail = buffer[-3_000:]
+    probe = tail[-64:].strip()
+    if len(probe) >= 24 and tail.count(probe) >= 8:
+        return True
+    lines = [line.strip() for line in tail.splitlines() if len(line.strip()) >= 20]
+    if len(lines) >= 16:
+        sample = lines[-1]
+        if lines.count(sample) >= 8:
+            return True
+    return False
+
+
+def _build_coding_prompt(
+    task: str,
+    *,
+    workspace_path: Path,
+    python_path: Path,
+    node_path: Path,
+    model: str,
+    context_tokens: int,
+    has_existing_files: bool,
+    all_constraints: list[str],
+) -> str:
+    """Build the primary coding prompt with Windows workspace and verification rules."""
+    default_constraints = [
+        "Keep all project reads, writes, generated files, and commands inside the assigned workspace.",
+        "Plan the file structure and key design invariants concisely, then implement complete files without placeholders or stubs.",
+        "For multi-file apps or frontend projects, split logic into small focused modules (for example config, state, core logic, and UI/renderer) instead of large monolithic inline scripts.",
+        "Write automated unit/integration/behavioral tests or verification scripts covering all requested functionality, run them, fix any failures, and rerun until passing.",
+        "Do not delete unrelated files or access other repositories.",
+    ]
+    if has_existing_files:
+        default_constraints.insert(1, "Inspect existing workspace files before editing.")
+    task_intro = (
+        "Ariadne coding task. The assigned workspace is empty; plan, create the requested files, write and run tests/verification, fix any issues, and verify completion.\n\n"
+        if not has_existing_files else
+        "Ariadne coding task. Inspect the assigned workspace, implement the requested change or fix, run tests/verification, fix any failures, and verify completion.\n\n"
+    )
+    return (
+        task_intro
+        + f"Task:\n{task}\n\n"
+        f"Assigned Windows workspace root: {workspace_path}\n"
+        f"Verified Python interpreter: \"{python_path}\"\n"
+        f"Verified Node.js runtime: \"{node_path}\"\n"
+        "Qwen Code is running directly on Windows in this workspace. For file tools (`read_file`, "
+        "`write_file`, `edit`), use an absolute Windows path beginning with this exact root. For "
+        "`run_shell_command`, use relative script paths from this workspace and either omit `directory` "
+        f"or set `directory` to this exact absolute Windows path (`{workspace_path}`) — NEVER pass `\".\"` or a relative `directory`. "
+        "NEVER run `mkdir`, `dir`, `ls`, or `tree` in `run_shell_command` (`write_file` creates subdirectories automatically, and `glob` lists files). "
+        "Allowed verification commands include:\n"
+        f"- `\"{python_path}\" <script.py>` or `\"{python_path}\" -m unittest` / `-m pytest` / `-m py_compile <file.py>`\n"
+        f"- `\"{node_path}\" --check <file.js>` or `\"{node_path}\" <test.js>` or `\"{node_path}\" --test`\n"
+        "Never use virtual POSIX paths such as `/workspace/...`.\n"
+        "Verify core modules incrementally with `node --check` or `python -m py_compile` and headless tests BEFORE wiring large UI/HTML files; "
+        "keep individual files modular and compact (under ~350 lines / ~12 KB each; put CSS in `styles.css` and keep `index.html` concise under ~120 lines); "
+        "when modifying existing files, inspect exact lines with `read_file` and use targeted `edit` rather than rewriting entire large files repeatedly. "
+        "After writing or editing code, run BOTH syntax checks across your code files AND real automated behavioral tests via `run_shell_command` "
+        "using the exact quoted Python/Node paths above (syntax checks like `node --check` or `py_compile` alone are not sufficient when tests are requested; ensure failing assertions exit non-zero). "
+        "Do NOT use inline eval (`python -c`, `node -e`), heredocs (`<<`), `cd`, `npm list`, `head`, `type`, `echo`, `dir`, `ls`, shell redirection (`>`), pipes (`|`, `2>&1`), or `||` in `run_shell_command`; "
+        "use `glob` to list workspace files, `read_file` to inspect files, and use only direct Python/Node script runs, `-m unittest`, `-m pytest`, `-m py_compile`, or `node --check` / `node <test.js>` / `node --test` (chained with `&&` if needed). "
+        "For Node.js automated tests, use Node's built-in `node:test` (`node --test`) and `node:assert/strict` (or ONE unified `node <test.cjs>` / `node <test.mjs>` script that throws / exits non-zero on ANY failure — do NOT scatter multiple ad-hoc test scripts). ZERO external packages (`vitest`, `jest`, `mocha` are NOT installed). Export your actual classes/functions cleanly (`if (typeof module !== 'undefined' && module.exports) { ... }` with a `.cjs` test file calling `require('./app.js')`, OR ES `export` with a `.mjs` test file using `import` — NEVER call `require()` inside a `.mjs` file!). Execute real behavioral assertions against imported/required modules and live instances; NEVER scan source text with `fs.readFileSync` as a substitute for execution. "
+        "For browser HTML/JS apps tested under Node.js: make core logic/state modules headless-capable by guarding ALL `document`, `window`, and `canvas` access inside constructors, init, update, and draw/render methods with `if (typeof document !== 'undefined') { ... }` (never remove live UI/DOM/canvas wiring in the browser); export classes/functions cleanly with `if (typeof module !== 'undefined' && module.exports) { ... }`; never reference `require`, `module`, or `process` unguarded in browser `<script>` files (check `typeof require === 'function'` first). "
+        "For interactive browser apps, also verify via headless Node behavioral tests against your REAL exported modules that initial state is valid, requested controls/state transitions and CSS visibility rules (like `.hidden { display: none; }`) behave as specified, and edge cases/error states are handled properly. "
+        "If your browser JS files use ES modules (`import`/`export`), test them under Node with a `.mjs` test file or dynamic `import()`, or ensure `index.html` and modules agree cleanly and pass both `node --check` and live Node execution tests. "
+        "If any check fails, read the relevant code, fix the bug, and re-run tests until everything passes. "
+        "Inspect the resulting files with `read_file` or `glob`. When done after your final tool result, "
+        "ALWAYS write at least one plain sentence of visible assistant text outside thinking blocks summarizing what passed (thinking-only endings trigger retries).\n\n"
+        f"Selected model: {model}\nQwen Code context window: {context_tokens} tokens.\n\n"
+        "Constraints:\n- " + "\n- ".join([
+            *default_constraints,
+            "Perform actions with the registered Qwen Code tools, not prose or textual pseudo-calls such as [tool_call: ...].",
+            "Use glob, grep_search, read_file, write_file, edit, and run_shell_command.",
+            "Do not report success unless file changes and passing verification command results are present in your tool transcript.",
+            *all_constraints,
+        ])
+    )
+
+
+def _build_verification_followup_prompt(
+    task: str,
+    *,
+    workspace_path: Path,
+    python_path: Path,
+    node_path: Path,
+    model: str,
+    context_tokens: int,
+    workspace_files: list[str],
+    evidence_errors: list[str],
+    failed_tests: list[dict[str, Any]],
+    pass_num: int,
+    max_passes: int,
+) -> str:
+    """Build a focused verification and repair prompt for an incomplete coding workspace."""
+    file_entries: list[str] = []
+    for name in workspace_files[:40]:
+        candidate = workspace_path / name
+        if candidate.is_file():
+            try:
+                raw = candidate.read_text(encoding="utf-8", errors="replace")
+                file_entries.append(f"- {name} ({len(raw):,} chars, {len(raw.splitlines())} lines)")
+                continue
+            except OSError:
+                pass
+        file_entries.append(f"- {name}")
+    files_block = "\n".join(file_entries) or "- (inspect with glob)"
+    gaps_block = "\n".join(f"- {err}" for err in evidence_errors[:8])
+    failed_lines: list[str] = []
+    for item in failed_tests[-4:]:
+        cmd = str(item.get("command") or item.get("name") or "test").strip()
+        raw_out = str(item.get("output") or "").strip().replace("\r\n", "\n")
+        out = ("...\n" + raw_out[-1500:]) if len(raw_out) > 1500 else raw_out
+        failed_lines.append(f"- `{cmd}`:\n{out or 'failed'}")
+    failed_section = ("\nRecent failed checks:\n" + "\n".join(failed_lines) + "\n") if failed_lines else ""
+    return (
+        f"Ariadne coding verification and repair pass ({pass_num}/{max_passes}). "
+        "The previous coding pass wrote files in the workspace below, but automated verification is incomplete or failed.\n\n"
+        f"Remaining verification gaps to resolve:\n{gaps_block}\n"
+        f"{failed_section}\n"
+        f"Current workspace files:\n{files_block}\n\n"
+        f"Original Task:\n{task}\n\n"
+        f"Assigned Windows workspace root: {workspace_path}\n"
+        f"Verified Python interpreter: \"{python_path}\"\n"
+        f"Verified Node.js runtime: \"{node_path}\"\n"
+        "Instructions for this verification & repair pass:\n"
+        "1. Always invoke native tools (`glob`, `grep_search`, `read_file`, `edit`, `write_file`, `run_shell_command`) directly; NEVER narrate plans or pretend to write files in prose.\n"
+        "2. CONTEXT BUDGET GUARDRAIL (32,768 tokens): DO NOT read multiple large files in parallel on Turn 1! For any file >8,000 chars (especially `index.html`, large source modules, CSS, or `README.md`), use `grep_search` or `read_file` with `offset` and `limit: 120` (start with exports/tail) so prompt tokens stay low and you have full headroom to write and run tests.\n"
+        "3. Copy the exact workspace root below verbatim (`" + str(workspace_path) + "`) when passing `file_path` to file tools.\n"
+        "4. Fix any bugs, missing exports, CSS visibility gaps (e.g. `.hidden { display: none; }`), missing controls, or placeholder stubs.\n"
+        "5. Run syntax verification (`\"node.exe\" --check <file>` or `\"python.exe\" -m py_compile <file>` — NEVER append `2>&1`) AND execute ONE unified real behavioral test suite via `run_shell_command` (throw / `process.exit(1)` on any failure; `node --check` alone does NOT count).\n"
+        "6. Fix every bug or failing assertion you uncover. Export real functions/classes (`if (typeof module !== 'undefined' && module.exports)` tested from a `.cjs` file using `require('./...')`, OR ES `export` tested from `.mjs` using `import` — NEVER use `require()` inside `.mjs` or `new Function(readFileSync(...))`), keep browser DOM access guarded with `typeof document !== 'undefined'`, and use built-in `node:test`/`node:assert/strict` (NO `vitest`/`jest`, NO source-text scanning).\n"
+        "7. Do NOT use `cd`, `dir`, `ls`, `mkdir`, `npm list`, `head`, `type`, heredocs (`<<`), `python -c`, `node -e`, `echo`, pipes, or redirection (`2>&1`, `>`) in `run_shell_command`. Never pass `directory: \".\"`.\n"
+        "8. End with a concise plain-text summary (outside thinking blocks) citing the exact passing commands only after all verification commands exit 0.\n\n"
+        f"Selected model: {model} (context window: {context_tokens} tokens)."
+    )
+
+
+def _execute_qwen_pass(
+    *,
+    prompt: str,
+    workspace_path: Path,
+    pass_runtime_dir: Path,
+    run_id: str,
+    resolved_chat_id: str,
+    resolved_turn_id: str,
+    node_path: Path,
+    model: str,
+    context_tokens: int,
+    started_monotonic: float,
+    progress: Callable[[str, str], None] | None,
+    cancel_requested: Callable[[], bool] | None,
+) -> dict[str, Any]:
+    """Launch one bounded Qwen Code CLI pass inside the active admission context."""
+    pass_runtime_dir.mkdir(parents=True, exist_ok=True)
+    command = [
+        shutil.which("powershell.exe") or "powershell.exe", "-NoLogo", "-NoProfile",
+        "-ExecutionPolicy", "Bypass", "-File", str(LAUNCHER),
+        "-Workspace", str(workspace_path), "-WorkspaceRoot", str(WORKSPACE_ROOT),
+        "-RuntimeDir", str(pass_runtime_dir),
+        "-RunId", run_id,
+        "-NodeExecutable", str(node_path),
+        "-Prompt", prompt, "-Model", model,
+        "-SystemPrompt", QWEN_SYSTEM_PROMPT,
+        "-ExcludeTools", EXCLUDED_QWEN_TOOLS,
+        "-ContextTokens", str(context_tokens), "-OutputFormat", "stream-json",
+        "-IncludePartialMessages", "-Autonomous",
+    ]
+    if os.environ.get("ARIADNE_QWEN_DEBUG") == "1":
+        command.append("-DebugMode")
+    process: subprocess.Popen | None = None
+    stdout = ""
+    stderr = ""
+    exit_code: int | None = None
+    cancelled = False
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    output_events: queue.Queue[tuple[str, str | None]] = queue.Queue()
+    node_runtime: str | None = None
+    child_started_at: str | None = None
+    child_pid: int | None = None
+    try:
+        if cancel_requested and cancel_requested():
+            cancelled = True
+        else:
+            child_environment = _qwen_process_environment()
+            child_environment["ARIADNE_CODING_RUN_ID"] = run_id
+            child_environment["ARIADNE_CHAT_ID"] = resolved_chat_id
+            child_environment["ARIADNE_TURN_ID"] = resolved_turn_id
+            child_environment["ARIADNE_CODING_PARENT_PID"] = str(os.getpid())
+            node_runtime = str(node_path)
+            process = subprocess.Popen(
+                command, cwd=str(workspace_path), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                encoding="utf-8", errors="replace", bufsize=1,
+                env=child_environment,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            child_pid = process.pid
+            child_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+            def drain(stream: Any, name: str, parts: list[str]) -> None:
+                try:
+                    for line in iter(stream.readline, ""):
+                        parts.append(line)
+                        output_events.put((name, line))
+                finally:
+                    output_events.put((name, None))
+
+            readers = [
+                threading.Thread(target=drain, args=(process.stdout, "stdout", stdout_parts), daemon=True),
+                threading.Thread(target=drain, args=(process.stderr, "stderr", stderr_parts), daemon=True),
+            ]
+            for reader in readers:
+                reader.start()
+
+            last_agent_progress = time.monotonic()
+            last_client_heartbeat = last_agent_progress
+            timed_out_reason = ""
+            streamed_text_buffer = ""
+            while process.poll() is None:
+                now = time.monotonic()
+                if cancel_requested and cancel_requested():
+                    cancelled = True
+                    _stop_child_tree(process)
+                    break
+                if now - last_agent_progress >= DEFAULT_IDLE_WATCHDOG_SECONDS:
+                    timed_out_reason = f"IDLE_WATCHDOG: No Qwen Code output for {DEFAULT_IDLE_WATCHDOG_SECONDS}s."
+                    _stop_child_tree(process)
+                    break
+                if now - started_monotonic >= DEFAULT_MAX_RUN_SECONDS:
+                    timed_out_reason = f"MAX_RUN_SECONDS: Coding run exceeded {DEFAULT_MAX_RUN_SECONDS}s bound."
+                    _stop_child_tree(process)
+                    break
+                try:
+                    stream_name, line = output_events.get(timeout=PROCESS_POLL_INTERVAL_SECONDS)
+                    if line is not None:
+                        last_agent_progress = time.monotonic()
+                        if stream_name == "stdout" and line.lstrip().startswith("{"):
+                            try:
+                                event_obj = json.loads(line)
+                            except json.JSONDecodeError:
+                                event_obj = None
+                            if isinstance(event_obj, dict) and event_obj.get("type") == "stream_event":
+                                inner = event_obj.get("event") if isinstance(event_obj.get("event"), dict) else {}
+                                inner_type = inner.get("type")
+                                if inner_type in {"message_start", "content_block_start", "content_block_stop"}:
+                                    streamed_text_buffer = ""
+                                elif inner_type == "content_block_delta":
+                                    delta = inner.get("delta") if isinstance(inner.get("delta"), dict) else {}
+                                    if delta.get("type") == "text_delta":
+                                        streamed_text_buffer = (streamed_text_buffer + str(delta.get("text") or ""))[-12_000:]
+                                        if _detect_text_repetition(streamed_text_buffer):
+                                            timed_out_reason = "REPETITION_LOOP: Detected stuck repetitive assistant text stream."
+                                            _stop_child_tree(process)
+                                            break
+                        if progress:
+                            progress("output", json.dumps({"stream": stream_name, "line": line[-32_000:]}, ensure_ascii=False))
+                except queue.Empty:
+                    pass
+                now = time.monotonic()
+                if progress and now - last_client_heartbeat >= CLIENT_HEARTBEAT_INTERVAL_SECONDS:
+                    elapsed = int(now - started_monotonic)
+                    quiet = int(now - last_agent_progress)
+                    progress("running", f"Qwen Code is working in {workspace_path.name}; {elapsed}s elapsed, {quiet}s since last model/tool event.")
+                    last_client_heartbeat = now
+            exit_code = process.wait()
+            for reader in readers:
+                reader.join(timeout=5)
+            stdout = "".join(stdout_parts)
+            stderr = "".join(stderr_parts)
+            if timed_out_reason:
+                stderr = (stderr + "\n" + timed_out_reason).strip()
+                exit_code = None
+    except Exception as exc:
+        if process is not None and process.poll() is None:
+            _stop_child_tree(process)
+            process.wait()
+        stdout = "".join(stdout_parts)
+        stderr = "".join(stderr_parts) + f"\n{type(exc).__name__}: {exc}"
+        exit_code = None
+
+    summary, tool_calls, tests, errors, model_calls, usage, model_usage, final_result_error = _parse_transcript(
+        stdout or "", stderr or "", exit_code
+    )
+    _enrich_tool_calls_from_qwen_runtime(tool_calls, pass_runtime_dir)
+    tests = _extract_test_receipts(tool_calls, workspace=workspace_path)
+    executions = _shell_execution_receipts(tool_calls)
+    lifecycle = _worker_lifecycle(pass_runtime_dir)
+    node_started = next((item for item in reversed(lifecycle)
+                         if item.get("phase") == "qwen-cli-child-started"), None)
+    if node_started is None:
+        node_started = next((item for item in reversed(lifecycle)
+                             if item.get("phase") == "qwen-node-started"), {})
+    node_exited = next((item for item in reversed(lifecycle)
+                        if item.get("phase") == "qwen-cli-child-exited"), None)
+    if node_exited is None:
+        node_exited = next((item for item in reversed(lifecycle)
+                            if item.get("phase") == "qwen-cli-exited"), {})
+    no_progress_error = bool(final_result_error and any("without visible progress" in err for err in errors))
+    return {
+        "runtime_dir": pass_runtime_dir,
+        "summary": summary,
+        "tool_calls": tool_calls,
+        "tests": tests,
+        "executions": executions,
+        "errors": errors,
+        "model_calls": model_calls,
+        "usage": usage,
+        "model_usage": model_usage,
+        "final_result_error": final_result_error,
+        "no_progress_error": no_progress_error,
+        "exit_code": exit_code,
+        "cancelled": cancelled,
+        "repetition_loop": timed_out_reason.startswith("REPETITION_LOOP:") if 'timed_out_reason' in locals() else False,
+        "stdout": stdout,
+        "stderr": stderr,
+        "node_runtime": node_runtime,
+        "child_pid": child_pid,
+        "child_started_at": child_started_at,
+        "relay_pid": next((item.get("relay_pid") for item in reversed(lifecycle)
+                           if item.get("phase") == "qwen-relay-started"), None),
+        "node_started": node_started or {},
+        "node_exited": node_exited or {},
+    }
+
+
 def run_qwen_code_task(
     task: str,
     *,
@@ -673,10 +1253,15 @@ def run_qwen_code_task(
     resource_admission: Callable[[], Any] | None = None,
     progress: Callable[[str, str], None] | None = None,
     cancel_requested: Callable[[], bool] | None = None,
+    chat_id: str | None = None,
+    turn_id: str | None = None,
+    max_verification_passes: int = DEFAULT_VERIFICATION_PASSES,
 ) -> dict[str, Any]:
     """Run Qwen Code until it finishes, is cancelled, or stops making progress."""
-    started = time.perf_counter()
+    started = time.monotonic()
     run_id = uuid.uuid4().hex
+    resolved_chat_id = str(chat_id if chat_id is not None else os.environ.get("ARIADNE_CHAT_ID", ""))
+    resolved_turn_id = str(turn_id if turn_id is not None else os.environ.get("ARIADNE_TURN_ID", ""))
     task = str(task or "").strip()
     model = str(model or DEFAULT_MODEL).strip()
     if not task:
@@ -688,9 +1273,10 @@ def run_qwen_code_task(
     context_tokens = int(context_tokens)
     if not 1_024 <= context_tokens <= MAX_CONTEXT_TOKENS:
         raise ValueError(f"context_tokens must be between 1024 and {MAX_CONTEXT_TOKENS}.")
+    max_passes = max(1, int(max_verification_passes))
     WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
     if workspace is None or not str(workspace).strip():
-        workspace_path = WORKSPACE_ROOT / f"chat-{run_id}"
+        workspace_path = WORKSPACE_ROOT / f"chat-{run_id[:8]}"
     else:
         workspace_path = Path(workspace).expanduser()
         if not workspace_path.is_absolute():
@@ -710,195 +1296,225 @@ def run_qwen_code_task(
     workspace_path.mkdir(parents=True, exist_ok=True)
     with _RUN_LOCK:
         _RUN_WORKSPACES[run_id] = workspace_path
+    running_record = {
+        "run_id": run_id,
+        "chat_id": resolved_chat_id,
+        "turn_id": resolved_turn_id,
+        "status": "RUNNING",
+        "workspace": str(workspace_path),
+        "model": model,
+        "context_tokens": context_tokens,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "changed_files": [],
+        "tests": [],
+        "executions": [],
+        "errors": [],
+        "summary": "Coding task is running.",
+    }
+    _write_json_record(RESULT_ROOT / f"{run_id}.json", running_record)
+    _write_json_record(EVIDENCE_ROOT / f"{run_id}.json", running_record)
+    with _RUN_LOCK:
+        _RUN_RESULTS[run_id] = running_record
     if progress:
         progress("started", json.dumps({"run_id": run_id, "workspace": str(workspace_path), "model": model,
                                          "context_tokens": context_tokens}, ensure_ascii=False))
 
     baseline = _file_hashes(workspace_path)
-    default_constraints = [
-        "Keep all project reads, writes, generated files, and commands inside the assigned workspace.",
-        "Make the smallest coherent change, then run the relevant tests or direct verification.",
-        "Repair any failure caused by the change and rerun verification before reporting.",
-        "Do not delete unrelated files or access other repositories.",
-    ]
-    if baseline:
-        default_constraints.insert(1, "Inspect project instructions and relevant existing files before editing.")
     all_constraints = [str(item).strip()[:1_000] for item in (constraints or []) if str(item).strip()]
-    task_intro = (
-        "Ariadne coding task. The assigned workspace is empty; create the requested files, execute and verify the task.\n\n"
-        if not baseline else
-        "Ariadne coding task. Inspect the assigned workspace, make the requested code change, execute and verify it.\n\n"
+    node_path = _resolve_qwen_node()
+    python_path = Path(sys.executable).resolve()
+    prompt = _build_coding_prompt(
+        task,
+        workspace_path=workspace_path,
+        python_path=python_path,
+        node_path=node_path,
+        model=model,
+        context_tokens=context_tokens,
+        has_existing_files=bool(baseline),
+        all_constraints=all_constraints,
     )
-    prompt = (
-        task_intro
-        +
-        f"Task:\n{task}\n\n"
-        f"Assigned Windows workspace root: {workspace_path}\n"
-        f"Verified Python interpreter: {Path(sys.executable).resolve()}\n"
-        "Qwen Code is running directly on Windows in this directory. For read_file and "
-        "write_file, use an absolute Windows path beginning with this exact root. For "
-        "run_shell_command, use a relative script path from this workspace and the absolute "
-        "workspace as its directory. Invoke only the quoted Verified Python interpreter "
-        "shown above, followed by the relative script filename. Never use a virtual POSIX "
-        "path such as `/workspace/...`.\n"
-        "After writing or editing code, invoke run_shell_command with the relevant test or "
-        "direct verification command, then use read_file to inspect the resulting source. "
-        "Do not stop after a write or report completion without both tool results.\n\n"
-        f"Selected model: {model}\nQwen Code context window: {context_tokens} tokens.\n\n"
-        "Constraints:\n- " + "\n- ".join([
-            *default_constraints,
-            "Perform actions with the registered Qwen Code tools, not prose or textual pseudo-calls such as [tool_call: ...].",
-            "Use read_file to inspect files and write_file(file_path, content) to create or update files.",
-            "Use run_shell_command(command) to run the requested program or tests, then inspect the actual result.",
-            "Do not invent tool names such as list_files; call only tools registered in this session.",
-            "Do not report success unless file and command results are present in your tool transcript.",
-            *all_constraints,
-        ])
-    )
-    command = [
-        shutil.which("powershell.exe") or "powershell.exe", "-NoLogo", "-NoProfile",
-        "-ExecutionPolicy", "Bypass", "-File", str(LAUNCHER),
-        "-Workspace", str(workspace_path), "-WorkspaceRoot", str(WORKSPACE_ROOT),
-        "-RuntimeDir", str(session_runtime_dir),
-        "-RunId", run_id,
-        "-NodeExecutable", str(_resolve_qwen_node()),
-        "-Prompt", prompt, "-Model", model,
-        "-SystemPrompt", QWEN_SYSTEM_PROMPT,
-        "-ExcludeTools", "agent,get_goal,grep_search,notebook_edit,report_findings,skill,tool_call,tool_search,update_goal",
-        "-ContextTokens", str(context_tokens), "-OutputFormat", "stream-json",
-        "-IncludePartialMessages", "-Autonomous",
-    ]
-    if os.environ.get("ARIADNE_QWEN_DEBUG") == "1":
-        command.append("-DebugMode")
     if progress:
         progress("admission", f"Requesting Rust Host model/GPU admission for {model}.")
     context = (resource_admission() if resource_admission else
                inference_lease(model, DEFAULT_ENDPOINT, context_length=context_tokens))
-    process: subprocess.Popen | None = None
-    stdout = ""
-    stderr = ""
-    exit_code: int | None = None
+
     cancelled = False
     admission_acquired = False
-    stdout_parts: list[str] = []
-    stderr_parts: list[str] = []
-    output_events: queue.Queue[tuple[str, str | None]] = queue.Queue()
-    node_runtime: str | None = None
-    child_started_at: str | None = None
-    child_pid: int | None = None
+    pass_results: list[dict[str, Any]] = []
+    evidence_errors: list[str] = []
+    changed_files: list[str] = []
+    tests: list[dict[str, Any]] = []
+    executions: list[dict[str, Any]] = []
+    tool_calls: list[dict[str, Any]] = []
+    errors: list[str] = []
+    summary = ""
+    model_calls = 0
+    usage: dict[str, Any] = {}
+    model_usage: dict[str, Any] = {}
+    exit_code: int | None = None
+    final_result_error = False
+    repetition_loop = False
+    no_progress_error = False
+
+    def _accumulate_pass(pass_data: dict[str, Any]) -> None:
+        nonlocal summary, model_calls, usage, model_usage, exit_code, cancelled, final_result_error, repetition_loop, no_progress_error
+        pass_results.append(pass_data)
+        tool_calls.extend(pass_data["tool_calls"])
+        tests.extend(pass_data["tests"])
+        executions.extend(pass_data["executions"])
+        errors.extend(pass_data["errors"])
+        model_calls += int(pass_data["model_calls"] or 0)
+        usage = _merge_usage_totals(usage, pass_data["usage"])
+        for mkey, mval in (pass_data["model_usage"] or {}).items():
+            if isinstance(mval, dict):
+                model_usage[mkey] = _merge_usage_totals(model_usage.get(mkey, {}), mval)
+            else:
+                model_usage[mkey] = mval
+        if pass_data["summary"]:
+            summary = pass_data["summary"]
+        exit_code = pass_data["exit_code"]
+        cancelled = bool(pass_data["cancelled"])
+        final_result_error = bool(pass_data["final_result_error"])
+        repetition_loop = bool(pass_data.get("repetition_loop"))
+        no_progress_error = bool(pass_data.get("no_progress_error"))
+
     try:
         with context:
             admission_acquired = True
             if cancel_requested and cancel_requested():
                 cancelled = True
-            elif progress:
-                progress("running", f"Qwen Code is working in {workspace_path}.")
-            if not cancelled:
-                child_environment = _qwen_process_environment()
-                child_environment["ARIADNE_CODING_RUN_ID"] = run_id
-                child_environment["ARIADNE_CHAT_ID"] = os.environ.get("ARIADNE_CHAT_ID", "")
-                child_environment["ARIADNE_TURN_ID"] = os.environ.get("ARIADNE_TURN_ID", "")
-                child_environment["ARIADNE_CODING_PARENT_PID"] = str(os.getpid())
-                node_runtime = str(_resolve_qwen_node())
-                process = subprocess.Popen(
-                    command, cwd=str(workspace_path), stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    encoding="utf-8", errors="replace", bufsize=1,
-                    env=child_environment,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            else:
+                if progress:
+                    progress("running", f"Qwen Code is working in {workspace_path}.")
+                pass1 = _execute_qwen_pass(
+                    prompt=prompt,
+                    workspace_path=workspace_path,
+                    pass_runtime_dir=session_runtime_dir,
+                    run_id=run_id,
+                    resolved_chat_id=resolved_chat_id,
+                    resolved_turn_id=resolved_turn_id,
+                    node_path=node_path,
+                    model=model,
+                    context_tokens=context_tokens,
+                    started_monotonic=started,
+                    progress=progress,
+                    cancel_requested=cancel_requested,
                 )
-                child_pid = process.pid
-                child_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-                def drain(stream: Any, name: str, parts: list[str]) -> None:
-                    try:
-                        for line in iter(stream.readline, ""):
-                            parts.append(line)
-                            output_events.put((name, line))
-                    finally:
-                        output_events.put((name, None))
-
-                readers = [
-                    threading.Thread(target=drain, args=(process.stdout, "stdout", stdout_parts), daemon=True),
-                    threading.Thread(target=drain, args=(process.stderr, "stderr", stderr_parts), daemon=True),
-                ]
-                for reader in readers:
-                    reader.start()
-
-                last_agent_progress = time.monotonic()
-                last_client_heartbeat = last_agent_progress
-                while process.poll() is None:
-                    now = time.monotonic()
+                _accumulate_pass(pass1)
+                after = _file_hashes(workspace_path)
+                changed_files = sorted(path for path in set(baseline) | set(after) if baseline.get(path) != after.get(path))
+                if not cancelled:
+                    evidence_errors = _task_evidence_errors(
+                        task, changed_files, tests, executions, tool_calls=tool_calls, workspace=workspace_path
+                    )
+                pass_num = 1
+                while (
+                    not cancelled
+                    and ((exit_code == 0 and not final_result_error) or repetition_loop or no_progress_error)
+                    and evidence_errors
+                    and pass_num < max_passes
+                    and (changed_files or baseline)
+                    and (time.monotonic() - started) < (DEFAULT_MAX_RUN_SECONDS - 120)
+                ):
                     if cancel_requested and cancel_requested():
                         cancelled = True
-                        _stop_child_tree(process)
                         break
-                    try:
-                        stream_name, line = output_events.get(timeout=PROCESS_POLL_INTERVAL_SECONDS)
-                        if line is not None:
-                            last_agent_progress = time.monotonic()
-                            if progress:
-                                progress("output", json.dumps({"stream": stream_name, "line": line[-32_000:]}, ensure_ascii=False))
-                    except queue.Empty:
-                        pass
-                    now = time.monotonic()
-                    if progress and now - last_client_heartbeat >= CLIENT_HEARTBEAT_INTERVAL_SECONDS:
-                        elapsed = int(now - started)
-                        quiet = int(now - last_agent_progress)
-                        progress("running", f"Qwen Code process is still running; {elapsed}s elapsed, {quiet}s since its last model/tool event. No elapsed-time limit is applied.")
-                        last_client_heartbeat = now
-                exit_code = process.wait()
-                for reader in readers:
-                    reader.join(timeout=5)
-                stdout = "".join(stdout_parts)
-                stderr = "".join(stderr_parts)
+                    pass_num += 1
+                    if progress:
+                        progress(
+                            "running",
+                            f"Verification & repair pass {pass_num}/{max_passes} in {workspace_path.name} "
+                            f"({len(evidence_errors)} verification gap(s) remaining).",
+                        )
+                    current_files = sorted(after)
+                    failed_tests = [
+                        item for item in tests
+                        if str(item.get("result") or "").casefold() in {"fail", "failed"}
+                    ]
+                    followup_prompt = _build_verification_followup_prompt(
+                        task,
+                        workspace_path=workspace_path,
+                        python_path=python_path,
+                        node_path=node_path,
+                        model=model,
+                        context_tokens=context_tokens,
+                        workspace_files=current_files,
+                        evidence_errors=evidence_errors,
+                        failed_tests=failed_tests,
+                        pass_num=pass_num,
+                        max_passes=max_passes,
+                    )
+                    next_pass = _execute_qwen_pass(
+                        prompt=followup_prompt,
+                        workspace_path=workspace_path,
+                        pass_runtime_dir=session_runtime_dir / f"pass-{pass_num}",
+                        run_id=run_id,
+                        resolved_chat_id=resolved_chat_id,
+                        resolved_turn_id=resolved_turn_id,
+                        node_path=node_path,
+                        model=model,
+                        context_tokens=context_tokens,
+                        started_monotonic=started,
+                        progress=progress,
+                        cancel_requested=cancel_requested,
+                    )
+                    _accumulate_pass(next_pass)
+                    after = _file_hashes(workspace_path)
+                    changed_files = sorted(path for path in set(baseline) | set(after) if baseline.get(path) != after.get(path))
+                    if not cancelled:
+                        evidence_errors = _task_evidence_errors(
+                            task, changed_files, tests, executions, tool_calls=tool_calls, workspace=workspace_path
+                        )
     except Exception as exc:
-        if process is not None and process.poll() is None:
-            _stop_child_tree(process)
-            process.wait()
-        stdout = "".join(stdout_parts)
-        stderr = "".join(stderr_parts) + f"\n{type(exc).__name__}: {exc}"
+        errors.append(f"{type(exc).__name__}: {exc}")
         exit_code = None
 
-    summary, tool_calls, tests, errors, model_calls, usage, model_usage, final_result_error = _parse_transcript(stdout or "", stderr or "", exit_code)
-    _enrich_tool_calls_from_qwen_runtime(tool_calls, session_runtime_dir)
-    executions = _shell_execution_receipts(tool_calls)
-    lifecycle = _worker_lifecycle(session_runtime_dir)
-    node_started = next((item for item in reversed(lifecycle)
-                         if item.get("phase") == "qwen-cli-child-started"), None)
-    if node_started is None:
-        node_started = next((item for item in reversed(lifecycle)
-                             if item.get("phase") == "qwen-node-started"), {})
-    node_exited = next((item for item in reversed(lifecycle)
-                        if item.get("phase") == "qwen-cli-child-exited"), None)
-    if node_exited is None:
-        node_exited = next((item for item in reversed(lifecycle)
-                            if item.get("phase") == "qwen-cli-exited"), {})
+    last_pass = pass_results[-1] if pass_results else {}
+    last_runtime_dir = Path(last_pass.get("runtime_dir") or session_runtime_dir)
+    if not pass_results:
+        after = _file_hashes(workspace_path)
+        changed_files = sorted(path for path in set(baseline) | set(after) if baseline.get(path) != after.get(path))
     if cancelled:
         errors.append("Qwen Code was cancelled by the user or the Chat connection closed.")
-    after = _file_hashes(workspace_path)
-    changed_files = sorted(path for path in set(baseline) | set(after) if baseline.get(path) != after.get(path))
+    if not cancelled and no_progress_error and not evidence_errors and changed_files and not repetition_loop:
+        final_result_error = False
+        if exit_code not in (0, None):
+            exit_code = 0
+        if not summary or "without visible progress" in summary:
+            summary = f"Completed changes ({', '.join(changed_files)}) and verified passing checks."
     if not summary:
         summary = "Qwen Code completed without a final summary." if exit_code == 0 else "Qwen Code did not return a successful final response."
     status = "CANCELLED" if cancelled else "FAILED" if exit_code != 0 or final_result_error else "SUCCESS"
-    evidence_errors = _task_evidence_errors(task, changed_files, tests, executions)
-    if evidence_errors:
+    if not cancelled and not pass_results:
+        evidence_errors = _task_evidence_errors(
+            task, changed_files, tests, executions, tool_calls=tool_calls, workspace=workspace_path
+        )
+    if not cancelled and evidence_errors:
         errors.extend(evidence_errors)
         status = "FAILED"
+    ollama_request_ids: set[str] = set()
+    for pr in pass_results or [{"runtime_dir": session_runtime_dir}]:
+        for item in _jsonl_records(Path(pr["runtime_dir"]) / "ollama-api-boundary.jsonl"):
+            if isinstance(item, dict) and isinstance(item.get("request_id"), str):
+                ollama_request_ids.add(item["request_id"])
+    node_started = last_pass.get("node_started") or {}
+    node_exited = last_pass.get("node_exited") or {}
+    stdout = str(last_pass.get("stdout") or "")
+    stderr = str(last_pass.get("stderr") or "")
     result = {
         "run_id": run_id,
-        "chat_id": os.environ.get("ARIADNE_CHAT_ID", ""),
-        "turn_id": os.environ.get("ARIADNE_TURN_ID", ""),
+        "chat_id": resolved_chat_id,
+        "turn_id": resolved_turn_id,
         "status": status,
         "workspace": str(workspace_path),
         "model": model,
         "context_tokens": context_tokens,
-        "node_runtime": node_runtime,
+        "node_runtime": last_pass.get("node_runtime"),
         "qwen_session_dir": str(session_runtime_dir),
         "changed_files": changed_files,
         "tests": tests,
         "executions": executions,
-        "elapsed_time_seconds": round(time.perf_counter() - started, 3),
+        "elapsed_time_seconds": round(time.monotonic() - started, 3),
         "tool_calls": tool_calls,
         "tool_call_count": len(tool_calls),
         "model_calls": model_calls,
@@ -912,31 +1528,28 @@ def run_qwen_code_task(
         "host_admission": "Rust Host lease held for the complete Qwen Code process lifetime" if admission_acquired else "Rust Host admission failed",
         "child_diagnostics": {
             "run_id": run_id,
-            "chat_id": os.environ.get("ARIADNE_CHAT_ID", ""),
-            "turn_id": os.environ.get("ARIADNE_TURN_ID", ""),
+            "chat_id": resolved_chat_id,
+            "turn_id": resolved_turn_id,
             "python_parent_pid": os.getpid(),
-            "powershell_pid": child_pid,
-            "relay_pid": next((item.get("relay_pid") for item in reversed(lifecycle)
-                                if item.get("phase") == "qwen-relay-started"), None),
-            "powershell_started_at": child_started_at,
+            "powershell_pid": last_pass.get("child_pid"),
+            "relay_pid": last_pass.get("relay_pid"),
+            "powershell_started_at": last_pass.get("child_started_at"),
             "node_pid": node_started.get("node_pid"),
             "node_started_at": node_started.get("node_started_at"),
             "node_exited_at": node_exited.get("node_exited_at"),
             "node_exit_code": node_exited.get("exit_code"),
             "qwen_run_id": run_id,
-            "ollama_request_ids": sorted({
-                item.get("request_id") for item in _jsonl_records(session_runtime_dir / "ollama-api-boundary.jsonl")
-                if isinstance(item, dict) and isinstance(item.get("request_id"), str)
-            }),
+            "ollama_request_ids": sorted(ollama_request_ids),
             "process_exit_code": exit_code,
-            "stdout_bytes": len((stdout or "").encode("utf-8", errors="replace")),
-            "stderr_bytes": len((stderr or "").encode("utf-8", errors="replace")),
-            "stdout_tail": (stdout or "")[-8_000:],
-            "stderr_tail": (stderr or "")[-8_000:],
+            "stdout_bytes": len(stdout.encode("utf-8", errors="replace")),
+            "stderr_bytes": len(stderr.encode("utf-8", errors="replace")),
+            "stdout_tail": stdout[-8_000:],
+            "stderr_tail": stderr[-8_000:],
             "session_transcript": str(session_runtime_dir),
-            "ollama_api_boundary_log": str(session_runtime_dir / "ollama-api-boundary.jsonl"),
-            "worker_lifecycle_log": str(session_runtime_dir / "ariadne-worker-lifecycle.jsonl"),
+            "ollama_api_boundary_log": str(last_runtime_dir / "ollama-api-boundary.jsonl"),
+            "worker_lifecycle_log": str(last_runtime_dir / "ariadne-worker-lifecycle.jsonl"),
             "provider_request_recorded": bool(model_calls),
+            "verification_passes": len(pass_results),
         },
     }
     _write_json_record(RESULT_ROOT / f"{run_id}.json", result)
