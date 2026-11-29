@@ -184,6 +184,45 @@ class InferenceRegistryTests(unittest.TestCase):
             self.assertEqual(route.display_name, "Workshop API")
             self.assertEqual(registry.routes["home_chat"], saved_route)
 
+    def test_ollama_catalogue_marks_tool_capable_16k_models_as_coding_compatible(self):
+        catalogue = ollama_model_catalogue([
+            {"name": "qwen3.5:9b-q4_K_M", "details": {"family": "qwen35"}},
+            {"name": "qwen3.8-27b-ud-iq3-xxs:ctx32k", "details": {"family": "qwen35"}},
+            {"name": "qwen2.5-coder:14b", "details": {"family": "qwen2"}},
+            {"name": "phi4:14b", "details": {"family": "phi3"}},
+            {"name": "qwen2.5vl:7b", "details": {"family": "qwen25vl"}},
+            {"name": "gpt-oss:20b", "details": {"family": "gptoss"}},
+            {"name": "nomic-embed-text:latest", "details": {"family": "nomic-bert"}},
+            {"name": "legacy-coder:test", "details": {"family": "qwen2"}},
+        ], {
+            "qwen3.5:9b-q4_K_M": {"capabilities": ["completion", "vision", "tools", "thinking"], "model_info": {"qwen35.context_length": 262144}},
+            "qwen3.8-27b-ud-iq3-xxs:ctx32k": {"capabilities": ["completion", "tools", "thinking"], "model_info": {"qwen35.context_length": 262144}},
+            "qwen2.5-coder:14b": {"capabilities": ["completion", "tools", "insert"], "model_info": {"qwen2.context_length": 32768}},
+            "phi4:14b": {"capabilities": ["completion"], "model_info": {"phi3.context_length": 16384}},
+            "qwen2.5vl:7b": {"capabilities": ["completion", "vision"], "model_info": {"qwen25vl.context_length": 128000}},
+            "gpt-oss:20b": {"capabilities": ["completion", "tools", "thinking"], "model_info": {"gptoss.context_length": 131072}},
+            "nomic-embed-text:latest": {"capabilities": ["embedding"], "model_info": {"nomic-bert.context_length": 2048}},
+            "legacy-coder:test": {"capabilities": ["completion", "tools"], "model_info": {"qwen2.context_length": 32768}},
+        })
+        by_id = {item["id"]: item for item in catalogue}
+        for model_id in ("qwen3.5:9b-q4_K_M", "qwen3.8-27b-ud-iq3-xxs:ctx32k", "qwen2.5-coder:14b"):
+            self.assertIn("coding", by_id[model_id]["capabilities"], model_id)
+        for model_id in ("phi4:14b", "qwen2.5vl:7b", "gpt-oss:20b", "nomic-embed-text", "legacy-coder:test"):
+            self.assertNotIn("coding", by_id[model_id]["capabilities"], model_id)
+
+    def test_coding_route_selection_resolves_configured_model_id(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "configuration.json"
+            path.write_text(json.dumps({"inference": {
+                "routes": {"coding": "ollama-coding::qwen3.5%3A9b-q4_K_M"},
+                "providers": [item.as_dict() for item in default_providers()],
+            }}), encoding="utf-8")
+            registry = InferenceRegistry(path)
+            route = registry.route("coding")
+            self.assertEqual(route.provider_id, "ollama-coding")
+            self.assertEqual(route.model_id, "qwen3.5:9b-q4_K_M")
+            self.assertEqual(registry.snapshot()["routes"]["coding"]["route_selection"], "ollama-coding::qwen3.5%3A9b-q4_K_M")
+
 
 if __name__ == "__main__":
     unittest.main()

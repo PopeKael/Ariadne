@@ -68,7 +68,8 @@ from ariadne_config import (
     save_storage,
 )
 from inference import (DEFAULT_CONTEXT_TOKENS, InferenceRegistry, default_providers,
-                       effective_context_tokens, local_model_context_limit, ollama_model_catalogue,
+                       effective_context_tokens, local_model_context_limit,
+                       normalize_ollama_model_id, ollama_model_catalogue,
                        resolve_ollama_model_id)
 import hermes_pilot
 import credential_store
@@ -6691,7 +6692,7 @@ def inference_model_catalogue() -> dict[str, object]:
         "qwen2.5-coder:14b": [
             {"context_tokens": 32_768, "note": "Verified in a live coding run with 32K residency."},
         ],
-        "qwen3.5:9b-q4_K_M": [
+        "qwen3.5:9b-q4_k_m": [
             {"context_tokens": 16_384, "note": "Verified in a live Home model return at 16K."},
             {"context_tokens": 32_768, "note": "Verified in a live Home turn at 32K."},
         ],
@@ -8873,18 +8874,39 @@ def _restore_home_leases_after_coding(suspended: list[dict[str, object]]) -> Non
                 pass
 
 
+def _resolve_coding_runtime_model(model_id: str) -> str:
+    """Resolve a saved canonical or alias coding model name to its installed Ollama tag."""
+    requested = str(model_id or "").strip()
+    if not requested:
+        return requested
+    try:
+        catalog = ollama_catalog()
+        if catalog.get("available"):
+            installed = [
+                str(item.get("name") or "").strip()
+                for item in catalog.get("models", [])
+                if isinstance(item, dict) and item.get("name")
+            ]
+            if installed:
+                model_index = _ollama_model_index(catalog.get("models", []))
+                return resolve_ollama_model_id(requested, installed, model_index)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return requested
+
+
 def _resolve_default_coding_model(home_route: object, local_home_route: bool) -> str:
     """Pick the local coding model, honoring explicit routes and fitted Home defaults."""
     explicit_route_id = INFERENCE_REGISTRY.routes.get("coding", "").strip()
     if explicit_route_id:
         coding_route = INFERENCE_REGISTRY.route("coding")
         if coding_route and coding_route.provider_type == "ollama" and coding_route.location == "desktop" and coding_route.model_id:
-            return coding_route.model_id
+            return _resolve_coding_runtime_model(coding_route.model_id)
     env_override = os.environ.get("ARIADNE_CODING_MODEL", "").strip()
     if env_override:
-        return env_override
+        return _resolve_coding_runtime_model(env_override)
     if local_home_route and getattr(home_route, "model_id", ""):
-        return str(home_route.model_id)
+        return _resolve_coding_runtime_model(str(home_route.model_id))
     try:
         installed_names = {
             str(item.get("name") or "").strip().casefold()
@@ -8910,7 +8932,13 @@ def _home_coding_chat_payload(query: str, chat_id: str | None,
         home_route and home_route.provider_type == "ollama" and home_route.location == "desktop"
     )
     configured_model = _resolve_default_coding_model(home_route, local_home_route)
-    configured_context = HOME_CONTEXT_TOKENS if local_home_route else CODING_DEFAULT_CONTEXT_TOKENS
+    same_as_home = bool(
+        local_home_route
+        and getattr(home_route, "model_id", "")
+        and normalize_ollama_model_id(str(home_route.model_id)).casefold()
+            == normalize_ollama_model_id(configured_model).casefold()
+    )
+    configured_context = HOME_CONTEXT_TOKENS if same_as_home else CODING_DEFAULT_CONTEXT_TOKENS
     model = str(options.get("model") or configured_model)
     context_tokens = _context_for_model(model, int(options.get("context_tokens") or configured_context))
     workspace = _coding_context_workspace(chat_id, query, options)
@@ -9571,14 +9599,15 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
                 coding_route = INFERENCE_REGISTRY.route("coding")
                 if not coding_route or coding_route.provider_type != "ollama" or coding_route.location != "desktop":
                     raise RuntimeError("Ariadne has no configured local coding-model route.")
-                coding_model = coding_route.model_id
+                coding_model = _resolve_coding_runtime_model(coding_route.model_id)
                 coding_context = _context_for_model(
                     coding_model, int(CODING_DEFAULT_CONTEXT_TOKENS)
                 )
                 same_home_coding_profile = bool(
                     local_model_lease
                     and home_route.endpoint.rstrip("/") == coding_route.endpoint.rstrip("/")
-                    and home_route.model_id == coding_model
+                    and normalize_ollama_model_id(home_route.model_id).casefold()
+                        == normalize_ollama_model_id(coding_model).casefold()
                     and HOME_CONTEXT_TOKENS == coding_context
                 )
                 coding_handoff: dict[str, bool] = {"active": False}
@@ -11818,7 +11847,13 @@ class AriadneHandler(BaseHTTPRequestHandler):
                     constraints = body.get("constraints", [])
                     if not isinstance(constraints, list) or any(not isinstance(item, str) for item in constraints):
                         raise ValueError("constraints must be a list of text rules.")
-                    coding_model = str(body.get("model") or CODING_DEFAULT_MODEL)
+                    home_route = INFERENCE_REGISTRY.route("home_chat")
+                    local_home_route = bool(
+                        home_route and home_route.provider_type == "ollama" and home_route.location == "desktop"
+                    )
+                    coding_model = _resolve_coding_runtime_model(
+                        str(body.get("model") or _resolve_default_coding_model(home_route, local_home_route))
+                    )
                     context_tokens = _context_for_model(
                         coding_model, int(body.get("context_tokens") or CODING_DEFAULT_CONTEXT_TOKENS)
                     )

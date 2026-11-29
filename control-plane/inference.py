@@ -29,6 +29,7 @@ TASKS = {
 }
 DEFAULT_CONTEXT_TOKENS = 32_768
 GPT_OSS_20B_LOCAL_CONTEXT_MAX = 8_192
+MIN_CODING_CONTEXT_TOKENS = 16_384
 
 
 def local_model_context_limit(model_id: str, declared_maximum: Any = None) -> int | None:
@@ -155,6 +156,16 @@ def ollama_model_catalogue(entries: Any, show_metadata: dict[str, Any] | None = 
         is_embedding = "embedding" in features or "embed" in hint
         is_chat = "completion" in features or (not declared and not is_embedding)
         is_vision = "vision" in features or "vision" in hint or "vl" in installed_id.casefold()
+        role = _model_role(installed_id, ["embedding"] if is_embedding else list(features))
+        context_max = local_model_context_limit(installed_id, _context_max(show))
+        # Qwen Code executes via native tool calls and requires at least 16K context.
+        supports_coding_tools = "tools" in features if declared else (role == "Coding")
+        is_coding = (
+            is_chat
+            and role != "Legacy/Test"
+            and supports_coding_tools
+            and (context_max is None or context_max >= MIN_CODING_CONTEXT_TOKENS)
+        )
         role_features = []
         if is_embedding:
             role_features.append("embeddings")
@@ -162,14 +173,13 @@ def ollama_model_catalogue(entries: Any, show_metadata: dict[str, Any] | None = 
             role_features.extend(["chat", "structured_output"])
         if is_vision:
             role_features.append("vision")
-        if _model_role(installed_id, ["embedding"] if is_embedding else list(features)) == "Coding":
+        if is_coding:
             role_features.append("coding")
-        role = _model_role(installed_id, ["embedding"] if is_embedding else list(features))
         signature = _model_signature(entry, show)
         groups.setdefault(signature, []).append((entry, {
             "name": installed_id, "show": show, "role": role,
             "capabilities": role_features, "can_chat": is_chat,
-            "context_max": local_model_context_limit(installed_id, _context_max(show)),
+            "context_max": context_max,
         }))
 
     models: list[dict[str, Any]] = []
@@ -186,7 +196,12 @@ def ollama_model_catalogue(entries: Any, show_metadata: dict[str, Any] | None = 
         if any(meta["can_chat"] for _, meta in members):
             roles_set.add("Chat")
         roles = sorted(roles_set, key=lambda value: (value != primary["role"], value))
+        context_max = max((meta["context_max"] or 0 for _, meta in members), default=0) or None
+        if any(local_model_context_limit(meta["name"]) == GPT_OSS_20B_LOCAL_CONTEXT_MAX for _, meta in members):
+            context_max = min(context_max or GPT_OSS_20B_LOCAL_CONTEXT_MAX, GPT_OSS_20B_LOCAL_CONTEXT_MAX)
         capabilities = sorted({cap for _, meta in members for cap in meta["capabilities"]})
+        if context_max is not None and context_max < MIN_CODING_CONTEXT_TOKENS:
+            capabilities = [cap for cap in capabilities if cap != "coding"]
         aliases = []
         for _, meta in members:
             name = meta["name"]
@@ -194,9 +209,6 @@ def ollama_model_catalogue(entries: Any, show_metadata: dict[str, Any] | None = 
                 continue
             purpose = "coding alias" if meta["role"] == "Coding" and primary["role"] != "Coding" else "Ollama tag alias"
             aliases.append({"name": name, "purpose": purpose, "role": meta["role"]})
-        context_max = max((meta["context_max"] or 0 for _, meta in members), default=0) or None
-        if any(local_model_context_limit(meta["name"]) == GPT_OSS_20B_LOCAL_CONTEXT_MAX for _, meta in members):
-            context_max = min(context_max or GPT_OSS_20B_LOCAL_CONTEXT_MAX, GPT_OSS_20B_LOCAL_CONTEXT_MAX)
         models.append({
             "id": canonical_name, "name": canonical_name, "canonical_id": signature,
             "canonical_name": canonical_name, "runtime_model": primary["name"],

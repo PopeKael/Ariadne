@@ -256,8 +256,8 @@ function inferenceModelOptions(task, route, currentValue = "") {
         selectedRouteModel: inferenceModelIdentity(provider, provider.model_id) === identity || providerAliasMatches});
     }
   }
-  const selectedValue = currentValue || savedSelection;
-  const candidateValue = ({provider, modelId, identity, selectedRouteModel}) => !currentValue && route.route_selection === provider.provider_id && selectedRouteModel ? provider.provider_id : inferenceModelValue(provider.provider_id, modelId);
+  const selectedValue = currentValue || (selectedParts.length > 1 ? inferenceModelValue(selectedParts[0], selectedModel) : savedSelection);
+  const candidateValue = ({provider, modelId, identity, selectedRouteModel}) => (!currentValue || currentValue === route.route_selection) && route.route_selection === provider.provider_id && selectedRouteModel ? provider.provider_id : inferenceModelValue(provider.provider_id, modelId);
   const selectedFound = candidates.some(item => candidateValue(item) === selectedValue);
   const options = candidates.map(({provider, modelId, identity, model: modelInfo, selectedRouteModel}) => {
     const value = candidateValue({provider, modelId, identity, selectedRouteModel});

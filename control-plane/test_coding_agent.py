@@ -440,6 +440,63 @@ class CodingAgentTests(unittest.TestCase):
              patch.dict("os.environ", {"ARIADNE_CODING_MODEL": "gemma4:12b"}, clear=False):
             self.assertEqual(server._resolve_default_coding_model(home_route, True), "gemma4:12b")
 
+    def test_coding_execution_paths_honour_saved_coding_route_and_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "configuration.json"
+            from inference import InferenceRegistry, default_providers
+            cfg_path.write_text(json.dumps({"inference": {
+                "routes": {"coding": "ollama-coding::qwen3.5%3A9b-q4_K_M", "home_chat": "ollama-desktop"},
+                "providers": [item.as_dict() for item in default_providers()],
+            }}), encoding="utf-8")
+            registry = InferenceRegistry(cfg_path)
+            captured = []
+
+            def fake_qwen_run(task, *, workspace=None, model="", context_tokens=32768,
+                              constraints=None, resource_admission=None, progress=None,
+                              cancel_requested=None, chat_id=None, turn_id=None):
+                captured.append({"model": model, "context_tokens": context_tokens})
+                return {
+                    "run_id": "11111111111111111111111111111111", "status": "SUCCESS",
+                    "workspace": str(root / "ws"), "model": model, "context_tokens": context_tokens,
+                    "changed_files": ["app.py"], "tests": [], "executions": [{"result": "passed", "exit_code": 0}],
+                    "errors": [], "summary": "Done.", "exit_code": 0, "cancelled": False,
+                }
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.AriadneHandler)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                with patch.object(server, "INFERENCE_REGISTRY", registry), \
+                     patch.object(server, "ollama_catalog", return_value={"available": True, "models": [{"name": "qwen3.5:9b-q4_K_M"}]}), \
+                     patch.object(server, "_ollama_model_index", return_value=[]), \
+                     patch.object(server, "ollama_model_capability_details", return_value={"available": True, "context_max": 262144}), \
+                     patch.object(server, "create_context_model_profile", side_effect=lambda m, c, u: (m, False)), \
+                     patch.object(server, "_coding_resource_admission", return_value=nullcontext()), \
+                     patch.object(server, "host_acquire_model_lease", return_value="session-lease"), \
+                     patch.object(server, "host_release_model_lease"), \
+                     patch.object(server, "run_qwen_code_task", side_effect=fake_qwen_run):
+                    self.assertEqual(server._resolve_default_coding_model(registry.route("home_chat"), True), "qwen3.5:9b-q4_K_M")
+                    conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
+                    conn.request("POST", "/api/session/start", body=json.dumps({}), headers={"Content-Type": "application/json"})
+                    session_payload = json.loads(conn.getresponse().read().decode("utf-8"))
+                    conn.request("POST", "/api/coding-agent/run", body=json.dumps({"session_id": session_payload["session_id"], "task": "Create app.py"}), headers={"Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                    self.assertEqual(resp.status, 200, payload)
+                    self.assertEqual(payload["result"]["model"], "qwen3.5:9b-q4_K_M")
+                    self.assertEqual(captured[-1]["model"], "qwen3.5:9b-q4_K_M")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+        # Verify canonical alias resolution for multi-tag Ollama models.
+        index = [{"canonical_name": "qwen3.8-27b-ud-iq3-xxs", "runtime_model": "qwen3.8-27b-ud-iq3-xxs:ctx32k",
+                  "installed_names": ["qwen3.8-27b-ud-iq3-xxs:ctx32k", "qwen3.8-27b-ud-iq3-xxs:latest"], "aliases": []}]
+        with patch.object(server, "ollama_catalog", return_value={"available": True, "models": [{"name": "qwen3.8-27b-ud-iq3-xxs:ctx32k"}, {"name": "qwen3.8-27b-ud-iq3-xxs:latest"}]}), \
+             patch.object(server, "_ollama_model_index", return_value=index):
+            self.assertEqual(server._resolve_coding_runtime_model("qwen3.8-27b-ud-iq3-xxs"), "qwen3.8-27b-ud-iq3-xxs:ctx32k")
+
     def test_http_chat_stream_preview_csp_workspace_and_multiturn_reuse(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

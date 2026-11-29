@@ -1,4 +1,7 @@
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import urllib.request
@@ -9,6 +12,7 @@ from unittest.mock import patch
 
 import server
 from ariadne_config import save_configuration
+from inference import InferenceRegistry
 from plugin_registry import PluginRecord
 
 
@@ -233,6 +237,207 @@ class ConfigurationPageTests(unittest.TestCase):
             if httpd is not None:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_inference_models_endpoint_returns_compatible_coding_models_and_checked_contexts(self):
+        tags = {"models": [
+            {"name": "qwen2.5-coder:14b", "digest": "d1", "size": 100, "details": {"family": "qwen2"}},
+            {"name": "qwen3.5:9b-q4_K_M", "digest": "d2", "size": 200, "details": {"family": "qwen35"}},
+            {"name": "phi4:14b", "digest": "d3", "size": 300, "details": {"family": "phi3"}},
+            {"name": "gpt-oss:20b", "digest": "d4", "size": 400, "details": {"family": "gptoss"}},
+            {"name": "nomic-embed-text:latest", "digest": "d5", "size": 50, "details": {"family": "nomic-bert"}},
+        ]}
+        shows = {
+            "qwen2.5-coder:14b": {"capabilities": ["completion", "tools", "insert"], "model_info": {"qwen2.context_length": 32768}},
+            "qwen3.5:9b-q4_K_M": {"capabilities": ["completion", "vision", "tools", "thinking"], "model_info": {"qwen35.context_length": 262144}},
+            "phi4:14b": {"capabilities": ["completion"], "model_info": {"phi3.context_length": 16384}},
+            "gpt-oss:20b": {"capabilities": ["completion", "tools", "thinking"], "model_info": {"gptoss.context_length": 131072}},
+            "nomic-embed-text:latest": {"capabilities": ["embedding"], "model_info": {"nomic-bert.context_length": 2048}},
+        }
+
+        class FakeResponse:
+            def __init__(self, payload: dict[str, object]):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._raw
+
+        real_urlopen = urllib.request.urlopen
+
+        def fake_urlopen(req, timeout=8.0, context=None):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("/api/tags"):
+                return FakeResponse(tags)
+            if url.endswith("/api/show"):
+                model_name = json.loads(req.data.decode("utf-8"))["model"]
+                return FakeResponse(shows[model_name])
+            return real_urlopen(req, timeout=timeout)
+
+        httpd = None
+        try:
+            httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.AriadneHandler)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            with patch.object(server, "_expire_sessions"), \
+                 patch.object(server.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                 patch.object(server, "post_json", side_effect=lambda url, payload, timeout=8.0: shows[payload["model"]]), \
+                 patch.object(server, "MODEL_INDEX_CACHE_SIGNATURE", None), \
+                 patch.object(server, "MODEL_INDEX_CACHE_ROWS", []), \
+                 patch.object(server.credential_store, "get_credential", return_value=""):
+                with real_urlopen(f"http://127.0.0.1:{httpd.server_port}/api/inference/models", timeout=5) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+        finally:
+            if httpd is not None:
+                httpd.shutdown()
+                httpd.server_close()
+
+        self.assertTrue(payload["ok"])
+        coding_models = payload["providers"]["ollama-coding"]["models"]
+        by_id = {item["id"]: item for item in coding_models}
+        self.assertIn("coding", by_id["qwen3.5:9b-q4_K_M"]["capabilities"])
+        self.assertIn("coding", by_id["qwen2.5-coder:14b"]["capabilities"])
+        self.assertNotIn("coding", by_id["phi4:14b"]["capabilities"])
+        self.assertNotIn("coding", by_id["gpt-oss:20b"]["capabilities"])
+        self.assertNotIn("coding", by_id["nomic-embed-text"]["capabilities"])
+        self.assertEqual([item["context_tokens"] for item in by_id["qwen3.5:9b-q4_K_M"]["checked_contexts"]], [16384, 32768])
+
+    def test_configuration_save_updates_coding_route_and_reloads_registry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            snapshot = self.snapshot(root)
+            target = root / "configuration.json"
+            save_configuration(storage=snapshot["storage"], path=target)
+            old_values = (
+                server.VAULT_ROOT, server.VAULT_SYSTEM, server.VAULT_JOB_ROOT,
+                server.HOME_CHAT_STORE, server.INFERENCE_REGISTRY,
+            )
+            httpd = None
+            try:
+                with patch.dict(os.environ, {"ARIADNE_CONFIG_PATH": str(target)}, clear=False), \
+                     patch.object(server, "_expire_sessions"), \
+                     patch.object(server, "ollama_model_capability_details", return_value={"available": False, "capabilities": []}):
+                    os.environ.pop("ARIADNE_VAULT_ROOT", None)
+                    server.INFERENCE_REGISTRY = InferenceRegistry(target)
+                    httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.AriadneHandler)
+                    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+                    base = f"http://127.0.0.1:{httpd.server_port}"
+                    body = {
+                        "storage": snapshot["storage"],
+                        "inference": {
+                            "routes": {"coding": "ollama-coding::qwen3.5%3A9b-q4_K_M"},
+                            "providers": [item.as_dict() for item in server.INFERENCE_REGISTRY.providers],
+                        },
+                    }
+                    req = urllib.request.Request(
+                        base + "/api/configuration",
+                        data=json.dumps(body).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as response:
+                        saved_payload = json.loads(response.read().decode("utf-8"))
+                    self.assertTrue(saved_payload["persistence"]["verified"])
+                    self.assertEqual(saved_payload["inference"]["routes"]["coding"]["model_id"], "qwen3.5:9b-q4_K_M")
+                    self.assertEqual(server.INFERENCE_REGISTRY.route("coding").model_id, "qwen3.5:9b-q4_K_M")
+                    persisted = json.loads(target.read_text(encoding="utf-8"))
+                    self.assertEqual(persisted["inference"]["routes"]["coding"], "ollama-coding::qwen3.5%3A9b-q4_K_M")
+            finally:
+                if httpd is not None:
+                    httpd.shutdown()
+                    httpd.server_close()
+                (
+                    server.VAULT_ROOT, server.VAULT_SYSTEM, server.VAULT_JOB_ROOT,
+                    server.HOME_CHAT_STORE, server.INFERENCE_REGISTRY,
+                ) = old_values
+
+    def test_configuration_js_renders_coding_alternatives_and_honours_selection(self):
+        node = shutil.which("node") or shutil.which("node.exe")
+        if not node:
+            self.skipTest("Node.js runtime not found")
+        js_path = Path(__file__).with_name("configuration.js")
+        script = f"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const makeNode = () => ({{
+  innerHTML: '', textContent: '', value: '', className: '', hidden: false,
+  dataset: {{}}, style: {{}},
+  addEventListener() {{}},
+  querySelector() {{ return null; }},
+  querySelectorAll() {{ return []; }},
+  closest() {{ return null; }},
+}});
+const routesEl = makeNode();
+const modelLibraryEl = makeNode();
+const sandbox = {{
+  window: {{ location: {{ search: '' }}, addEventListener() {{}}, AriadneCleanupState: {{}} }},
+  document: {{
+    activeElement: null,
+    getElementById: () => null,
+    querySelector: (sel) => sel === '#inference-routes' ? routesEl : sel === '#model-library' ? modelLibraryEl : null,
+    querySelectorAll: () => [],
+    addEventListener() {{}},
+  }},
+  URLSearchParams,
+  CSS: {{ escape: (s) => s }},
+  fetch: async () => ({{ ok: true, json: async () => ({{ ok: true }}) }}),
+  console,
+}};
+const source = fs.readFileSync({json.dumps(str(js_path))}, 'utf8')
+  .replace('load();\\nvoid loadAdaptiveManagement();', '');
+vm.runInNewContext(source + `
+const providers = [
+  {{ provider_id: 'ollama-coding', provider_type: 'ollama', model_id: 'qwen2.5-coder:14b', capabilities: ['coding', 'structured_output'], location: 'desktop', enabled: true, priority: 40 }},
+];
+const routes = {{
+  coding: {{ provider_id: 'ollama-coding', provider_type: 'ollama', model_id: 'qwen2.5-coder:14b', location: 'desktop', route_selection: 'ollama-coding::qwen2.5-coder%3A14b', state: 'Configured' }},
+}};
+const cataloguePayload = {{
+  ok: true,
+  providers: {{
+    'ollama-coding': {{
+      state: 'available',
+      models: [
+        {{ id: 'qwen2.5-coder:14b', canonical_name: 'qwen2.5-coder:14b', roles: ['Coding', 'Chat'], capabilities: ['chat', 'coding', 'structured_output'], context_max: 32768 }},
+        {{ id: 'qwen3.5:9b-q4_K_M', canonical_name: 'qwen3.5:9b-q4_K_M', roles: ['Vision', 'Chat'], capabilities: ['chat', 'coding', 'structured_output', 'vision'], context_max: 262144 }},
+        {{ id: 'phi4:14b', canonical_name: 'phi4:14b', roles: ['Chat'], capabilities: ['chat', 'structured_output'], context_max: 16384 }},
+      ],
+    }},
+  }},
+  task_contexts: {{ coding: {{ requested_tokens: 32768 }} }},
+}};
+globalThis.__testRun = async () => {{
+  renderInference({{ inference: {{ providers, routes }} }});
+  fetch = async (url) => ({{
+    ok: true,
+    json: async () => url === '/api/inference/models' ? cataloguePayload : {{ ok: true }},
+  }});
+  await loadInferenceModelCatalogue();
+  return {{
+    rendered: document.querySelector('#inference-routes').innerHTML,
+    unencoded: inferenceModelOptions('coding', {{
+      ...routes.coding,
+      model_id: 'qwen3.5:9b-q4_K_M',
+      route_selection: 'ollama-coding::qwen3.5:9b-q4_K_M',
+    }}, ''),
+  }};
+}};
+`, sandbox);
+sandbox.__testRun().then(({{ rendered, unencoded }}) => {{
+  assert.match(rendered, /value="ollama-coding::qwen2\\.5-coder%3A14b"[^>]*selected/);
+  assert.match(rendered, /value="ollama-coding::qwen3\\.5%3A9b-q4_K_M"/);
+  assert.doesNotMatch(rendered, /phi4:14b/);
+  assert.doesNotMatch(rendered, /not in discovered list/);
+  assert.match(unencoded, /value="ollama-coding::qwen3\\.5%3A9b-q4_K_M"[^>]*selected/);
+  assert.doesNotMatch(unencoded, /not in discovered list/);
+}}).catch(err => {{ console.error(err); process.exit(1); }});
+"""
+        proc = subprocess.run([str(node), "-e", script], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
 
 if __name__ == "__main__":

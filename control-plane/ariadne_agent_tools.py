@@ -98,7 +98,7 @@ if "coding_agent" in ALLOWED:
         coding_route = ariadne.INFERENCE_REGISTRY.route("coding")
         if not coding_route or coding_route.provider_type != "ollama" or coding_route.location != "desktop":
             raise RuntimeError("Ariadne has no configured local coding-model route.")
-        model = coding_route.model_id
+        model = ariadne._resolve_coding_runtime_model(coding_route.model_id)
         context_tokens = ariadne._context_for_model(
             model, ariadne.CODING_DEFAULT_CONTEXT_TOKENS
         )
@@ -106,7 +106,8 @@ if "coding_agent" in ALLOWED:
             raise RuntimeError("The configured coding route does not use Ariadne's Rust-owned Ollama endpoint.")
         preserve_residency = bool(
             HOME_PROVIDER_TYPE == "ollama"
-            and HOME_MODEL_ID == model
+            and ariadne.normalize_ollama_model_id(HOME_MODEL_ID).casefold()
+                == ariadne.normalize_ollama_model_id(model).casefold()
             and HOME_CONTEXT_TOKENS == context_tokens
             and coding_route.endpoint.rstrip("/") == ariadne.OLLAMA_URL.rstrip("/")
         )
