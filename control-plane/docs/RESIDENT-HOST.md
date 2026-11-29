@@ -102,25 +102,30 @@ custodian. Host lifecycle details are written to
 `%LOCALAPPDATA%\Ariadne\host.log`.
 
 Model admission returns a lease ID. Short inference calls release that lease
-when they finish; a long-lived Knowledge Vault session renews its lease on its
-session heartbeat and releases it when the session closes. The host expires a
-lease after fifteen minutes without renewal. Admission uses verified runtime
-residency profiles stored at
+when they finish; a long-lived Home or Knowledge Vault session renews its lease
+on its session heartbeat and releases it when the session closes. The host
+expires a lease after fifteen minutes without renewal. Only one inference model
+may occupy GPU memory at any time (`size_vram > 0`); admitting another GPU model
+unloads any competing GPU-resident model and waits for `/api/ps` confirmation
+before sampling WDDM memory and loading the target. `nomic-embed-text` runs
+CPU-only (`num_gpu=0`, zero VRAM) without taking a Rust-host GPU lease, so
+background embedding requests do not interfere with GPU model unloading or
+switching. Admission uses verified runtime residency profiles stored at
 `%LOCALAPPDATA%\Ariadne\host\residency-profiles.json`. A profile is keyed by
 the exact Ollama model digest, Ollama API version, requested context length and
 effective `OLLAMA_NUM_PARALLEL`. A missing profile blocks ordinary inference.
-An explicit model preload may calibrate it: Rust releases idle resident models,
-samples WDDM, preloads without a Vault prompt, then verifies the requested
-context and full GPU residency through `/api/ps` (`size_vram == size`). It
-records the WDDM total-memory increase and the before/after snapshots. A
+An explicit model preload may calibrate it: Rust releases competing GPU-resident
+models, samples WDDM, preloads without a Vault prompt, then verifies the
+requested context and full GPU residency through `/api/ps` (`size_vram == size`).
+It records the WDDM total-memory increase and the before/after snapshots. A
 calibration is accepted only when at least the configured 512 MiB post-load
 safety reserve remains free (while cold pre-load checks and non-Ollama GPU
 workload leases retain the 1 GiB reserve); otherwise Rust unloads the attempted
-model, restores the prior idle residency where possible, and returns the measured
-reason. Catalogue
-file size is not used as a VRAM estimate, and partial CPU offload is not
-admitted. The Knowledge Vault's explicit session start enables calibration for
-its 16K context; its session lease still covers the full page session.
+model, restores the prior idle GPU residency where possible, and returns the
+measured reason. Catalogue file size is not used as a VRAM estimate, and
+partial CPU offload for GPU inference models is not admitted. The Knowledge
+Vault's explicit session start enables calibration for its 8K context; its
+session lease still covers the full page session.
 
 ## Planned release requirement: Ollama model lifecycle checks
 

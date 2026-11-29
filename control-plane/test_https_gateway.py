@@ -101,23 +101,21 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(json.load(response)["models"], [{"name": "nomic-embed-text:latest"}])
 
     def test_embedding_only_route_rejects_model_operations(self):
-        # The gateway adds a verified context option. Its forwarded length
+        # The gateway adds verified CPU-only options. Its forwarded length
         # must match the rewritten JSON body, including when the caller omits
         # options and the gateway body grows.
         with self.request("/internal/ollama/api/embed", {"model": "nomic-embed-text", "input": ["test"]}) as response:
             self.assertEqual(len(json.load(response)["embeddings"]), 1)
         self.assertEqual(self.upstream.received_post_payloads, [{
-            "model": "nomic-embed-text", "input": ["test"], "options": {"num_ctx": 2048},
+            "model": "nomic-embed-text", "input": ["test"], "options": {"num_ctx": 2048, "num_gpu": 0},
         }])
-        self.host_lease_mock.assert_called_once()
-        self.assertTrue(self.host_lease_mock.call_args.kwargs["allow_calibration"])
-        self.assertEqual(self.host_lease_mock.call_args.kwargs["inference_kind"], "embed")
-        self.assertEqual(self.host_lease_mock.call_args.kwargs["context_length"], 2048)
+        self.host_lease_mock.assert_not_called()
         before = list(Upstream.calls)
         for path, payload in (("/internal/ollama/api/pull", {}),
                               ("/internal/ollama/api/embed", {"model": "qwen3.5:9b", "input": ["test"]}),
-                              ("/internal/ollama/api/embed", {"model": "nomic-embed-text", "input": ["test"], "options": {"num_ctx": 4096}})):
-            with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as error:
+                              ("/internal/ollama/api/embed", {"model": "nomic-embed-text", "input": ["test"], "options": {"num_ctx": 4096}}),
+                              ("/internal/ollama/api/embed", {"model": "nomic-embed-text", "input": ["test"], "options": {"num_gpu": 1}})):
+            with self.subTest(path=path, payload=payload), self.assertRaises(urllib.error.HTTPError) as error:
                 self.request(path, payload)
             self.assertIn(error.exception.code, {400, 404})
         self.assertEqual(Upstream.calls, before)

@@ -110,7 +110,39 @@ class VaultGpuWorkflowTests(unittest.TestCase):
         self.assertEqual(server.GPU_OWNER, "VAULT")
         self.assertEqual(server.GPU_VAULT_RESERVATION, result["_gpu_reservation_id"])
 
-    def test_active_ingest_transfers_and_restores_the_exclusive_model_lease(self):
+    def test_active_ingest_keeps_gpu_lease_during_cpu_only_nomic_embedding(self):
+        process = MagicMock(spec=server.subprocess.Popen)
+        process.poll.return_value = None
+
+        session = {"surface": "knowledge-vault", "jobs": {"job"},
+                   "ingestion_model": "gpt-oss:20b", "ingestion_context_tokens": 8192,
+                   "gpu_active_model": "gpt-oss:20b", "gpu_active_context_tokens": 8192,
+                   "gpu_model_stage": "ingestion", "host_model_lease_id": "gpt-lease",
+                   "host_gpu_lease_id": "vault-gpu", "ingestion_model_protected": True}
+        job = {"session_id": "session", "action": "ingest", "state": "running",
+               "process": process, "gpu_activity": nullcontext(), "gpu_model": "gpt-oss:20b"}
+        server.SESSIONS = {"session": session}
+        server.JOBS = {"job": job}
+        runtime = {**server.VAULT_RUNTIME, "embedding_model": "nomic-embed-text:latest",
+                   "embedding_context_tokens": 2048}
+        with patch.object(server, "VAULT_RUNTIME", runtime), \
+             patch.object(server, "host_release_model_lease") as release_model, \
+             patch.object(server, "host_update_vault_gpu_lease_model") as update_gpu, \
+             patch.object(server, "host_acquire_model_lease") as acquire:
+            embedding = server._change_vault_model_stage("session", "job", "embedding")
+            self.assertTrue(embedding["cpu_only"])
+            self.assertEqual(embedding["model"], "nomic-embed-text:latest")
+            self.assertEqual(session["gpu_model_stage"], "embedding")
+            self.assertEqual(session["gpu_active_model"], "gpt-oss:20b")
+            ingestion = server._change_vault_model_stage("session", "job", "ingestion")
+        self.assertEqual(ingestion["model"], "gpt-oss:20b")
+        self.assertEqual(session["gpu_model_stage"], "ingestion")
+        self.assertEqual(session["host_model_lease_id"], "gpt-lease")
+        update_gpu.assert_not_called()
+        release_model.assert_not_called()
+        acquire.assert_not_called()
+
+    def test_active_ingest_transfers_and_restores_lease_for_gpu_embedding_model(self):
         process = MagicMock(spec=server.subprocess.Popen)
         process.poll.return_value = None
 
@@ -123,7 +155,7 @@ class VaultGpuWorkflowTests(unittest.TestCase):
                "process": process, "gpu_activity": nullcontext(), "gpu_model": "gpt-oss:20b"}
         server.SESSIONS = {"session": session}
         server.JOBS = {"job": job}
-        runtime = {**server.VAULT_RUNTIME, "embedding_model": "nomic-embed-text:latest",
+        runtime = {**server.VAULT_RUNTIME, "embedding_model": "custom-gpu-embed:latest",
                    "embedding_context_tokens": 2048}
         with patch.object(server, "VAULT_RUNTIME", runtime), \
              patch.object(server, "host_release_model_lease") as release_model, \
@@ -133,9 +165,9 @@ class VaultGpuWorkflowTests(unittest.TestCase):
              patch.object(server, "model_activity", side_effect=lambda *args, **kwargs: nullcontext()), \
              patch.dict(server.MODEL_IN_FLIGHT, {"gpt-oss:20b": 1}, clear=True):
             embedding = server._change_vault_model_stage("session", "job", "embedding")
-            self.assertEqual(embedding["model"], "nomic-embed-text:latest")
+            self.assertEqual(embedding["model"], "custom-gpu-embed:latest")
             self.assertEqual(session["gpu_model_stage"], "embedding")
-            self.assertEqual(job["gpu_model"], "nomic-embed-text:latest")
+            self.assertEqual(job["gpu_model"], "custom-gpu-embed:latest")
             ingestion = server._change_vault_model_stage("session", "job", "ingestion")
         self.assertEqual(ingestion["model"], "gpt-oss:20b")
         self.assertEqual(session["gpu_model_stage"], "ingestion")

@@ -23,10 +23,10 @@ const DEFAULT_STORE: &str = r"F:\AI\Models\Ollama";
 const PIPE_NAME: &str = r"\\.\pipe\ariadne-runtime";
 const RUNTIME_PIPE_WORKERS: usize = 8;
 const GPU_SAFETY_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
-// Windows Radeon Ollama builds can default to one loaded model. Rust Host
-// performs the authoritative per-model VRAM admission, so allow multiple
-// resident runners and let its measured capacity policy decide what fits.
-const OLLAMA_MAX_LOADED_MODELS: u32 = 3;
+// Rust Host enforces a single GPU-resident inference model at any time.
+// Keep 2 Ollama runner slots so CPU-only nomic-embed-text (num_gpu=0, 0 VRAM)
+// can serve embeddings without Ollama evicting the active GPU model.
+const OLLAMA_MAX_LOADED_MODELS: u32 = 2;
 // All model admissions keep a 512 MiB live WDDM safety floor after load.
 // The full 1 GiB reserve remains required before cold calibration and GPU workloads.
 const MODEL_POSTLOAD_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -214,6 +214,11 @@ impl OllamaSupervisor {
 
     fn admit_model(&self, endpoint: String, model: String, context_length: u32, allow_calibration: bool,
                    restore_previous_models_on_failure: bool, session_lease: bool, inference_kind: &str) -> RuntimeResponse {
+        if is_cpu_only_embedding_model(&model) || inference_kind == "embed" {
+            return RuntimeResponse::error(format!(
+                "'{model}' runs CPU-only and does not take a Rust-host GPU inference lease."
+            ));
+        }
         if let Some(detail) = local_model_context_policy_error(&model, context_length) {
             return RuntimeResponse::error(detail);
         }
@@ -227,6 +232,14 @@ impl OllamaSupervisor {
         if model_blocked_by_gpu_leases(&model, state.gpu_leases.values()) {
             return RuntimeResponse::error("Rust host has an exclusive GPU workload lease; model inference is blocked.");
         }
+        if let Some(conflicting) = state.inference_leases.values().find(|lease| {
+            !ollama_model_name_matches(&lease.model, &model) && !ollama_model_name_matches(&model, &lease.model)
+        }) {
+            return RuntimeResponse::error(format!(
+                "Cannot admit '{model}': Rust Host holds an active GPU inference lease for '{}'. Only one GPU inference model is permitted at a time.",
+                conflicting.model
+            ));
+        }
         let (pid, version, models, num_parallel) = {
             let Some(runtime) = state.runtime.as_mut() else { return RuntimeResponse::error("Rust host has not established Ollama ownership; inference is blocked.") };
             if endpoint_address(&runtime.endpoint).ok() != endpoint_address(&endpoint).ok()
@@ -235,11 +248,9 @@ impl OllamaSupervisor {
             }
             (runtime.child.id(), runtime.version.clone(), runtime.required_models.clone(), runtime.num_parallel)
         };
-        let active_models: std::collections::HashMap<String, String> = state.inference_leases.iter()
-            .map(|(id, lease)| (id.clone(), lease.model.clone())).collect();
         let postload_reserve = MODEL_POSTLOAD_RESERVE_BYTES;
         match preflight_model(&endpoint, &model, context_length, num_parallel, version.as_deref().unwrap_or(""), allow_calibration,
-                              restore_previous_models_on_failure, inference_kind, postload_reserve, &active_models) {
+                              restore_previous_models_on_failure, inference_kind, postload_reserve) {
             Ok((lease_id, inventory, detail)) => {
                 log_line(&detail);
                 state.inference_leases.insert(lease_id.clone(), InferenceLease {
@@ -377,29 +388,16 @@ impl OllamaSupervisor {
             let ollama_version = runtime.version.clone().unwrap_or_default();
             let num_parallel = runtime.num_parallel;
             let resident = match ollama_models(DEFAULT_ENDPOINT) {
-                Ok(rows) => rows,
+                Ok(rows) => rows.into_iter().filter(is_gpu_resident_row).collect::<Vec<_>>(),
                 Err(error) => return RuntimeResponse::error(format!("Rust host could not inspect Ollama before exclusive GPU workload admission: {error}")),
             };
             previous_resident_models = resident.clone();
             for row in &resident {
                 let Some(name) = row.get("name").and_then(|value| value.as_str()).map(str::to_owned) else { continue };
-                if let Err(error) = unload_model(DEFAULT_ENDPOINT, &name) {
+                if let Err(error) = unload_model_and_wait(DEFAULT_ENDPOINT, &name, Duration::from_secs(10)) {
                     let recovery = if workload == "vault" { "The Knowledge Vault handoff leaves prior model residency unloaded for a clean retry.".into() }
                         else { restore_residency_models(DEFAULT_ENDPOINT, &previous_resident_models, num_parallel, &ollama_version, &mut state.model_last_used) };
                     return RuntimeResponse::error(format!("Rust host could not release idle model '{name}' before '{workload}' admission: {error}. {recovery}"));
-                }
-                let remaining = match ollama_models(DEFAULT_ENDPOINT) {
-                    Ok(rows) => rows,
-                    Err(error) => {
-                        let recovery = if workload == "vault" { "The Knowledge Vault handoff leaves prior model residency unloaded for a clean retry.".into() }
-                            else { restore_residency_models(DEFAULT_ENDPOINT, &previous_resident_models, num_parallel, &ollama_version, &mut state.model_last_used) };
-                        return RuntimeResponse::error(format!("Rust host could not verify model '{name}' release: {error}. {recovery}"));
-                    }
-                };
-                if remaining.iter().any(|item| item.get("name").and_then(|value| value.as_str()) == Some(name.as_str())) {
-                    let recovery = if workload == "vault" { "The Knowledge Vault handoff leaves prior model residency unloaded for a clean retry.".into() }
-                        else { restore_residency_models(DEFAULT_ENDPOINT, &previous_resident_models, num_parallel, &ollama_version, &mut state.model_last_used) };
-                    return RuntimeResponse::error(format!("Ollama did not confirm model '{name}' released before '{workload}' admission. {recovery}"));
                 }
                 state.model_last_used.remove(&name);
                 released_models.push(name);
@@ -562,7 +560,9 @@ impl OllamaSupervisor {
             };
             let names: Vec<String> = models.iter().filter_map(|row| row.get("name").and_then(|value| value.as_str()).map(str::to_owned)).collect();
             for model in &names {
-                if let Err(error) = unload_model(&endpoint, model) { return RuntimeResponse::error(error); }
+                if let Err(error) = unload_model_and_wait(&endpoint, model, Duration::from_secs(10)) {
+                    return RuntimeResponse::error(error);
+                }
             }
             match ollama_models(&endpoint) {
                 Ok(rows) if rows.is_empty() => {},
@@ -616,11 +616,15 @@ impl OllamaSupervisor {
         let Ok(mut state) = self.state.lock() else { return RuntimeResponse::error("Ollama supervisor state is unavailable.") };
         prune_expired_leases(&mut state);
         prune_dead_gpu_leases(&mut state);
-        if state.inference_leases.values().any(|lease| lease.model == model) {
+        if state.inference_leases.values().any(|lease| {
+            ollama_model_name_matches(&lease.model, &model) || ollama_model_name_matches(&model, &lease.model)
+        }) {
             return RuntimeResponse::error(format!("Cannot unload '{model}': Rust host has an active inference lease for it."));
         }
         if state.gpu_leases.values().any(|lease| lease.workload == "ai"
-            || (lease.workload == "vault" && lease.model.as_deref() == Some(model.as_str()))) {
+            || (lease.workload == "vault" && lease.model.as_deref().is_some_and(|leased| {
+                ollama_model_name_matches(leased, &model) || ollama_model_name_matches(&model, leased)
+            }))) {
             return RuntimeResponse::error(format!("Cannot unload '{model}': Rust host has an active GPU workload lease."));
         }
         let Some(runtime) = state.runtime.as_mut() else { return RuntimeResponse::error("Rust host does not own an Ollama runtime; unload blocked.") };
@@ -628,16 +632,8 @@ impl OllamaSupervisor {
             || runtime.child.try_wait().ok().flatten().is_some() {
             return RuntimeResponse::error("Ollama runtime identity is not healthy; unload blocked pending host reconciliation.");
         }
-        match unload_model(&endpoint, &model).and_then(|_| {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let resident = ollama_models(&endpoint)?;
-                if !resident.iter().any(|row| row.get("name").and_then(|v| v.as_str()) == Some(model.as_str())) { break; }
-                if Instant::now() >= deadline { return Err(format!("Ollama did not confirm '{model}' unloaded.")); }
-                thread::sleep(Duration::from_millis(250));
-            }
-            let gpu = super::gpu_residency::sample().map_err(|error| format!("Model unload succeeded but GPU state could not be verified: {error}"))?;
-            Ok(gpu)
+        match unload_model_and_wait(&endpoint, &model, Duration::from_secs(10)).and_then(|_| {
+            super::gpu_residency::sample().map_err(|error| format!("Model unload succeeded but GPU state could not be verified: {error}"))
         }) {
             Ok(gpu) => {
                 state.model_last_used.remove(&model);
@@ -657,7 +653,7 @@ impl OllamaSupervisor {
             || runtime.child.try_wait().ok().flatten().is_some() {
             return RuntimeResponse::error("Ollama runtime identity is not healthy; model release blocked pending host reconciliation.");
         }
-        let active: std::collections::HashSet<String> = state.inference_leases.values().map(|lease| lease.model.clone()).collect();
+        let active: Vec<String> = state.inference_leases.values().map(|lease| lease.model.clone()).collect();
         if state.gpu_leases.values().any(|lease| lease.workload == "ai") {
             return RuntimeResponse::error("Rust host has an active Ariadne GPU workload lease; idle model release is deferred.");
         }
@@ -666,24 +662,23 @@ impl OllamaSupervisor {
             Err(error) => return RuntimeResponse::error(format!("Rust host cannot inspect GPU residency before model release: {error}")),
         };
         let memory_pressure = gpu.free_bytes < 2 * 1024 * 1024 * 1024;
-        let resident = match ollama_models(&endpoint) { Ok(rows) => rows, Err(error) => return RuntimeResponse::error(error) };
+        let resident: Vec<serde_json::Value> = match ollama_models(&endpoint) {
+            Ok(rows) => rows.into_iter().filter(is_gpu_resident_row).collect(),
+            Err(error) => return RuntimeResponse::error(error),
+        };
         let now = Instant::now();
         let mut unloaded = Vec::new();
         let mut blocked = Vec::new();
         for row in resident {
             let Some(model) = row.get("name").and_then(|v| v.as_str()).map(str::to_owned) else { continue };
-            if active.contains(&model) { blocked.push(model); continue; }
+            if active.iter().any(|leased| ollama_model_name_matches(leased, &model) || ollama_model_name_matches(&model, leased)) {
+                blocked.push(model);
+                continue;
+            }
             let idle = state.model_last_used.get(&model).map(|time| now.duration_since(*time)).unwrap_or(Duration::from_secs(900));
             if force || memory_pressure || idle >= Duration::from_secs(900) {
-                match unload_model(&endpoint, &model) {
+                match unload_model_and_wait(&endpoint, &model, Duration::from_secs(10)) {
                     Ok(()) => {
-                        let remaining = match ollama_models(&endpoint) {
-                            Ok(rows) => rows,
-                            Err(error) => return RuntimeResponse::error(format!("Could not verify unload of '{model}': {error}")),
-                        };
-                        if remaining.iter().any(|row| row.get("name").and_then(|v| v.as_str()) == Some(model.as_str())) {
-                            return RuntimeResponse::error(format!("Ollama did not confirm '{model}' unloaded."));
-                        }
                         state.model_last_used.remove(&model);
                         unloaded.push(model);
                     }
@@ -1021,27 +1016,24 @@ mod reconciliation_plan_tests {
 fn clear_idle_resident_models(endpoint: &str, leases: &std::collections::HashMap<String, InferenceLease>) -> Result<(), String> {
     let before = super::gpu_residency::sample()
         .map_err(|error| format!("Cannot inspect GPU allocations at Ariadne startup; model pool cleanup blocked: {error}"))?;
-    let mut resident = ollama_models(endpoint)
-        .map_err(|error| format!("Cannot inspect Ollama model residency at Ariadne startup: {error}"))?;
-    log_line(&format!("Ariadne startup residency preflight: GPU {} MiB used / {} MiB total; allocations [{}]; resident models [{}].", before.used_bytes / 1_048_576, before.total_bytes / 1_048_576, allocation_summary(&before), resident.iter().filter_map(|row| row.get("name").and_then(|v| v.as_str())).collect::<Vec<_>>().join(", ")));
+    let resident: Vec<serde_json::Value> = ollama_models(endpoint)
+        .map_err(|error| format!("Cannot inspect Ollama model residency at Ariadne startup: {error}"))?
+        .into_iter()
+        .filter(is_gpu_resident_row)
+        .collect();
+    log_line(&format!("Ariadne startup residency preflight: GPU {} MiB used / {} MiB total; allocations [{}]; GPU-resident models [{}].", before.used_bytes / 1_048_576, before.total_bytes / 1_048_576, allocation_summary(&before), resident.iter().filter_map(|row| row.get("name").and_then(|v| v.as_str())).collect::<Vec<_>>().join(", ")));
     if !resident.is_empty() && !leases.is_empty() {
         return Err(format!("Ariadne startup found active Rust-host model leases {:?}; waiting instead of unloading their models.", leases.values().map(|lease| lease.model.as_str()).collect::<Vec<_>>()));
     }
     for row in &resident {
-        if let Some(name) = row.get("name").and_then(|value| value.as_str()) { unload_model(endpoint, name)?; }
-    }
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !resident.is_empty() {
-        if Instant::now() >= deadline {
-            return Err("Ollama did not clear its resident model pool during Ariadne startup.".into());
+        if let Some(name) = row.get("name").and_then(|value| value.as_str()) {
+            unload_model_and_wait(endpoint, name, Duration::from_secs(20))?;
         }
-        thread::sleep(Duration::from_millis(300));
-        resident = ollama_models(endpoint)?;
     }
     let after = super::gpu_residency::sample()
         .map_err(|error| format!("GPU state could not be verified after Ariadne startup cleanup: {error}"))?;
     report_unknown_gpu_owners(&after, "Ariadne startup");
-    log_line(&format!("Ariadne startup model-pool cleanup verified: Ollama has no resident models; GPU {} MiB free / {} MiB total; allocations [{}].", after.free_bytes / 1_048_576, after.total_bytes / 1_048_576, allocation_summary(&after)));
+    log_line(&format!("Ariadne startup model-pool cleanup verified: Ollama has no GPU-resident models; GPU {} MiB free / {} MiB total; allocations [{}].", after.free_bytes / 1_048_576, after.total_bytes / 1_048_576, allocation_summary(&after)));
     Ok(())
 }
 
@@ -1198,7 +1190,7 @@ fn restore_residency_models(endpoint: &str, rows: &[serde_json::Value], num_para
                 continue;
             }
         };
-        match preflight_model(endpoint, name, context, num_parallel, version, false, true, inference_kind, MODEL_POSTLOAD_RESERVE_BYTES, &std::collections::HashMap::new()) {
+        match preflight_model(endpoint, name, context, num_parallel, version, false, true, inference_kind, MODEL_POSTLOAD_RESERVE_BYTES) {
             Ok(_) => { last_used.insert(name.to_owned(), Instant::now()); }
             Err(error) => issues.push(format!("{name} was not restored: {error}")),
         }
@@ -1387,9 +1379,11 @@ fn preflight_model(
     restore_previous_models_on_failure: bool,
     inference_kind: &str,
     postload_reserve: u64,
-    leases: &std::collections::HashMap<String, String>,
 ) -> Result<(String, serde_json::Value, String), String> {
-    if !matches!(inference_kind, "generate" | "embed") {
+    if is_cpu_only_embedding_model(model) || inference_kind == "embed" {
+        return Err(format!("'{model}' runs CPU-only and does not take a GPU residency profile."));
+    }
+    if inference_kind != "generate" {
         return Err(format!("Unsupported Rust-host inference kind '{inference_kind}'."));
     }
     if model.trim().is_empty() { return Err("Inference request did not specify a model; blocked by Rust-host preflight.".into()); }
@@ -1428,44 +1422,27 @@ fn preflight_model(
     // allocation. Reconcile those states before inference. An exact full-GPU
     // resident remains warm even when its saved profile has an older Ollama key.
     let reload_target_for_admission = target_was_resident && !warm_residency_verified;
-    if reload_target_for_admission && leases.values().any(|leased| ollama_model_name_matches(leased, model)) {
-        return Err(format!("'{model}' is already in active use at context {resident_context}; it cannot be reloaded for requested context {context_length} or profile calibration while leased."));
-    }
     let loaded_by_this_admission = !target_was_resident || reload_target_for_admission;
-    let has_active_competing_lease = resident.iter().any(|row| {
-        row.get("name").and_then(|v| v.as_str()).is_some_and(|name|
-            !ollama_model_name_matches(model, name)
-                && leases.values().any(|leased| ollama_model_name_matches(leased, name)))
-    });
-    if blocks_profileless_co_residency(
-        loaded_by_this_admission,
-        known_profile.is_some() || warm_residency_verified,
-        has_active_competing_lease,
-    ) {
-        return Err(format!("'{model}' has no verified residency profile and cannot be calibrated beside a leased model; the Host will not evict active residency to estimate its allocation."));
-    }
-    let previous_models: Vec<serde_json::Value> = resident.iter().filter(|row| {
-        row.get("name").and_then(|v| v.as_str()).is_some_and(|name| !ollama_model_name_matches(model, name))
-    }).cloned().collect();
-    // A verified profile supplies this model's incremental footprint, so admit
-    // it against fresh WDDM free memory while keeping other models warm.
-    // Unknown-profile calibration still needs an isolated baseline.
-    let mut models_to_release = if !release_competing_models_for_admission(known_profile.is_some() || warm_residency_verified) {
-        Vec::new()
-    } else {
-        previous_models.clone()
-    };
+    // Enforce a single GPU-resident inference model at any time: ignore
+    // CPU-only runners (size_vram == 0) and release any other GPU-resident
+    // model before sampling WDDM baseline or loading the target model.
+    let previous_models = competing_gpu_models(&resident, model);
+    let mut models_to_release = previous_models.clone();
     let mut models_to_restore = if restore_previous_models_on_failure { previous_models.clone() } else { Vec::new() };
     if reload_target_for_admission {
         if let Some(row) = resident_target {
             models_to_release.push(row.clone());
-            if restore_previous_models_on_failure { models_to_restore.push(row.clone()); }
+            if restore_previous_models_on_failure && is_gpu_resident_row(row) {
+                models_to_restore.push(row.clone());
+            }
         }
     }
     let result = (|| -> Result<(serde_json::Value, String), String> {
         for row in &models_to_release {
             let name = row.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-            if !name.is_empty() { unload_model(endpoint, name)?; }
+            if !name.is_empty() {
+                unload_model_and_wait(endpoint, name, Duration::from_secs(10))?;
+            }
         }
         // Baseline includes retained verified residents and follows any
         // release required for calibration or target-context reconciliation.
@@ -1554,7 +1531,9 @@ fn preflight_model(
         Ok(value) => value,
         Err(error) => {
             let mut recovery = Vec::new();
-            if !target_was_resident || reload_target_for_admission { let _ = unload_model(endpoint, model); }
+            if !target_was_resident || reload_target_for_admission {
+                let _ = unload_model_and_wait(endpoint, model, Duration::from_secs(10));
+            }
             for row in &models_to_restore {
                 let name = row.get("name").and_then(|v| v.as_str()).unwrap_or_default();
                 let context = row.get("context_length").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1570,7 +1549,7 @@ fn preflight_model(
                             continue;
                         }
                     };
-                    match preflight_model(endpoint, name, context as u32, num_parallel, ollama_version, false, true, inference_kind, MODEL_POSTLOAD_RESERVE_BYTES, &std::collections::HashMap::new()) {
+                    match preflight_model(endpoint, name, context as u32, num_parallel, ollama_version, false, true, inference_kind, MODEL_POSTLOAD_RESERVE_BYTES) {
                         Ok((_lease_id, _inventory, detail)) => log_line(&format!("Prior model residency restored through verified Rust-host admission: {detail}")),
                         Err(restore_error) => recovery.push(format!("restore {name} failed: {restore_error}")),
                     }
@@ -1622,16 +1601,25 @@ fn lease_context_matches(inference_kind: &str, actual_context: u32, expected_con
     (inference_kind == "embed" && actual_context == 0) || actual_context == expected_context
 }
 
-fn release_competing_models_for_admission(has_verified_profile: bool) -> bool {
-    !has_verified_profile
+fn is_cpu_only_embedding_model(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase();
+    normalized == "nomic-embed-text" || normalized == "nomic-embed-text:latest"
 }
 
-fn blocks_profileless_co_residency(
-    loading_target: bool,
-    has_verified_footprint: bool,
-    has_active_competing_lease: bool,
-) -> bool {
-    loading_target && !has_verified_footprint && has_active_competing_lease
+fn is_gpu_resident_row(row: &serde_json::Value) -> bool {
+    row.get("size_vram").and_then(|value| value.as_u64()).unwrap_or(0) > 0
+}
+
+fn competing_gpu_models(rows: &[serde_json::Value], requested_model: &str) -> Vec<serde_json::Value> {
+    rows.iter()
+        .filter(|row| {
+            is_gpu_resident_row(row)
+                && row.get("name")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|name| !ollama_model_name_matches(requested_model, name))
+        })
+        .cloned()
+        .collect()
 }
 
 fn verified_profile_required_free_bytes(profile: &ResidencyProfile, postload_reserve: u64) -> u64 {
@@ -1801,28 +1789,40 @@ fn ollama_tags(endpoint: &str) -> Result<Vec<serde_json::Value>, String> {
 #[cfg(test)]
 mod model_name_tests {
     use super::{
-        has_model_capacity, inference_kind_from_capabilities, is_full_gpu_residency,
+        competing_gpu_models, has_model_capacity, inference_kind_from_capabilities,
+        is_cpu_only_embedding_model, is_full_gpu_residency, is_gpu_resident_row,
         lease_context_matches, local_model_context_policy_error,
         meets_gpu_reserve, ollama_model_name_matches, preload_capacity_satisfied,
-        postload_reserve_satisfied, profile_matches,
-        blocks_profileless_co_residency, release_competing_models_for_admission, residency_probe,
+        postload_reserve_satisfied, profile_matches, residency_probe,
         verified_profile_impact, verified_profile_required_free_bytes,
         warm_residency_satisfies_profile_gap, preflight_model,
         ResidencyProfile, GPU_SAFETY_RESERVE_BYTES, MODEL_POSTLOAD_RESERVE_BYTES,
     };
 
     #[test]
-    fn verified_profile_admits_alongside_resident_models_instead_of_evicting_them() {
-        assert!(!release_competing_models_for_admission(true));
-        assert!(release_competing_models_for_admission(false));
+    fn single_gpu_model_policy_ignores_cpu_only_runners_and_releases_competing_gpu_models() {
+        let rows = vec![
+            serde_json::json!({"name": "nomic-embed-text:latest", "size": 389_053_152u64, "size_vram": 0u64}),
+            serde_json::json!({"name": "qwen3.5:9b-q4_K_M", "size": 6_717_848_944u64, "size_vram": 6_717_848_944u64}),
+            serde_json::json!({"name": "qwen2.5-coder:14b", "size": 8_988_124_298u64, "size_vram": 8_988_124_298u64}),
+        ];
+        assert!(!is_gpu_resident_row(&rows[0]));
+        assert!(is_gpu_resident_row(&rows[1]));
+        let competing = competing_gpu_models(&rows, "qwen2.5-coder:14b");
+        let names: Vec<&str> = competing.iter().filter_map(|row| row["name"].as_str()).collect();
+        assert_eq!(names, vec!["qwen3.5:9b-q4_K_M"]);
     }
 
     #[test]
-    fn verified_capacity_allows_co_residency_with_a_leased_model() {
-        assert!(!blocks_profileless_co_residency(true, true, true));
-        assert!(!blocks_profileless_co_residency(false, false, true));
-        assert!(blocks_profileless_co_residency(true, false, true));
-        assert!(!blocks_profileless_co_residency(true, false, false));
+    fn cpu_only_embedding_model_is_rejected_from_gpu_admission() {
+        assert!(is_cpu_only_embedding_model("nomic-embed-text"));
+        assert!(is_cpu_only_embedding_model("nomic-embed-text:latest"));
+        assert!(!is_cpu_only_embedding_model("qwen3.5:9b-q4_K_M"));
+        let error = preflight_model(
+            "http://127.0.0.1:9", "nomic-embed-text", 2048, 1, "0.40.19", true,
+            false, "embed", MODEL_POSTLOAD_RESERVE_BYTES,
+        ).unwrap_err();
+        assert!(error.contains("CPU-only"));
     }
 
     #[test]
@@ -1916,7 +1916,7 @@ mod model_name_tests {
     fn missing_context_budget_is_rejected_before_ollama_access() {
         let error = preflight_model(
             "http://127.0.0.1:9", "qwen", 0, 1, "0.0.0", false,
-            true, "generate", GPU_SAFETY_RESERVE_BYTES, &std::collections::HashMap::new(),
+            true, "generate", GPU_SAFETY_RESERVE_BYTES,
         ).unwrap_err();
         assert!(error.contains("context"));
         assert!(error.contains("blocked"));
@@ -2001,6 +2001,26 @@ fn unload_model(endpoint: &str, model: &str) -> Result<(), String> {
     let _ = ollama_http(endpoint, "POST", "/api/generate", Some(&body))?;
     log_line(&format!("Rust-host preflight unloaded idle Ollama model '{model}' before admitting another workload"));
     Ok(())
+}
+
+fn unload_model_and_wait(endpoint: &str, model: &str, timeout: Duration) -> Result<(), String> {
+    unload_model(endpoint, model)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let resident = ollama_models(endpoint)?;
+        let still_loaded = resident.iter().any(|row| {
+            row.get("name").and_then(|value| value.as_str()).is_some_and(|name| {
+                name == model || ollama_model_name_matches(model, name)
+            })
+        });
+        if !still_loaded {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("Ollama did not confirm '{model}' unloaded."));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
 }
 
 fn ollama_http(endpoint: &str, method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {

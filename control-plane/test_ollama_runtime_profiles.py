@@ -196,7 +196,7 @@ class OllamaRuntimeProfileRequestTests(unittest.TestCase):
             allow_calibration=True, inference_kind="embed",
         )
 
-    def test_embedding_request_and_host_profile_use_verified_runtime_context(self):
+    def test_embedding_request_uses_cpu_only_options_without_host_gpu_lease(self):
         response = unittest.mock.MagicMock()
         response.__enter__.return_value = response
         response.read.return_value = b'{"embeddings":[[0.1,0.2]]}'
@@ -204,12 +204,10 @@ class OllamaRuntimeProfileRequestTests(unittest.TestCase):
                 patch.object(ariadne_embeddings.urllib.request, "urlopen", return_value=response) as urlopen:
             self.assertEqual(ariadne_embeddings.ollama_embed("profile check"), [0.1, 0.2])
         self.assertEqual(ariadne_embeddings.EMBED_CONTEXT_TOKENS, 2_048)
+        self.assertEqual(ariadne_embeddings.EMBED_NUM_GPU, 0)
         request = urlopen.call_args.args[0]
-        self.assertEqual(json.loads(request.data)["options"]["num_ctx"], 2_048)
-        lease.assert_called_once_with(
-            "nomic-embed-text", ariadne_embeddings.DEFAULT_OLLAMA_URL,
-            context_length=2_048, allow_calibration=False,
-        )
+        self.assertEqual(json.loads(request.data)["options"], {"num_ctx": 2_048, "num_gpu": 0})
+        lease.assert_not_called()
 
     def test_activity_tracking_does_not_take_a_second_host_lease(self):
         with patch.object(server, "inference_lease") as lease:

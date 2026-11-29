@@ -18,7 +18,7 @@ const verifiedLocalContextRuns = {
     {context_tokens: 8192, note: "Verified working at 8K; this is the selected target."},
     {context_tokens: 16384, note: "A previous 16K ingestion succeeded, but this was too tight for the hardware."},
   ],
-  "nomic-embed-text": [{context_tokens: 2048, note: "Verified with the Ariadne embedding profile."}],
+  "nomic-embed-text": [{context_tokens: 2048, note: "Verified CPU-only embedding profile (num_gpu=0, 0 VRAM)."}],
   "qwen2.5-coder:14b": [{context_tokens: 32768, note: "Verified in a live coding run with 32K residency."}],
   "qwen3.5:9b-q4_k_m": [
     {context_tokens: 16384, note: "Verified in a live Home model return at 16K."},

@@ -206,6 +206,41 @@ class ModelControlTests(unittest.TestCase):
         self.assertEqual(rollback["providers"], previous_providers)
         self.assertEqual(rollback["routes"], previous_routes)
 
+    def test_switch_suspends_and_reacquires_idle_home_session_leases(self):
+        server.HOME_CHAT_MODEL = "old-model"
+        server.PLANNER_MODEL = "old-model"
+        original_sessions = server.SESSIONS
+        server.SESSIONS = {
+            "home-1": {"surface": "home", "processing": False, "host_model_lease_id": "old-home-lease"},
+        }
+
+        def activate():
+            server.HOME_CHAT_MODEL = "new-model"
+            server.PLANNER_MODEL = "new-model"
+            return {}
+
+        try:
+            with patch.object(server, "ollama_catalog", return_value=self.catalog("old-model", "new-model", loaded=("old-model",))), \
+                 patch.object(server, "_ollama_model_index", return_value=self.index("old-model", "new-model")), \
+                 patch.object(server, "ollama_model_capabilities", return_value=("completion",)), \
+                 patch.object(server, "host_release_model_lease") as release_lease, \
+                 patch.object(server, "host_acquire_model_lease", return_value="new-home-lease") as acquire_lease, \
+                 patch.object(server, "preload_ollama_model", return_value={"ok": True, "model": "new-model", "detail": "loaded"}), \
+                 patch.object(server, "save_configuration", return_value={"updated_at": "now"}), \
+                 patch.object(server, "apply_runtime_configuration", side_effect=activate), \
+                 patch.object(server, "configuration_snapshot", return_value={"revision": "revision"}):
+                payload, status = server.switch_active_model("new-model")
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["ok"])
+            release_lease.assert_called_once_with("old-home-lease", server.OLLAMA_URL)
+            acquire_lease.assert_called_once_with(
+                "new-model", server.OLLAMA_URL,
+                context_length=server.HOME_CONTEXT_TOKENS, allow_calibration=True,
+            )
+            self.assertEqual(server.SESSIONS["home-1"]["host_model_lease_id"], "new-home-lease")
+        finally:
+            server.SESSIONS = original_sessions
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -33,9 +34,29 @@ DEFAULT_OLLAMA_URL = ipv4_ollama_endpoint(
     os.environ.get("ARIADNE_OLLAMA_URL", "http://127.0.0.1:11434")
 )
 # Ollama's verified /api/ps residency for the configured nomic-embed-text
-# model is 2,048 tokens. Keep requests, Host profile keys, and observed runtime
-# state aligned; Ollama may silently clamp larger values.
+# model is 2,048 tokens. Keep requests aligned; Ollama may silently clamp
+# larger values. Pin nomic-embed-text to CPU-only (num_gpu=0) so embeddings
+# allocate zero VRAM and never displace or block the GPU inference model.
 EMBED_CONTEXT_TOKENS = 2_048
+EMBED_NUM_GPU = 0
+
+
+def _is_cpu_only_embedding_model(model: str) -> bool:
+    return str(model or "").strip().casefold().removesuffix(":latest") == "nomic-embed-text"
+
+
+def _embed_options(model: str) -> dict[str, int]:
+    options = {"num_ctx": EMBED_CONTEXT_TOKENS}
+    if _is_cpu_only_embedding_model(model):
+        options["num_gpu"] = EMBED_NUM_GPU
+    return options
+
+
+def _embed_lease(model: str, base_url: str, *, allow_calibration: bool = False):
+    if _is_cpu_only_embedding_model(model):
+        return nullcontext()
+    return host_inference_lease(model, base_url, context_length=EMBED_CONTEXT_TOKENS,
+                                allow_calibration=allow_calibration)
 
 
 def host_inference_lease(model: str, base_url: str, *, context_length: int = EMBED_CONTEXT_TOKENS,
@@ -101,11 +122,10 @@ def ollama_embed(text: str, model: str = DEFAULT_MODEL, base_url: str = DEFAULT_
     request = urllib.request.Request(
         base_url.rstrip("/") + "/api/embed",
         data=json.dumps({"model": model, "input": text, "truncate": True,
-                         "options": {"num_ctx": EMBED_CONTEXT_TOKENS}}).encode("utf-8"),
+                         "options": _embed_options(model)}).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with host_inference_lease(model, base_url, context_length=EMBED_CONTEXT_TOKENS,
-                                  allow_calibration=allow_calibration):
+        with _embed_lease(model, base_url, allow_calibration=allow_calibration):
             with urllib.request.urlopen(request, timeout=120) as response:
                 payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.URLError as exc:
@@ -127,11 +147,10 @@ def ollama_embed_many(texts: list[str], model: str = DEFAULT_MODEL, base_url: st
         raise RuntimeError("Ariadne only permits a loopback Ollama endpoint.")
     request = urllib.request.Request(base_url.rstrip("/") + "/api/embed",
         data=json.dumps({"model": model, "input": texts, "truncate": True,
-                         "options": {"num_ctx": EMBED_CONTEXT_TOKENS}}).encode("utf-8"),
+                         "options": _embed_options(model)}).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with host_inference_lease(model, base_url, context_length=EMBED_CONTEXT_TOKENS,
-                                  allow_calibration=allow_calibration):
+        with _embed_lease(model, base_url, allow_calibration=allow_calibration):
             with urllib.request.urlopen(request, timeout=120) as response:
                 vectors = json.loads(response.read().decode("utf-8")).get("embeddings")
     except urllib.error.URLError as exc:

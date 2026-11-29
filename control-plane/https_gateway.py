@@ -11,6 +11,7 @@ from tls_transport import server_context
 
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"}
 EMBED_CONTEXT_TOKENS = 2_048
+EMBED_NUM_GPU = 0
 
 
 def create_gateway(settings):
@@ -69,26 +70,19 @@ def create_gateway(settings):
                     if set(payload) - {"model", "input", "truncate", "options"}:
                         raise ValueError("Unsupported embedding options.")
                     options = payload.get("options", {})
-                    if not isinstance(options, dict) or set(options) - {"num_ctx"}:
-                        raise ValueError("Only an explicit num_ctx embedding option is permitted.")
+                    if not isinstance(options, dict) or set(options) - {"num_ctx", "num_gpu"}:
+                        raise ValueError("Only explicit num_ctx and CPU-only num_gpu embedding options are permitted.")
                     embedding_context = int(options.get("num_ctx", embedding_context))
                     if embedding_context != EMBED_CONTEXT_TOKENS:
                         raise ValueError(f"nomic-embed-text is configured for {EMBED_CONTEXT_TOKENS} tokens; other contexts require a separately verified Host profile and matching Ollama residency.")
-                    payload["options"] = {"num_ctx": embedding_context}
+                    if "num_gpu" in options and int(options["num_gpu"]) != EMBED_NUM_GPU:
+                        raise ValueError("nomic-embed-text is configured for CPU-only inference (num_gpu=0).")
+                    # Force CPU-only inference so background embeddings allocate
+                    # zero VRAM and never need or block a Rust-host GPU lease.
+                    payload["options"] = {"num_ctx": embedding_context, "num_gpu": EMBED_NUM_GPU}
                     body = json.dumps(payload).encode("utf-8")
                 except (ValueError, TypeError) as exc:
                     self.error(400, str(exc))
-                    return
-            model_lease = None
-            if internal and self.command == "POST":
-                try:
-                    from ollama_runtime import inference_lease
-                    model_lease = inference_lease("nomic-embed-text", settings["ollama_url"],
-                                                  context_length=embedding_context, allow_calibration=True,
-                                                  inference_kind="embed")
-                    model_lease.__enter__()
-                except (ImportError, OSError, RuntimeError, ValueError) as exc:
-                    self.error(503, f"Rust-host model admission denied this embedding request: {exc}")
                     return
             origin = origins["ollama_url" if internal else "core_url"]
             headers = {key: value for key, value in self.headers.items()
@@ -131,8 +125,6 @@ def create_gateway(settings):
             finally:
                 self.close_connection = True
                 upstream.close()
-                if model_lease is not None:
-                    model_lease.__exit__(None, None, None)
 
         do_GET = forward
         do_POST = forward

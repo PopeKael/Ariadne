@@ -2577,6 +2577,64 @@ def code_lab_service():
                             ollama_model_capability_details)
 
 
+def _suspend_idle_home_session_leases() -> list[dict[str, object]]:
+    """Release idle Home session model pins before an exclusive model transition."""
+    suspended: list[dict[str, object]] = []
+    with SESSION_LOCK:
+        for sid, session in SESSIONS.items():
+            if session.get("surface", "home") != "home" or session.get("processing"):
+                continue
+            lease_id = str(session.get("host_model_lease_id") or "")
+            if not lease_id:
+                continue
+            suspended.append({
+                "session_id": str(sid),
+                "lease_id": lease_id,
+                "model": HOME_CHAT_MODEL,
+                "context_length": HOME_CONTEXT_TOKENS,
+            })
+            session["host_model_lease_id"] = None
+    for item in suspended:
+        try:
+            host_release_model_lease(str(item["lease_id"]), OLLAMA_URL)
+        except Exception as exc:
+            print(f"[model-switch] Rust-host Home session lease release failed: {exc}", flush=True)
+    return suspended
+
+
+def _restore_idle_home_session_leases(suspended: list[dict[str, object]], *,
+                                      model: str | None = None,
+                                      context_length: int | None = None) -> None:
+    """Reattach still-live Home sessions to Rust Host after a model transition."""
+    if not suspended:
+        return
+    target_model = model or HOME_CHAT_MODEL
+    target_context = int(context_length or HOME_CONTEXT_TOKENS)
+    for item in suspended:
+        sid = str(item.get("session_id") or "")
+        with SESSION_LOCK:
+            session = SESSIONS.get(sid)
+            if not session or session.get("surface", "home") != "home" or session.get("host_model_lease_id"):
+                continue
+        try:
+            lease_id = host_acquire_model_lease(
+                target_model, OLLAMA_URL, context_length=target_context, allow_calibration=True,
+            )
+        except Exception as exc:
+            print(f"[model-switch] Rust-host Home session lease restore failed: {exc}", flush=True)
+            continue
+        with SESSION_LOCK:
+            session = SESSIONS.get(sid)
+            if session and session.get("surface", "home") == "home" and not session.get("host_model_lease_id"):
+                session["host_model_lease_id"] = lease_id
+                lease_id = ""
+        if lease_id:
+            try:
+                host_release_model_lease(lease_id, OLLAMA_URL)
+            except Exception:
+                pass
+
+
 @contextmanager
 def lab_model_transition(model):
     """Use Rust Host as the exclusive owner during a temporary mode switch."""
@@ -2588,6 +2646,7 @@ def lab_model_transition(model):
     outcome = {"success": False}
     previous_owner = GPU_OWNER
     gpu_lease_id = ""
+    suspended_home_leases = _suspend_idle_home_session_leases()
     try:
         gpu_lease_id = host_acquire_gpu_lease("transition", OLLAMA_URL, model=str(model))
         with GPU_ARBITRATION_LOCK:
@@ -2608,6 +2667,8 @@ def lab_model_transition(model):
                 GPU_TRANSITION_DETAIL = f"{model} is ready." if outcome["success"] else "Model loading failed; the previous mode remains selected."
                 GPU_TRANSITION_OPERATION = None
                 GPU_TRANSITION_STARTED_AT = None
+        if suspended_home_leases and (not outcome["success"] or str(model) == HOME_CHAT_MODEL):
+            _restore_idle_home_session_leases(suspended_home_leases)
         MODEL_SWITCH_LOCK.release()
 
 
@@ -2792,6 +2853,7 @@ def switch_active_model(model: object) -> tuple[dict[str, object], int]:
     configuration_persisted = False
     succeeded = False
     host_transition_lease = ""
+    suspended_home_leases: list[dict[str, object]] = []
     operation_id = uuid.uuid4().hex
     try:
         catalog = ollama_catalog()
@@ -2813,6 +2875,14 @@ def switch_active_model(model: object) -> tuple[dict[str, object], int]:
             return {"ok": False, "message": f"{requested} is not a conversation model; Ollama reports {', '.join(capabilities)} capability."}, 400
         if requested == HOME_CHAT_MODEL and requested == PLANNER_MODEL:
             return {**model_control_payload(), "ok": True, "message": f"{requested} is already Ariadne's active model."}, 200
+        with SESSION_LOCK:
+            busy_home = any(
+                session.get("surface", "home") == "home" and session.get("processing")
+                for session in SESSIONS.values()
+            )
+        if busy_home:
+            return {"ok": False, "message": "Finish the current Ariadne response before switching models."}, 409
+        suspended_home_leases = _suspend_idle_home_session_leases()
 
         try:
             host_transition_lease = host_acquire_gpu_lease("transition", OLLAMA_URL, model=requested)
@@ -2875,6 +2945,8 @@ def switch_active_model(model: object) -> tuple[dict[str, object], int]:
                 )
                 GPU_TRANSITION_OPERATION = None
                 GPU_TRANSITION_STARTED_AT = None
+        if suspended_home_leases:
+            _restore_idle_home_session_leases(suspended_home_leases)
         MODEL_SWITCH_LOCK.release()
 
 
@@ -5369,6 +5441,10 @@ def _release_vault_ingestion_gpu(job: dict[str, object]) -> dict[str, object] | 
             "unloaded": False, "detail": detail}
 
 
+def _is_cpu_only_embedding_model(model: str) -> bool:
+    return normalize_ollama_model_id(str(model or "")).casefold() == "nomic-embed-text"
+
+
 def _change_vault_model_stage(session_id: str, job_id: str, stage: str) -> dict[str, object]:
     """Transfer the live Vault lease at the extraction/embedding boundary."""
     if stage not in {"ingestion", "embedding"}:
@@ -5397,6 +5473,23 @@ def _change_vault_model_stage(session_id: str, job_id: str, stage: str) -> dict[
             activity = job.get("gpu_activity")
             if not gpu_lease_id or not old_model_lease_id or activity is None:
                 raise RuntimeError("Vault model-stage ownership is incomplete; refusing an unsafe GPU handoff.")
+            if stage == "embedding" and _is_cpu_only_embedding_model(target_model):
+                session["gpu_model_stage"] = "embedding"
+                return {
+                    "ok": True,
+                    "stage": "embedding",
+                    "model": target_model,
+                    "cpu_only": True,
+                    "detail": f"{target_model} runs CPU-only; {old_model} remains resident on GPU.",
+                }
+            if stage == "ingestion" and old_model == target_model:
+                session["gpu_model_stage"] = "ingestion"
+                return {
+                    "ok": True,
+                    "stage": "ingestion",
+                    "model": target_model,
+                    "detail": f"{target_model} remained resident during CPU embedding.",
+                }
         # Stop old-model admissions before changing the exclusive Host lease.
         with SESSION_LOCK:
             session["host_model_lease_id"] = None
@@ -6687,7 +6780,7 @@ def inference_model_catalogue() -> dict[str, object]:
             {"context_tokens": 16_384, "note": "A previous 16K ingestion succeeded, but this was too tight for the hardware."},
         ],
         "nomic-embed-text": [
-            {"context_tokens": 2_048, "note": "Verified with the Ariadne embedding profile."},
+            {"context_tokens": 2_048, "note": "Verified CPU-only embedding profile (num_gpu=0, 0 VRAM)."},
         ],
         "qwen2.5-coder:14b": [
             {"context_tokens": 32_768, "note": "Verified in a live coding run with 32K residency."},
