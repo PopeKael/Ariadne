@@ -113,9 +113,11 @@ An explicit model preload may calibrate it: Rust releases idle resident models,
 samples WDDM, preloads without a Vault prompt, then verifies the requested
 context and full GPU residency through `/api/ps` (`size_vram == size`). It
 records the WDDM total-memory increase and the before/after snapshots. A
-calibration is accepted only when at least the existing 1 GiB safety reserve
-remains free; otherwise Rust unloads the attempted model, restores the prior
-idle residency where possible, and returns the measured reason. Catalogue
+calibration is accepted only when at least the configured 512 MiB post-load
+safety reserve remains free (while cold pre-load checks and non-Ollama GPU
+workload leases retain the 1 GiB reserve); otherwise Rust unloads the attempted
+model, restores the prior idle residency where possible, and returns the measured
+reason. Catalogue
 file size is not used as a VRAM estimate, and partial CPU offload is not
 admitted. The Knowledge Vault's explicit session start enables calibration for
 its 16K context; its session lease still covers the full page session.

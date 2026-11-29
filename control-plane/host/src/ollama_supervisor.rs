@@ -27,9 +27,9 @@ const GPU_SAFETY_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 // performs the authoritative per-model VRAM admission, so allow multiple
 // resident runners and let its measured capacity policy decide what fits.
 const OLLAMA_MAX_LOADED_MODELS: u32 = 3;
-// A verified, exclusive Vault model keeps a 512 MiB live floor after load.
-// The full 1 GiB reserve is still required before loading it.
-const VAULT_MODEL_POSTLOAD_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+// All model admissions keep a 512 MiB live WDDM safety floor after load.
+// The full 1 GiB reserve remains required before cold calibration and GPU workloads.
+const MODEL_POSTLOAD_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 const UNKNOWN_GPU_OWNER_BLOCK_BYTES: u64 = GPU_SAFETY_RESERVE_BYTES;
 const GPT_OSS_20B_LOCAL_CONTEXT_MAX: u32 = 8_192;
 
@@ -237,9 +237,7 @@ impl OllamaSupervisor {
         };
         let active_models: std::collections::HashMap<String, String> = state.inference_leases.iter()
             .map(|(id, lease)| (id.clone(), lease.model.clone())).collect();
-        let postload_reserve = if state.gpu_leases.values().any(|lease| {
-            lease.workload == "vault" && lease.model.as_deref().is_some_and(|active| ollama_model_name_matches(active, &model))
-        }) { VAULT_MODEL_POSTLOAD_RESERVE_BYTES } else { GPU_SAFETY_RESERVE_BYTES };
+        let postload_reserve = MODEL_POSTLOAD_RESERVE_BYTES;
         match preflight_model(&endpoint, &model, context_length, num_parallel, version.as_deref().unwrap_or(""), allow_calibration,
                               restore_previous_models_on_failure, inference_kind, postload_reserve, &active_models) {
             Ok((lease_id, inventory, detail)) => {
@@ -1200,7 +1198,7 @@ fn restore_residency_models(endpoint: &str, rows: &[serde_json::Value], num_para
                 continue;
             }
         };
-        match preflight_model(endpoint, name, context, num_parallel, version, false, true, inference_kind, GPU_SAFETY_RESERVE_BYTES, &std::collections::HashMap::new()) {
+        match preflight_model(endpoint, name, context, num_parallel, version, false, true, inference_kind, MODEL_POSTLOAD_RESERVE_BYTES, &std::collections::HashMap::new()) {
             Ok(_) => { last_used.insert(name.to_owned(), Instant::now()); }
             Err(error) => issues.push(format!("{name} was not restored: {error}")),
         }
@@ -1516,7 +1514,7 @@ fn preflight_model(
             return Err(format!("Ollama /api/ps reports context {actual_context}, requested {context_length}; WDDM free after preload={} MiB, total GPU impact={} MiB; profile was not accepted.", after.free_bytes / 1_048_576, after.used_bytes.saturating_sub(before.used_bytes) / 1_048_576));
         }
         if !is_full_gpu_residency(model_bytes, gpu_bytes) {
-            return Err(format!("Full GPU residency verification failed: /api/ps size={} MiB, size_vram={} MiB; WDDM free after preload={} MiB, total GPU impact={} MiB, reserve=1024 MiB. CPU offload is not admitted.", model_bytes / 1_048_576, gpu_bytes / 1_048_576, after.free_bytes / 1_048_576, after.used_bytes.saturating_sub(before.used_bytes) / 1_048_576));
+            return Err(format!("Full GPU residency verification failed: /api/ps size={} MiB, size_vram={} MiB; WDDM free after preload={} MiB, total GPU impact={} MiB, reserve={} MiB. CPU offload is not admitted.", model_bytes / 1_048_576, gpu_bytes / 1_048_576, after.free_bytes / 1_048_576, after.used_bytes.saturating_sub(before.used_bytes) / 1_048_576, postload_reserve / 1_048_576));
         }
         if !postload_reserve_satisfied(loaded_by_this_admission, after.free_bytes, postload_reserve) {
             return Err(format!("Insufficient VRAM after model load: WDDM free={} MiB, below configured {} MiB reserve; total GPU memory impact={} MiB. The newly loaded model will be unloaded.", after.free_bytes / 1_048_576, postload_reserve / 1_048_576, after.used_bytes.saturating_sub(before.used_bytes) / 1_048_576));
@@ -1542,7 +1540,7 @@ fn preflight_model(
         if loaded_by_this_admission { save_residency_profiles(&profiles)?; }
         let inventory = serde_json::json!({
             "before": before, "after": after, "model": loaded,
-            "profile": updated, "reserve_bytes": reserve,
+            "profile": updated, "reserve_bytes": postload_reserve,
             "full_gpu_residency": true,
         });
         let detail = if known_profile.is_none() && warm_residency_verified && !loaded_by_this_admission {
@@ -1572,7 +1570,7 @@ fn preflight_model(
                             continue;
                         }
                     };
-                    match preflight_model(endpoint, name, context as u32, num_parallel, ollama_version, false, true, inference_kind, GPU_SAFETY_RESERVE_BYTES, &std::collections::HashMap::new()) {
+                    match preflight_model(endpoint, name, context as u32, num_parallel, ollama_version, false, true, inference_kind, MODEL_POSTLOAD_RESERVE_BYTES, &std::collections::HashMap::new()) {
                         Ok((_lease_id, _inventory, detail)) => log_line(&format!("Prior model residency restored through verified Rust-host admission: {detail}")),
                         Err(restore_error) => recovery.push(format!("restore {name} failed: {restore_error}")),
                     }
@@ -1640,8 +1638,8 @@ fn verified_profile_required_free_bytes(profile: &ResidencyProfile, postload_res
     // `gpu_bytes` is Ollama's verified full-GPU model allocation. WDDM impact
     // also includes transient driver/runtime allocations observed during the
     // original load; using that peak as a permanent pre-load charge can reject
-    // a model that fits. The pre-load reserve remains 1 GiB; exclusive Vault
-    // admission uses its separate, measured post-load floor.
+    // a model that fits. Cold calibration retains the 1 GiB pre-load floor;
+    // verified and post-load model checks use the 512 MiB post-load reserve.
     profile.gpu_bytes.saturating_add(postload_reserve)
 }
 
@@ -1810,7 +1808,7 @@ mod model_name_tests {
         blocks_profileless_co_residency, release_competing_models_for_admission, residency_probe,
         verified_profile_impact, verified_profile_required_free_bytes,
         warm_residency_satisfies_profile_gap, preflight_model,
-        ResidencyProfile, GPU_SAFETY_RESERVE_BYTES,
+        ResidencyProfile, GPU_SAFETY_RESERVE_BYTES, MODEL_POSTLOAD_RESERVE_BYTES,
     };
 
     #[test]
@@ -1884,9 +1882,13 @@ mod model_name_tests {
     #[test]
     fn warm_verified_model_is_not_rejected_by_transient_postload_free_memory() {
         let mib = 1024 * 1024;
-        assert!(postload_reserve_satisfied(false, 362 * mib, 512 * mib));
-        assert!(!postload_reserve_satisfied(true, 362 * mib, 512 * mib));
-        assert!(postload_reserve_satisfied(true, 512 * mib, 512 * mib));
+        assert_eq!(GPU_SAFETY_RESERVE_BYTES, 1024 * mib);
+        assert_eq!(MODEL_POSTLOAD_RESERVE_BYTES, 512 * mib);
+        assert!(postload_reserve_satisfied(false, 362 * mib, MODEL_POSTLOAD_RESERVE_BYTES));
+        assert!(!postload_reserve_satisfied(true, 430 * mib, MODEL_POSTLOAD_RESERVE_BYTES));
+        assert!(!postload_reserve_satisfied(true, 512 * mib - 1, MODEL_POSTLOAD_RESERVE_BYTES));
+        assert!(postload_reserve_satisfied(true, 512 * mib, MODEL_POSTLOAD_RESERVE_BYTES));
+        assert!(postload_reserve_satisfied(true, 768 * mib, MODEL_POSTLOAD_RESERVE_BYTES));
     }
 
     #[test]
