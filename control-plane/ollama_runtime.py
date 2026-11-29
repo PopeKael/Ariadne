@@ -150,6 +150,22 @@ def start_owned_ollama(
     global _OWNED_OLLAMA_PROCESS
     if os.name != "nt":
         raise RuntimeError("Ariadne-owned Ollama startup is only supported on Windows.")
+    if os.environ.get("ARIADNE_ALLOW_UNSUPERVISED_CORE") == "1" and os.environ.get("ARIADNE_REUSE_EXISTING_OLLAMA") == "1":
+        store = str(MODEL_STORE)
+        models = _request_models(endpoint, DEFAULT_PROBE_TIMEOUT_SECONDS)
+        if models is not None:
+            missing_required = sorted(model for model in set(required_models) if model not in set(models))
+            if missing_required:
+                raise RuntimeError(f"Required Ollama models are missing from running Ollama: {', '.join(missing_required)}")
+            return {
+                "state": "online",
+                "available": True,
+                "owned": False,
+                "pid": None,
+                "store": store,
+                "models": models,
+                "detail": f"Reusing running Ollama endpoint {endpoint} for isolated development core.",
+            }
     store_error: RuntimeError | None = None
     try:
         store = sync_model_store_environment()

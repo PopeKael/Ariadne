@@ -44,40 +44,135 @@
       id: block.id, name: block.name, input: block.input || {},
     }));
   }
+  function extractText(value) {
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) return value.map(item => extractText(item && typeof item === "object" ? (item.text ?? item.content ?? item.output ?? "") : item)).filter(Boolean).join("\n");
+    if (value && typeof value === "object") return String(value.output ?? value.stdout ?? value.text ?? value.content ?? "");
+    return value == null ? "" : String(value);
+  }
+  function extractExitCode(text, ...sources) {
+    for (const source of sources) {
+      if (!source || typeof source !== "object") continue;
+      for (const key of ["exitCode", "exit_code", "returncode"]) {
+        if (typeof source[key] === "number" && Number.isInteger(source[key])) return source[key];
+      }
+    }
+    const match = /(?:exit(?:ed)?(?: with)? (?:code|status)\s*[:=]?\s*)(\d+)/i.exec(text);
+    return match ? Number.parseInt(match[1], 10) : null;
+  }
   function registerLiveTests(event) {
+    let added = false;
     for (const call of shellCommand(event)) {
       const name = String(call.name || "").toLowerCase();
-      const command = String(call.input?.command || call.input?.cmd || "");
-      if (!["run_shell_command", "shell", "execute"].includes(name)
-        || !/\b(test|pytest|unittest|cargo\s+test|npm\s+(?:run\s+)?test|vitest|jest|go\s+test|mvn\s+test)\b/i.test(command)) continue;
-      const row = {id: call.id, command, result: "running", output: ""};
+      const command = String(call.input?.command || call.input?.cmd || "").trim();
+      if (!["run_shell_command", "shell", "execute"].includes(name) || !command) continue;
+      const row = {id: call.id, command, result: "running", exit_code: null, output: ""};
       liveTests.push(row);
       if (call.id) toolRows.set(call.id, row);
-      renderTests();
+      added = true;
     }
+    if (added) renderTests();
   }
   function resolveToolResults(event) {
     const blocks = Array.isArray(event?.message?.content) ? event.message.content : [];
+    const extraResult = event?.tool_use_result || event?.toolCallResult?.resultDisplay || null;
+    let updated = false;
     for (const block of blocks) {
       if (block?.type !== "tool_result") continue;
       const row = toolRows.get(block.tool_use_id);
       if (!row) continue;
-      row.output = String(block.content || "").slice(-5000);
-      row.result = block.is_error || /\b(failed|error|exit code [1-9])\b/i.test(row.output) ? "failed" : "finished";
-      renderTests();
+      const output = (extractText(block.content) || extractText(extraResult)).slice(-5000);
+      const exitCode = extractExitCode(output, extraResult, typeof block.content === "object" ? block.content : null);
+      const explicitFailure = Boolean(block.is_error)
+        || (exitCode !== null && exitCode !== 0)
+        || /(?:exit(?:ed)?(?: with)? (?:code|status)\s*[:=]?\s*[1-9]\d*|\btests?\s+failed\b|\b[1-9]\d*\s+tests?\s+failed\b|\bfailed\s*:\s*[1-9]\d*|\b(?:[1-9]\d*\s+)?errors?\s*:\s*[1-9]\d*|\bsome tests failed\b|\bAssertionError\b|\bFAIL:\b)/i.test(output);
+      row.output = output;
+      row.exit_code = exitCode;
+      row.result = explicitFailure
+        ? "failed"
+        : (exitCode === 0 || /\b(?:passed|0 failures?|0 failed|OK)\b/i.test(output) ? "passed" : "finished");
+      updated = true;
     }
+    if (updated) renderTests();
+  }
+  function testRows() {
+    const resultTests = Array.isArray(job?.result?.tests) ? job.result.tests : [];
+    const resultExecutions = Array.isArray(job?.result?.executions) ? job.result.executions : [];
+    if (!resultTests.length && !resultExecutions.length) return liveTests;
+    const rows = [];
+    const seen = new Set();
+    for (const item of [...resultTests, ...resultExecutions]) {
+      const cmd = String(item?.command || "").trim();
+      const key = `${cmd}\n${String(item?.result || "")}\n${item?.exit_code ?? ""}`;
+      if (!cmd || seen.has(key)) continue;
+      seen.add(key);
+      rows.push(item);
+    }
+    return rows.length ? rows : liveTests;
+  }
+  function unresolvedFailures(rows) {
+    if (job?.result?.status === "SUCCESS") return 0;
+    const norm = cmd => String(cmd || "").replace(/["'\\]/g, "/").replace(/\s+/g, " ").trim().toLowerCase();
+    let count = 0;
+    for (let i = 0; i < rows.length; i += 1) {
+      const item = rows[i];
+      if (item?.result !== "failed") continue;
+      const isGuardRejection = item?.exit_code == null && /qwen code tool rejected:/i.test(String(item?.output || ""));
+      const target = norm(item?.command);
+      const laterPassed = rows.slice(i + 1).some(later => (later?.result === "passed" || later?.exit_code === 0)
+        && (isGuardRejection || norm(later?.command) === target || norm(later?.command).endsWith(target.split(" ").pop() || "")));
+      if (!laterPassed) count += 1;
+    }
+    return count;
+  }
+  function testsTabLabel(rows) {
+    if (!rows.length) return "Tests";
+    const unresolved = unresolvedFailures(rows);
+    const failed = rows.filter(item => item?.result === "failed").length;
+    const running = rows.filter(item => item?.result === "running").length;
+    const passed = rows.filter(item => item?.result === "passed" || item?.exit_code === 0).length;
+    if (unresolved) return `Tests (${unresolved} failed)`;
+    if (running) return `Tests (${running} running)`;
+    if (passed && failed) return `Tests (${passed} passed)`;
+    return `Tests (${passed}/${rows.length})`;
+  }
+  function updateTestsTabButton() {
+    const button = root.querySelector('[data-coding-tab="Tests"]');
+    if (button) button.textContent = testsTabLabel(testRows());
   }
   function renderTests() {
+    updateTestsTabButton();
     const panel = root.querySelector("[data-coding-tests]");
     if (!panel) return;
     panel.replaceChildren();
-    const resultTests = Array.isArray(job?.result?.tests) ? job.result.tests : [];
-    const rows = resultTests.length ? resultTests : liveTests;
-    if (!rows.length) panel.append(make("p", "Qwen Code has not reported a test command yet."));
+    const rows = testRows();
+    if (!rows.length) {
+      panel.append(make("p", "Qwen Code has not run a verification or test command yet."));
+      return;
+    }
+    const passedCount = rows.filter(item => item?.result === "passed" || item?.exit_code === 0).length;
+    const failedCount = rows.filter(item => item?.result === "failed").length;
+    const unresolvedCount = unresolvedFailures(rows);
+    const runningCount = rows.filter(item => item?.result === "running").length;
+    const summaryParts = [`${rows.length} executed`, `${passedCount} passed`];
+    if (unresolvedCount) summaryParts.push(`${unresolvedCount} failed`);
+    else if (failedCount) summaryParts.push(`${failedCount} earlier/blocked`);
+    if (runningCount) summaryParts.push(`${runningCount} running`);
+    panel.append(make("p", summaryParts.join(" · "), "coding-job-test-summary"));
     for (const item of rows) {
+      const status = String(item?.result || "pending");
       const card = make("section", "", "coding-job-test");
-      card.append(make("strong", item.result || "pending"), make("code", item.command || ""));
-      if (item.output) card.append(make("pre", item.output));
+      card.dataset.status = status;
+      const head = make("div", "", "coding-job-test-head");
+      const statusBadge = make("strong", status.toUpperCase(), "coding-job-test-status");
+      statusBadge.dataset.status = status;
+      head.append(statusBadge);
+      if (typeof item?.exit_code === "number") {
+        head.append(make("span", `exit ${item.exit_code}`, "coding-job-test-exit"));
+      }
+      card.append(head, make("code", item?.command || ""));
+      const output = String(item?.output || "").trim();
+      card.append(make("pre", output || (status === "running" ? "Running command; waiting for output…" : "(command completed with no stdout/stderr)")));
       panel.append(card);
     }
   }
@@ -158,7 +253,8 @@
     }
     const token = crypto.randomUUID().replaceAll("-", "");
     previewToken = token; previewFrame = frame;
-    frame.csp = "default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline' 'self'; img-src data: blob: 'self'; media-src data: blob: 'self'; font-src data: 'self'; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+    const previewScope = `${location.origin}/coding-preview/${encodeURIComponent(job.run_id)}/`;
+    frame.csp = `default-src 'none'; script-src 'unsafe-inline' 'self' ${previewScope}; style-src 'unsafe-inline' 'self' ${previewScope}; img-src data: blob: 'self' ${previewScope}; media-src data: blob: 'self' ${previewScope}; font-src data: 'self' ${previewScope}; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`;
     const load = () => {
       frame.src = `/coding-preview/${encodeURIComponent(job.run_id)}/?token=${encodeURIComponent(token)}&reload=${Date.now()}`;
       state.textContent = "Loading project preview…";
@@ -255,7 +351,8 @@
     const toolbar = make("div", "", "coding-job-tabs");
     const panels = {};
     for (const tab of tabs) {
-      const button = make("button", tab, "coding-job-tab"); button.type = "button";
+      const button = make("button", tab === "Tests" ? testsTabLabel(testRows()) : tab, "coding-job-tab"); button.type = "button";
+      button.dataset.codingTab = tab;
       button.setAttribute("aria-pressed", String(tab === selectedTab));
       button.addEventListener("click", () => { selectedTab = tab; render(); });
       toolbar.append(button);
@@ -311,7 +408,8 @@
     previewMessage = result.status === "SUCCESS" ? "Job complete. Preview is available." : "Job finished; preview is available for diagnosis.";
     appendOutput(`\n\n${result.status || "FINISHED"}: ${result.summary || "No summary supplied."}\n`);
     render();
-    selectedTab = "Tests"; render();
+    const hasHtmlEntry = (result.changed_files || []).some(file => /(?:^|\/)index\.html?$/i.test(String(file)));
+    selectedTab = result.status === "SUCCESS" && hasHtmlEntry ? "Preview" : "Tests"; render();
     try {
       const detail = await request(workspaceUrlFor(result.run_id));
       if (detail.result) {
@@ -329,7 +427,9 @@
     const fullResult = metadata.result || result;
     job = {...metadata, ...fullResult, result: fullResult};
     selectedTab = "Files"; outputText = transcriptFor(fullResult) || fullResult.summary || "Completed Qwen Code job.";
-    liveTests = Array.isArray(fullResult.tests) ? fullResult.tests : [];
+    liveTests = Array.isArray(fullResult.tests) && fullResult.tests.length
+      ? fullResult.tests
+      : (Array.isArray(fullResult.executions) ? fullResult.executions : []);
     toolRows = new Map(); verification = null;
     render();
   }

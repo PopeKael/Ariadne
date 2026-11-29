@@ -121,6 +121,13 @@ body.chat-page { height:auto; min-height:100%; overflow-x:clip; overflow-y:visib
 .coding-job-file { text-align:left; overflow-wrap:anywhere; }
 .coding-job-source { min-width:0; min-height:45vh; margin:0; }
 .coding-job-test { display:grid; gap:7px; margin:8px 0; padding:10px; border:1px solid rgba(49,83,99,.8); border-radius:9px; }
+.coding-job-test-summary { margin:4px 0 8px; color:#9fe1df; font-size:12px; }
+.coding-job-test-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.coding-job-test-status { font-size:11px; letter-spacing:.04em; color:#9fe1df; }
+.coding-job-test-status[data-status="passed"] { color:#7ce8b4; }
+.coding-job-test-status[data-status="failed"] { color:#ffb4a8; }
+.coding-job-test-status[data-status="running"] { color:#f3d28a; }
+.coding-job-test-exit { font-size:11px; color:#9aadb4; font-family:Consolas,"Cascadia Code",monospace; }
 .coding-job-test code { overflow-wrap:anywhere; color:#d6eeee; }
 .coding-job-preview-frame { width:100%; height:min(62vh,720px); border:1px solid #42635d; border-radius:8px; background:#fff; }
 .coding-job-verification { margin-top:10px; padding:10px; border:1px solid rgba(49,83,99,.8); border-radius:9px; color:#cbe2e2; font-size:12px; }
