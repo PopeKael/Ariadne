@@ -192,3 +192,9 @@ test('Closed coding workbench reopens from the edge tab and on hover', () => {
   assert.equal(elements['#workbench'].hidden, true);
   assert.equal(elements['#workbench-reopen'].hidden, false);
 });
+
+test('collapsed chat sidebar gives chat-panel a single full-width grid track', () => {
+  const css = fs.readFileSync(require.resolve('./chat.css'), 'utf8');
+  assert.match(css, /\.chat-page\.chat-sidebar-collapsed\s+\.chat-layout\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+  assert.doesNotMatch(css, /\.chat-page\.chat-sidebar-collapsed\s+\.chat-layout\s*\{\s*grid-template-columns:\s*0\s+0\b/);
+});

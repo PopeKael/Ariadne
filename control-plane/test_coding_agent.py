@@ -657,6 +657,25 @@ class CodingAgentTests(unittest.TestCase):
                     self.assertIn("sandbox allow-scripts", csp)
                     self.assertIn("__ariadneCodingPreview", html_body)
 
+                    for req_headers, expected_prefix in (
+                        ({"X-Forwarded-Proto": "https", "X-Forwarded-Host": "ariadne.dia.net.au"},
+                         "https://ariadne.dia.net.au/coding-preview/11111111111111111111111111111111/"),
+                        ({"X-Forwarded-Proto": "https"},
+                         f"{server.PUBLIC_ORIGIN}/coding-preview/11111111111111111111111111111111/"),
+                        ({"X-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.test; script-src *"},
+                         f"{server.PUBLIC_ORIGIN}/coding-preview/11111111111111111111111111111111/"),
+                    ):
+                        conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
+                        conn.request("GET", "/coding-preview/11111111111111111111111111111111/index.html", headers=req_headers)
+                        proxied_resp = conn.getresponse()
+                        proxied_resp.read()
+                        proxied_csp = proxied_resp.getheader("Content-Security-Policy")
+                        conn.close()
+                        self.assertEqual(proxied_resp.status, 200)
+                        self.assertIn(expected_prefix, proxied_csp)
+                        self.assertNotIn("127.0.0.1", proxied_csp)
+                        self.assertNotIn("evil.test", proxied_csp)
+
                     conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=10)
                     conn.request("GET", "/api/coding-agent/workspace?action=read&run_id=11111111111111111111111111111111&path=game.js")
                     ws_resp = conn.getresponse()

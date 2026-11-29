@@ -26,6 +26,7 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.calls.append(self.path)
+        self.server.received_headers.append({key.casefold(): value for key, value in self.headers.items()})
         if self.path == "/stream":
             self.send_response(200)
             self.end_headers()
@@ -75,6 +76,7 @@ class GatewayTests(unittest.TestCase):
         self.context = ssl.create_default_context(cafile=str(self.certificate))
         Upstream.calls = []
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        self.upstream.received_headers = []
         self.upstream.received_post_payloads = []
         self.upstream_worker = start_gateway(self.upstream)
         self.settings = {"bind": "127.0.0.1", "port": 0, "allowed_peers": ["127.0.0.1"], "certificate": str(self.certificate), "private_key": str(self.private_key), "core_url": f"http://127.0.0.1:{self.upstream.server_port}", "ollama_url": f"http://127.0.0.1:{self.upstream.server_port}"}
@@ -163,6 +165,27 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(response.read(), b"core response")
         finally:
             idle.close()
+
+    def test_core_forward_sets_forwarded_host_and_proto_without_trusting_spoofed_header(self):
+        req = urllib.request.Request(
+            self.url + "/coding-preview/test",
+            headers={"Host": "ariadne.dia.net.au", "X-Forwarded-Host": "spoofed.invalid"},
+        )
+        with urllib.request.urlopen(req, context=self.context, timeout=3) as response:
+            self.assertEqual(response.read(), b"core response")
+        forwarded = self.upstream.received_headers[-1]
+        self.assertEqual(forwarded.get("host"), f"127.0.0.1:{self.upstream.server_port}")
+        self.assertEqual(forwarded.get("x-forwarded-host"), "ariadne.dia.net.au")
+        self.assertEqual(forwarded.get("x-forwarded-proto"), "https")
+
+        ollama_req = urllib.request.Request(
+            self.url + "/internal/ollama/api/tags",
+            headers={"Host": "ariadne.dia.net.au", "X-Forwarded-Host": "spoofed.invalid"},
+        )
+        with urllib.request.urlopen(ollama_req, context=self.context, timeout=3) as response:
+            self.assertEqual(response.status, 200)
+        internal_headers = self.upstream.received_headers[-1]
+        self.assertNotIn("x-forwarded-host", internal_headers)
 
 
 if __name__ == "__main__":

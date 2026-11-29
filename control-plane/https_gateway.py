@@ -85,14 +85,19 @@ def create_gateway(settings):
                     self.error(400, str(exc))
                     return
             origin = origins["ollama_url" if internal else "core_url"]
+            forwarded_host = str(self.headers.get("Host") or "").split(",")[0].strip()
             headers = {key: value for key, value in self.headers.items()
-                       if key.casefold() not in HOP_HEADERS | {"host", "content-length"}}
+                       if key.casefold() not in HOP_HEADERS | {"host", "content-length", "x-forwarded-host", "x-forwarded-proto"}}
             if body is not None:
                 # The embedding request may have been normalized above. Never
                 # forward the caller's length for a rewritten body: Ollama
                 # otherwise reads a truncated JSON document and returns EOF.
                 headers["Content-Length"] = str(len(body))
             headers["Host"] = origin.netloc
+            if not internal and forwarded_host:
+                # Preserve the browser-facing Host across the loopback hop so
+                # CSPEE preview scopes match location.origin.
+                headers["X-Forwarded-Host"] = forwarded_host
             headers["X-Forwarded-Proto"] = "https"
             upstream = http.client.HTTPConnection(origin.hostname, origin.port, timeout=300)
             started = False

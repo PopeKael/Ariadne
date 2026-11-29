@@ -150,6 +150,28 @@ LOCAL_HTTP_ONLY = os.environ.get("ARIADNE_LOCAL_HTTP", "").strip() == "1"
 OLLAMA_URL = "http://127.0.0.1:11434"
 
 
+_PREVIEW_HOST_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::\d{1,5})?$")
+
+
+def _coding_preview_scope(headers: Any, run_id: str) -> str:
+    """Return the canonical origin-scoped preview URL prefix for CSP subsumption."""
+    is_https = headers.get("X-Forwarded-Proto") == "https" or headers.get("X-Ariadne-TLS") == "1"
+    forwarded_raw = str(headers.get("X-Forwarded-Host") or "").split(",")[0].strip() if is_https else ""
+    host_raw = str(headers.get("Host") or "").split(",")[0].strip()
+    forwarded_host = forwarded_raw if _PREVIEW_HOST_RE.fullmatch(forwarded_raw) else ""
+    request_host = forwarded_host or (host_raw if _PREVIEW_HOST_RE.fullmatch(host_raw) else "")
+    if is_https and not forwarded_host:
+        hostname = (urlsplit(f"//{request_host}").hostname or "").casefold() if request_host else ""
+        # Loopback core listeners speak plain HTTP; never advertise an https://
+        # loopback backend origin if a proxy stripped Host without forwarding it.
+        if not request_host or hostname in {"127.0.0.1", "localhost", "::1"}:
+            public_netloc = urlsplit(PUBLIC_ORIGIN).netloc
+            if public_netloc:
+                request_host = public_netloc
+    request_scheme = "https" if is_https else "http"
+    return f"{request_scheme}://{request_host}/coding-preview/{run_id}/" if request_host else ""
+
+
 def _sync_following_shared_config(database_path: Path) -> dict[str, object]:
     """Publish current Following routes to the restricted Synology share."""
     try:
@@ -10380,9 +10402,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
                         page = bootstrap + page
                     content = page.encode("utf-8")
                     content_type = "text/html; charset=utf-8"
-                    request_host = str(self.headers.get("Host") or "").strip()
-                    request_scheme = "https" if (self.headers.get("X-Forwarded-Proto") == "https" or self.headers.get("X-Ariadne-TLS") == "1") else "http"
-                    preview_scope = f"{request_scheme}://{request_host}/coding-preview/{run_id}/" if request_host else ""
+                    preview_scope = _coding_preview_scope(self.headers, run_id)
                     scope_tokens = f"'self' {preview_scope}".strip()
                     self.send_response(200)
                     self.send_header("Content-Type", content_type)
