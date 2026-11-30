@@ -6,6 +6,7 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ### Changed
 
+- Fixed Home chat generation admission by explicitly requesting a Rust Host `generate` lease from the shared Ollama client; embedding calls retain their separate embedding lease behavior. This restores article TLDR and ordinary chat/research generation after the CPU-only `nomic-embed-text` change.
 - Moved `nomic-embed-text` to CPU-only Ollama inference (`num_gpu=0`) across Ariadne embeddings and the private HTTPS gateway while keeping the existing `embedding-index.json` format and semantic matching intact, and simplified Rust Host (`ariadne-host`) to enforce single-GPU-model residency with verified `/api/ps` unloads and non-interfering CPU embeddings.
 - Lowered the Rust Host's post-load GPU safety reserve for Ollama model admissions from 1024 MiB to 512 MiB (`MODEL_POSTLOAD_RESERVE_BYTES`), while preserving the 1024 MiB pre-load calibration floor, exclusive GPU workload reserve, full-GPU residency enforcement (`size_vram == size`), and automatic rollback/unload protections.
 - Moved the dedicated Knowledge Vault question box above management, routed it through the protected resident 20B model with a verified 16K context, and corrected the worker to load the authoritative KnowledgeVault librarian. Verified the browser query returned a cited September 2026 video result.
