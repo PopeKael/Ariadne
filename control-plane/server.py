@@ -5725,6 +5725,8 @@ def _vault_ingest_recovery() -> Path | None:
         return None
     base = VAULT_ROOT / "00_System/Data/vault-v2"
     candidates = [base / "daily-current", *sorted((base / "daily").glob("*"), reverse=True)]
+    matching_runs: list[tuple[int, int, str, Path]] = []
+    current_sources = current_plan.get("sources") or []
     for directory in candidates:
         state_path = directory / "state.json"
         if not state_path.is_file():
@@ -5747,18 +5749,26 @@ def _vault_ingest_recovery() -> Path | None:
             records = manifest.get("records") or []
             if not records:
                 continue
-            # A historical unresolved run must not hijack a new Inbox batch.
-            # Compare the selected source identities and content hashes with
-            # the exact read-only plan the ingestion worker will consume.
-            if current_plan.get("selected_count", 0) > 0:
-                saved_sources = sorted(
-                    ({"stable_source_id": row.get("stable_source_id"),
-                      "canonical_content_sha256": row.get("canonical_content_sha256")}
-                     for row in records),
-                    key=lambda row: str(row.get("stable_source_id")),
-                )
-                if saved_sources != current_plan.get("sources"):
-                    continue
+            # The dry-run plan excludes sources already checkpointed by an
+            # incomplete run. Match that plan against only the saved run's
+            # unfinished sources, while retaining completed sources so the
+            # same run can finish integration and publication. Prefer the
+            # matching checkpoint with the most durable work; a newer partial
+            # run over only the remainder must not strand earlier outcomes.
+            completed = state.get("completed") or {}
+            pending_sources = []
+            for row in records:
+                item = completed.get(row.get("stable_source_id"))
+                outcome_status = (item or {}).get("outcome", {}).get("status")
+                if item is None or (state.get("retry_failed_records") is True
+                                    and outcome_status == "retryable_processing_failure"):
+                    pending_sources.append({
+                        "stable_source_id": row.get("stable_source_id"),
+                        "canonical_content_sha256": row.get("canonical_content_sha256"),
+                    })
+            pending_sources.sort(key=lambda row: str(row.get("stable_source_id")))
+            if pending_sources != current_sources:
+                continue
             intact = True
             for row in records:
                 source = VAULT_ROOT / state.get("integrated_paths", {}).get(
@@ -5780,10 +5790,10 @@ def _vault_ingest_recovery() -> Path | None:
                         intact = False
                         break
             if intact:
-                return directory
+                matching_runs.append((len(completed), len(records), str(state.get("updated_at") or ""), directory))
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             continue
-    return None
+    return max(matching_runs, default=(0, 0, "", None), key=lambda item: item[:3])[3]
 
 
 def _vault_control_status(job: dict) -> dict:

@@ -1,5 +1,6 @@
 """Exercise control ownership, worker state and safe recovery without models."""
 import json
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,48 @@ import server
 
 
 class VaultIngestControlTests(unittest.TestCase):
+    def test_recovery_prefers_full_checkpoint_when_plan_contains_only_its_pending_sources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "Inbox").mkdir()
+            data = root / "00_System/Data/vault-v2/daily"
+            old_run = data / "20261207T082428Z"
+            remainder_run = data / "20261207T110935Z"
+            old_run.mkdir(parents=True)
+            remainder_run.mkdir(parents=True)
+            records = []
+            for name in ("a.md", "b.md", "c.md"):
+                text = f"Source {name}\n"
+                (root / "Inbox" / name).write_text(text, encoding="utf-8")
+                canonical = "\n".join(line.rstrip() for line in text.split("\n")).rstrip()
+                digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                records.append({
+                    "relative_path": f"Inbox/{name}",
+                    "stable_source_id": f"source:{name}",
+                    "canonical_content_sha256": digest,
+                })
+
+            def save_run(directory, run_records, completed_ids):
+                source_ids = [row["stable_source_id"] for row in run_records]
+                (directory / "source-manifest.json").write_text(json.dumps({"records": run_records}), encoding="utf-8")
+                state = {
+                    "completed": {source_id: {"outcome": {"status": "accepted"}}
+                                  for source_id in completed_ids},
+                    "integrated_paths": {}, "retry_failed_records": True,
+                    "updated_at": "2026-12-07T10:57:17Z", "source_ids": source_ids,
+                }
+                (directory / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+            save_run(old_run, records, ["source:a.md", "source:b.md"])
+            save_run(remainder_run, [records[2]], [])
+            plan = {
+                "selected_count": 1,
+                "sources": [{"stable_source_id": records[2]["stable_source_id"],
+                             "canonical_content_sha256": records[2]["canonical_content_sha256"]}],
+            }
+            with patch.object(server, "VAULT_ROOT", root), patch.object(server, "_vault_current_ingest_plan", return_value=plan):
+                self.assertEqual(server._vault_ingest_recovery(), old_run)
+
     def test_closing_active_ingest_requests_checkpoint_and_keeps_lease_owner(self):
         class ActiveProcess:
             def poll(self):
