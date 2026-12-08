@@ -84,6 +84,22 @@ class EvidenceFirstTests(unittest.TestCase):
         self.assertEqual(result.reason_codes, ("missing_attachment_context",))
         self.assertIn("attached", result.failure_message)
 
+    def test_explicit_named_vault_document_is_not_mistaken_for_a_missing_attachment(self):
+        query = (
+            'Search the Knowledge Vault for the document titled "The Year AI Stopped Being a Toy and Became My Workshop Partner". '
+            'Retrieve the section titled "The idea" and quote the supporting passage.'
+        )
+        decision = decide(
+            query,
+            planner_result={
+                "plan": {"use_vault": True, "primary_source": "vault", "tools": []},
+                "semantic": {"needs_personal_history": True, "confidence": 0.95},
+            },
+            vault_mode="all", vault_available=True, search_available=True,
+        )
+        self.assertTrue(decision.use_vault)
+        self.assertNotIn("missing_attachment_context", decision.reason_codes)
+
     def test_casual_known_person_reference_is_quiet_context_not_verification(self):
         classification = classify_request("I bet Chanya would have a view on this.")
         self.assertTrue(classification["personal_context"])

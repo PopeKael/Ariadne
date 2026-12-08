@@ -245,6 +245,13 @@ def decide(
         and bool(query_words.intersection(STORY_CONTEXT_WORDS))
         and bool(query_words.intersection(CONTEXT_REFERENCE_WORDS))
     )
+    explicit_vault_document = bool(re.search(
+        r"\b(?:document|file|note|source)\s+(?:titled|named|called)\s+['\"“][^'\"”]+['\"”]",
+        query,
+        re.IGNORECASE,
+    )) and ("vault" in query_words or plan.get("primary_source") == "vault" or bool(plan.get("use_vault")))
+    if explicit_vault_document:
+        references_missing_context = False
     planner_intent = str(semantic.get("intent") or "").casefold()
     references_missing_context = references_missing_context or (
         not attachments_present

@@ -8108,6 +8108,131 @@ def _home_retrieval_query(query: str, history: object, world_state: object = Non
     return query + "\n\nResolved personal subject context from the Vault catalogue:\n" + "\n".join(hints)
 
 
+def _home_normalize_anchor(value: object) -> str:
+    return " ".join(re.findall(r"[\w]+", str(value or "").casefold()))
+
+
+def _home_explicit_document_request(mcp, query: str) -> dict[str, object] | None:
+    """Resolve only document identifiers stated explicitly in the user's query."""
+    load_library = getattr(mcp, "load_library", None)
+    if not callable(load_library):
+        return None
+    records = load_library()
+    requested = None
+    explicit = re.search(
+        r"\b(?:document|file|note|source)\s+(?:titled|named|called)\s+['\"“](.+?)['\"”]",
+        query,
+        re.IGNORECASE,
+    )
+    explicit_unquoted = None if explicit else re.search(
+        r"\b(?:document|file|note|source)\s+(?:titled|named|called)\s+([^,.?!\n]+)",
+        query,
+        re.IGNORECASE,
+    )
+    filename = re.search(r"(?:[\w .()\-\\/]+\.md)\b", query, re.IGNORECASE)
+    quoted = re.findall(r"['\"“](.+?)['\"”]", query)
+    if explicit:
+        requested = explicit.group(1).strip()
+    elif explicit_unquoted:
+        requested = explicit_unquoted.group(1).strip()
+    elif filename:
+        requested = Path(filename.group(0).strip().strip("'\"“”")).name
+    else:
+        for phrase in quoted:
+            wanted = _home_normalize_anchor(phrase)
+            for record in records:
+                aliases = [
+                    record.get("page_title"), record.get("source_name"),
+                    Path(str(record.get("processed_path") or "")).name,
+                    Path(str(record.get("processed_path") or "")).stem,
+                ]
+                if wanted and wanted in {_home_normalize_anchor(alias) for alias in aliases if alias}:
+                    requested = phrase.strip()
+                    break
+            if requested:
+                break
+    if not requested:
+        return None
+
+    wanted = _home_normalize_anchor(requested)
+    record_match = None
+    for record in records:
+        path = str(record.get("processed_path") or "")
+        aliases = [
+            record.get("page_title"), record.get("source_name"),
+            Path(path).name, Path(path).stem,
+        ]
+        if wanted in {_home_normalize_anchor(alias) for alias in aliases if alias}:
+            record_match = record
+            break
+    section = re.search(
+        r"\b(?:section|heading)\s+(?:titled|named|called)\s+['\"“](.+?)['\"”]",
+        query,
+        re.IGNORECASE,
+    )
+    section_unquoted = None if section else re.search(
+        r"\b(?:section|heading)\s+(?:titled|named|called)\s+([^,.?!\n]+)",
+        query,
+        re.IGNORECASE,
+    )
+    return {
+        "requested": requested,
+        "record": record_match,
+        "section": section.group(1).strip() if section else section_unquoted.group(1).strip() if section_unquoted else None,
+    }
+
+
+def _home_document_anchor_results(mcp, record: dict[str, object], query: str,
+                                  section: str | None, limit: int) -> list[dict[str, object]]:
+    """Read and rank bounded passages from one explicitly named document."""
+    path = mcp.processed_path(record)
+    if not path or not path.is_file():
+        return []
+    content = path.read_text(encoding="utf-8-sig", errors="replace")
+    chunks = mcp.markdown_chunks(content)
+    if section:
+        wanted = _home_normalize_anchor(section)
+        chosen = [(index, chunk) for index, chunk in enumerate(chunks)
+                  if _home_normalize_anchor(chunk.get("heading")) == wanted]
+    else:
+        scorer = getattr(mcp, "retrieval_passage_score", None)
+        ranked = [
+            (float(scorer(str(chunk.get("heading") or "") + "\n" + str(chunk.get("content") or ""), query))
+             if callable(scorer) else 0.0, index, chunk)
+            for index, chunk in enumerate(chunks)
+        ]
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        chosen = [(index, chunk) for _, index, chunk in ranked[:max(1, min(limit, 5))]]
+
+    relative = path.relative_to(mcp.ROOT).as_posix()
+    results = []
+    for index, chunk in chosen[:max(1, min(limit, 5))]:
+        chunk_id = f"{record.get('document_id')}#chunk-{index}"
+        heading = str(chunk.get("heading") or "Document")
+        citation = mcp.build_citation(
+            record, relative, heading, chunk_id,
+            chunk.get("line_start"), chunk.get("line_end"),
+        )
+        score = float(mcp.retrieval_passage_score(heading + "\n" + str(chunk.get("content") or ""), query))
+        results.append({
+            "chunk_id": chunk_id,
+            "document_id": record.get("document_id"),
+            "path": relative,
+            "source_path": relative,
+            "title": record.get("page_title") or record.get("source_name"),
+            "citation": citation,
+            "citation_text": mcp.format_citation(citation),
+            "heading": heading,
+            "score": score,
+            "combined_score": score,
+            "ranking_method": "document_anchor_heading" if section else "document_anchor_passage",
+            "retrieval_method": "document_anchor",
+            "content": str(chunk.get("content") or "")[:2400],
+            "excerpt": str(chunk.get("content") or "")[:2400],
+        })
+    return results
+
+
 def home_planner_request(query: str, history: object, attachments: list[dict[str, object]], vault_mode: str,
                          selected_tool_ids: set[str], *, request_id: str | None = None,
                          session_id: str | None = None) -> dict[str, object]:
@@ -8254,7 +8379,8 @@ def _home_vault_retrieval(mcp, query: str, planner_result: dict[str, object], *,
     """Run deterministic Vault retrieval and emit bounded Librarian events."""
     semantic = planner_result.get("semantic") if isinstance(planner_result.get("semantic"), dict) else {}
     world_state = planner_result.get("world_state") if isinstance(planner_result.get("world_state"), dict) else None
-    retrieval_query = _home_retrieval_query(query, history, world_state)
+    explicit_document = _home_explicit_document_request(mcp, query)
+    retrieval_query = query if explicit_document else _home_retrieval_query(query, history, world_state)
     LIBRARIAN_EVENT_STREAM.emit(
         "RETRIEVAL_STARTED",
         request_id=request_id,
@@ -8270,39 +8396,94 @@ def _home_vault_retrieval(mcp, query: str, planner_result: dict[str, object], *,
     started = time.perf_counter()
     try:
         retrieve = getattr(mcp, "retrieve_evidence", None)
-        if callable(retrieve):
-            result = retrieve({
-                "query": query,
-                "retrieval_query": retrieval_query if retrieval_query != query else None,
-                "limit": limit,
-                "semantic_context": {
-                    key: semantic.get(key)
-                    for key in ("intent", "needs_personal_history", "reasoning_complexity", "ambiguity", "confidence")
-                    if key in semantic
-                },
-            })
-        else:
-            # Compatibility for older test doubles and external MCP clients.
-            legacy = mcp.planned_knowledge_query(
-                retrieval_query, limit=limit, answer_mode="answer",
-                model=HOME_CHAT_MODEL, context_tokens=HOME_CONTEXT_TOKENS,
-            )
+        if explicit_document and explicit_document.get("record") is None:
             result = {
-                "query": query,
-                "match_count": len(legacy.get("sources", [])) if isinstance(legacy.get("sources"), list) else 0,
-                "candidate_count": None,
-                "selected_count": len(legacy.get("sources", [])) if isinstance(legacy.get("sources"), list) else 0,
-                "results": [],
-                "sources": legacy.get("sources", []),
-                "legacy_summary": legacy.get("summary"),
-                "identity_kernel": legacy.get("identity_kernel"),
-                "searches": legacy.get("searches", []),
-                "legacy_compatibility": True,
+                "query": query, "candidate_count": 0, "selected_count": 0,
+                "match_count": 0, "results": [],
+                "telemetry": {"pipeline": "document_anchor_v1", "candidate_count": 0, "selected_count": 0},
             }
+        else:
+            if callable(retrieve):
+                result = retrieve({
+                    "query": query,
+                    "retrieval_query": retrieval_query if retrieval_query != query else None,
+                    "limit": limit,
+                    "semantic_context": {
+                        key: semantic.get(key)
+                        for key in ("intent", "needs_personal_history", "reasoning_complexity", "ambiguity", "confidence")
+                        if key in semantic
+                    },
+                })
+            else:
+                # Compatibility for older test doubles and external MCP clients.
+                legacy = mcp.planned_knowledge_query(
+                    retrieval_query, limit=limit, answer_mode="answer",
+                    model=HOME_CHAT_MODEL, context_tokens=HOME_CONTEXT_TOKENS,
+                )
+                result = {
+                    "query": query,
+                    "match_count": len(legacy.get("sources", [])) if isinstance(legacy.get("sources"), list) else 0,
+                    "candidate_count": None,
+                    "selected_count": len(legacy.get("sources", [])) if isinstance(legacy.get("sources"), list) else 0,
+                    "results": [],
+                    "sources": legacy.get("sources", []),
+                    "legacy_summary": legacy.get("summary"),
+                    "identity_kernel": legacy.get("identity_kernel"),
+                    "searches": legacy.get("searches", []),
+                    "legacy_compatibility": True,
+                }
         if not isinstance(result, dict):
             raise RuntimeError("Vault retrieval returned no structured result.")
         telemetry = result.get("telemetry") if isinstance(result.get("telemetry"), dict) else {}
         results = result.get("results") if isinstance(result.get("results"), list) else []
+        initial_results = list(results)
+        follow_up = {"attempted": False, "reason": None, "selected_count": 0}
+        if explicit_document and explicit_document.get("record") is not None:
+            record = explicit_document["record"]
+            document_id = record.get("document_id")
+            section = explicit_document.get("section")
+            anchored = [
+                item for item in initial_results
+                if isinstance(item, dict)
+                and item.get("document_id") == document_id
+                and (not section or _home_normalize_anchor(item.get("heading")) == _home_normalize_anchor(section))
+            ]
+            if not anchored or (not section and len(anchored) < max(1, min(limit, 5))):
+                follow_up = {
+                    "attempted": True,
+                    "reason": "named_document_or_section_missing_or_incomplete_in_initial_results",
+                    "selected_count": 0,
+                }
+                anchored = _home_document_anchor_results(mcp, record, query, section, limit)
+                follow_up["selected_count"] = len(anchored)
+            results = anchored
+            result["results"] = results
+            result["match_count"] = len(results)
+            result["selected_count"] = len(results)
+            result["candidate_count"] = result.get("candidate_count", len(initial_results))
+            telemetry["selected_count"] = len(results)
+            telemetry["evidence_chars"] = sum(len(str(item.get("content") or "")) for item in results)
+            telemetry["evidence_tokens_estimate"] = (telemetry["evidence_chars"] + 3) // 4
+
+        def evidence_trace(items):
+            return [{
+                "chunk_id": item.get("chunk_id"), "path": item.get("path"),
+                "heading": item.get("heading"),
+                "score": item.get("combined_score", item.get("score")),
+                "citation_text": item.get("citation_text"),
+                "content": str(item.get("content") or item.get("excerpt") or "")[:2400],
+            } for item in items if isinstance(item, dict)]
+
+        telemetry["home_retrieval"] = {
+            "original_query": query,
+            "transformed_query": retrieval_query,
+            "explicit_document": explicit_document.get("requested") if explicit_document else None,
+            "requested_section": explicit_document.get("section") if explicit_document else None,
+            "initial_selected_evidence": evidence_trace(initial_results),
+            "selected_evidence": evidence_trace(results),
+            "follow_up": follow_up,
+            "final_context_supplied": None,
+        }
         LIBRARIAN_EVENT_STREAM.emit(
             "RETRIEVAL_RESULT",
             request_id=request_id,
@@ -9597,6 +9778,11 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
     if use_documents:
         retrieval["document_analysis"] = document_analysis
     vault_context = _home_vault_context(vault_result) if vault_result else "No relevant Vault evidence was found for this request."
+    if vault_result:
+        retrieval_telemetry = vault_result.get("telemetry")
+        home_retrieval_telemetry = retrieval_telemetry.get("home_retrieval") if isinstance(retrieval_telemetry, dict) else None
+        if isinstance(home_retrieval_telemetry, dict):
+            home_retrieval_telemetry["final_context_supplied"] = vault_context
     live_context = _home_live_context(live_result) if live_result else "Live search was not required for this request."
     voice_mode = personality_mode(query, planner_plan, article_tldr)
     voice_percentage = normalize_intensity(personality.get("intensity"))[voice_mode]
