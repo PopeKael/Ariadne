@@ -3,6 +3,9 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(__dirname + '/app.js', 'utf8');
 const body = source.slice(source.indexOf('function activateVaultSession('), source.indexOf('async function startVaultSession('));
+assert.match(source, /const VAULT_WORKSPACE_STATE_KEY = "ariadne\.vault-workspace\.v1"/);
+assert.match(source, /async function restoreVaultSession\(surface\)/);
+assert.match(source, /window\.addEventListener\("pagehide", \(\) => \{\s*if \(isVaultWorkspaceLocation\(\)\) \{[\s\S]*?persistVaultWorkspaceState\(\);\s*return;/);
 
 async function check() {
   let heartbeat;
@@ -11,9 +14,10 @@ async function check() {
   const closed = [];
   const context = vm.createContext({
     vaultHeartbeat: null, vaultSessionId: null, vaultHeartbeatInFlight: false,
+    persistVaultWorkspaceState() {}, clearVaultWorkspaceState() {},
     document: {querySelector: () => null},
     clearInterval() {}, setInterval(fn) { heartbeat = fn; return 1; },
-    vaultSessionLabel() {}, setVaultControlsDisabled() {}, updateSessionButtons() {},
+    vaultSessionLabel() {}, setVaultControlsDisabled() {}, updateSessionButtons() {}, setVaultGateReady() {},
     postJson: async (url, data) => {
       if (url.endsWith('/close')) { closed.push(data.session_id); return {}; }
       if (failure) throw failure;

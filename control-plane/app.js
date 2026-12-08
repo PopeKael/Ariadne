@@ -348,6 +348,36 @@ let vaultActiveJobId = null;
 let vaultActiveJobAction = null;
 let vaultIngestionModel = null;
 let vaultSessionTransition = 0;
+let vaultSessionSnapshot = null;
+const VAULT_WORKSPACE_STATE_KEY = "ariadne.vault-workspace.v1";
+
+function readVaultWorkspaceState() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(VAULT_WORKSPACE_STATE_KEY) || "null");
+    return saved && typeof saved.session_id === "string" ? saved : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+function persistVaultWorkspaceState() {
+  if (!vaultSessionId || !vaultSessionSnapshot || typeof window === "undefined" || !isVaultWorkspaceLocation()) return;
+  try {
+    sessionStorage.setItem(VAULT_WORKSPACE_STATE_KEY, JSON.stringify({
+      session_id: vaultSessionId,
+      session: vaultSessionSnapshot,
+      job_id: vaultActiveJobId,
+      action: vaultActiveJobAction,
+    }));
+  } catch (_error) {
+    // The worker still runs and checkpoints if browser storage is unavailable.
+  }
+}
+
+function clearVaultWorkspaceState() {
+  vaultSessionSnapshot = null;
+  try { sessionStorage.removeItem(VAULT_WORKSPACE_STATE_KEY); } catch (_error) { /* Optional browser storage. */ }
+}
 
 function isVaultWorkspaceLocation() {
   return window.location.pathname === "/knowledge-vault";
@@ -447,6 +477,7 @@ function markVaultSessionLost(message = "Start an Ariadne session first.") {
   if (vaultHeartbeat) clearInterval(vaultHeartbeat);
   vaultHeartbeat = null;
   vaultSessionId = null;
+  clearVaultWorkspaceState();
   vaultIngestionModel = null;
   vaultSessionLabel("Session lost", "offline");
   const modelBadge = document.querySelector("#vault-query-model");
@@ -465,6 +496,7 @@ function markVaultSessionUnavailable(message, gate = false) {
   if (vaultHeartbeat) clearInterval(vaultHeartbeat);
   vaultHeartbeat = null;
   vaultSessionId = null;
+  clearVaultWorkspaceState();
   vaultIngestionModel = null;
   const busy = /exclusive GPU workload lease|active GPU or model leases|already active in another tab|delegated to Dungeon/i.test(message || "");
   vaultSessionLabel(busy ? "WORKSPACE BUSY" : "Session unavailable", "offline");
@@ -491,6 +523,7 @@ function renderVaultJob(job) {
   monitor.hidden = false;
   if (job.job_id) vaultActiveJobId = job.job_id;
   if (job.action) vaultActiveJobAction = job.action;
+  persistVaultWorkspaceState();
   const controls = document.querySelector("#vault-job-controls");
   if (controls) {
     controls.hidden = !job.controllable;
@@ -557,6 +590,8 @@ function activateVaultSession(session, surface) {
   vaultHeartbeat = null;
   vaultHeartbeatInFlight = false;
   vaultSessionId = session.session_id;
+  vaultSessionSnapshot = {...session, session_id: session.session_id};
+  persistVaultWorkspaceState();
   vaultIngestionModel = session.gpu?.ingestion_model || null;
   const modelBadge = document.querySelector("#vault-query-model");
   const contextTokens = Number(session.gpu?.context_tokens || 0);
@@ -595,9 +630,60 @@ function activateVaultSession(session, surface) {
   }, seconds * 1000);
 }
 
+async function restoreVaultSession(surface) {
+  const saved = readVaultWorkspaceState();
+  if (!saved || !saved.session || surface !== "knowledge-vault") return false;
+  try {
+    await postJson("/api/session/heartbeat", {session_id: saved.session_id});
+    vaultActiveJobId = saved.job_id || null;
+    vaultActiveJobAction = saved.action || null;
+    activateVaultSession({...saved.session, session_id: saved.session_id}, surface);
+    if (!saved.job_id) return true;
+    const response = await fetch(`/api/vault/jobs/${encodeURIComponent(saved.job_id)}?session_id=${encodeURIComponent(saved.session_id)}`, {cache: "no-store"});
+    const job = await response.json();
+    if (!response.ok) throw new Error(job.message || "The saved Vault job could not be reattached.");
+    renderVaultJob(job);
+    const status = document.querySelector("#vault-query-status");
+    if (["complete", "error", "cancelled", "stopped"].includes(job.state)) {
+      if (status) status.textContent = job.message || "The saved Vault job has ended.";
+      setVaultControlsDisabled(false);
+      return true;
+    }
+    setVaultControlsDisabled(true);
+    if (status) status.textContent = "Reconnected to the saved Knowledge Vault job; progress is continuing below.";
+    void waitForVaultJob(saved.job_id, (update) => {
+      if (status) status.textContent = update.message || "Working…";
+      renderVaultJob(update);
+    }, (attempt, retrySeconds) => {
+      const message = `Reconnecting to Ariadne’s job monitor in ${retrySeconds}s (attempt ${attempt}).`;
+      if (status) status.textContent = message;
+      renderVaultJob({action: saved.action, state: "running", stage: "monitor reconnecting", message});
+    }).then((finished) => {
+      if (status) status.textContent = finished.message || "The saved Vault job has ended.";
+      setVaultControlsDisabled(!vaultSessionId);
+    }).catch((error) => renderVaultJobStatusError(saved.action, error));
+    return true;
+  } catch (_error) {
+    if (vaultSessionId === saved.session_id) {
+      const status = document.querySelector("#vault-query-status");
+      if (status) {
+        status.className = "vault-status error";
+        status.textContent = "Session restored, but the saved job status is temporarily unavailable. Refresh or retry the status check; do not start a duplicate ingest.";
+      }
+      setVaultControlsDisabled(false);
+      return true;
+    }
+    clearVaultWorkspaceState();
+    vaultActiveJobId = null;
+    vaultActiveJobAction = null;
+    return false;
+  }
+}
+
 async function startVaultSession(surface = "home") {
   const transition = ++vaultSessionTransition;
   if (surface === "knowledge-vault") setVaultGateLoading();
+  if (await restoreVaultSession(surface)) return;
   if (vaultHeartbeat) clearInterval(vaultHeartbeat);
   vaultHeartbeat = null;
   vaultHeartbeatInFlight = false;
@@ -626,6 +712,7 @@ async function startVaultSession(surface = "home") {
 function closeVaultSession() {
   vaultSessionTransition += 1;
   const sessionId = vaultSessionId;
+  clearVaultWorkspaceState();
   if (vaultHeartbeat) clearInterval(vaultHeartbeat);
   vaultHeartbeat = null;
   vaultSessionId = null;
@@ -647,7 +734,16 @@ function closeVaultSession() {
   updateSessionButtons();
 }
 
-window.addEventListener("pagehide", closeVaultSession, {once: true});
+window.addEventListener("pagehide", () => {
+  if (isVaultWorkspaceLocation()) {
+    // Refreshes and tab closures must not turn a durable foreground job into
+    // an implicit Stop. The same tab reattaches from sessionStorage; an
+    // abandoned idle session expires through Ariadne's normal session TTL.
+    persistVaultWorkspaceState();
+    return;
+  }
+  closeVaultSession();
+}, {once: true});
 
 async function waitForVaultJob(jobId, onUpdate, onReconnect) {
   let consecutiveFailures = 0;
@@ -699,7 +795,10 @@ async function runVaultAction(button) {
       : {session_id: vaultSessionId, action: button.dataset.vaultAction};
     const started = await postJson(endpoint, request);
     jobStarted = true;
+    vaultActiveJobId = started.job_id;
     const action = button.dataset.vaultAction || button.dataset.pluginAction;
+    vaultActiveJobAction = action;
+    persistVaultWorkspaceState();
     const finished = await waitForVaultJob(
       started.job_id,
       (job) => { status.textContent = job.message || "Working…"; renderVaultJob(job); },

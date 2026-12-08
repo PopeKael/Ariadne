@@ -34,11 +34,12 @@ completes successfully on Warren's machine.
 8. Return to Knowledge Vault Tools, finish any remaining work, and select the
    explicit workspace exit action. Confirm Ariadne restores its normal Chat
    model before normal chat operations are enabled.
-9. Separately test recovery: close a Vault tab while a controlled ingest is
-   inside a model request. Confirm the worker is asked to stop at its next
-   checkpoint, its Rust Host lease remains held until that boundary, and an
-   expired heartbeat eventually cleans up the abandoned workspace without
-   corrupting or duplicating accepted work.
+9. Separately test refresh recovery: refresh the Vault page while a controlled
+   ingest is inside a model request. Confirm the same Ariadne session and job
+   reconnect, processing continues, and accepted checkpoints are not repeated.
+   Then close the tab during a second controlled ingest; the job should retain
+   its checkpoint and finish in the background, with the abandoned session
+   cleaned up after the job ends and its heartbeat expires.
 
 ## Pass criteria
 
