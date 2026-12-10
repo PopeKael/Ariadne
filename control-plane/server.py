@@ -8896,7 +8896,7 @@ def _implicit_article_followup(query: str, attachments: list[dict[str, object]],
     if not attachments or len(attachments) > 4 or not history:
         return False
     return bool(re.search(
-        r"\b(?:how|why|what)\s+(?:would|could|might|does|do|did|is|are)\s+(?:it|they|this|that)\b"
+        r"\b(?:how|why|what)\s+(?:would|could|might|does|did|is|are)\s+(?:it|they|this|that)\b"
         r"|\b(?:this|that)\s+(?:article|story|idea|approach|system|technology|sort\s+of)\b"
         r"|\b(?:like|about)\s+(?:this|that|it|them)\b", query, re.I
     ))
@@ -9488,6 +9488,32 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
         anchored_query, safe_history, attachment_summaries, mode, selected_tools,
         request_id=request_id, session_id=chat_id,
     ))
+    # A completed summary in history is context, not a standing request to
+    # summarise again. Keep explicit references, questions and tool choices.
+    interpreted = planner_result.get("semantic", {})
+    previous_summary = any(
+        message.get("role") == "user"
+        and re.search(r"\b(?:summari[sz]e|summary|tldr)\b", message.get("content", ""), re.I)
+        for message in safe_history[-4:]
+    )
+    if (previous_summary and not selected_tools and isinstance(interpreted, dict)
+            and re.search(r"\bsummari[sz]e\b|\bsummary\b", str(interpreted.get("intent", "")), re.I)
+            and not re.search(r"\b(?:article|story|document|summari[sz]e|summary|tldr|explain|describe|discuss|compare|review|analyse|analyze|research|search|check|recall|remember|vault)\b|\?", query, re.I)):
+        planner_result = dict(planner_result)
+        semantic = dict(interpreted)
+        turn = semantic.get("turn")
+        if isinstance(turn, dict):
+            semantic["turn"] = {**turn, "objective": "", "response_objective": "social_acknowledgement"}
+        semantic.update(intent="conversation", needs_attachment=False, needs_personal_history=False,
+                        needs_current_information=False)
+        plan = dict(planner_result.get("plan") or {})
+        plan.update(intent="conversation", primary_source="user_message", tools=[], use_vault=False,
+                    needs_current_information=False)
+        policy = dict(planner_result.get("policy") or {})
+        policy["conversation_update_sufficient"] = True
+        policy["policy_overrides"] = [*policy.get("policy_overrides", []), "completed_summary_not_renewed"]
+        planner_result.update(semantic=semantic, plan=plan, policy=policy,
+                              original_semantic=semantic_receipt(interpreted))
     planner_plan = planner_result.get("plan") if isinstance(planner_result.get("plan"), dict) else {}
     planner_semantic = planner_result.get("semantic") if isinstance(planner_result.get("semantic"), dict) else {}
     planner_external_research = bool(
@@ -9540,13 +9566,31 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
     planner_memory = bool(planner_plan.get("use_vault") and planner_plan.get("primary_source") == "vault")
     if web_search_requested and not evidence_decision.personal_context and not planner_memory and mode != "always":
         use_vault = False
-    planner_wants_documents = article_tldr or bool(planner_semantic.get("needs_attachment")) or (
+    planner_wants_documents = article_tldr or "document-analysis" in selected_tools or bool(planner_semantic.get("needs_attachment")) or (
         "document-analysis" in planner_plan.get("tools", [])
         or planner_plan.get("primary_source") == "attachment"
     )
     if planner_fallback:
         planner_wants_documents = True
     implicit_followup = _implicit_article_followup(query, attachment_summaries, safe_history)
+    if (not planner_fallback and planner_result.get("policy", {}).get("conversation_update_sufficient")
+            and not selected_tools and not referenced_article and not implicit_followup
+            and planner_wants_documents
+            and not re.search(r"\b(?:article|story|document|attachment|author|passage|source|file|paper)\b"
+                              r"|\b(?:it|they|this|that)\s+(?:says?|states?|reports?|claims?|mentions?)\b", query, re.I)):
+        planner_wants_documents = False
+        planner_result.setdefault("original_semantic", semantic_receipt(planner_semantic))
+        planner_semantic = dict(planner_semantic)
+        if isinstance(planner_semantic.get("turn"), dict):
+            planner_semantic["turn"] = {**planner_semantic["turn"], "objective": ""}
+        planner_semantic["needs_attachment"] = False
+        planner_result["semantic"] = planner_semantic
+        planner_plan = {**planner_plan, "primary_source": "user_message",
+                        "tools": [tool for tool in planner_plan.get("tools", []) if tool != "document-analysis"]}
+        planner_result["plan"] = planner_plan
+        policy = dict(planner_result.get("policy") or {})
+        policy["policy_overrides"] = [*policy.get("policy_overrides", []), "current_update_without_attachment"]
+        planner_result["policy"] = policy
     use_documents = article_tldr or referenced_article is not None or implicit_followup or (bool(attachment_summaries) and (
         not selected_tools or "document-analysis" in selected_tools
     ) and planner_wants_documents)
@@ -9808,6 +9852,8 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
     recipe = context_recipe(turn_job, semantic=planner_result.get("semantic", {}),
         plan=planner_plan, policy=planner_result.get("policy", {}), source_state=runtime_source_state,
         orchestration=orchestration, sources=sources, model=HOME_CHAT_MODEL)
+    if planner_result.get("original_semantic"):
+        recipe["original_semantic"] = planner_result["original_semantic"]
     recipe["behavioral_memory"] = {
         "status": "selected" if approved_behavioral_memories else "none_relevant",
         "candidate_count": len(approved_memory_by_id),
@@ -9840,7 +9886,8 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
     def generate(mcp, messages, timing, on_delta=None):
         controls_started = time.perf_counter()
         prepared = generation_messages(messages, focus, query, voice_mode, voice_percentage, turn_job,
-                                       approved_behavioral_memories)
+                                       approved_behavioral_memories,
+                                       source_discussion=bool(use_documents or use_vault or external_needed))
         if web_first:
             prepared[-1]["content"] += (
                 "\n\nAnswer the latest research question first. Include inline [Live Source N] citations "

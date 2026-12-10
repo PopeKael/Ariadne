@@ -145,7 +145,10 @@ def classify_request(query: str, planner_result: dict[str, Any] | None = None) -
     current = (
         bool(word_set.intersection(CURRENT_WORDS))
         or bool(re.search(r"\b20\d{2}\b|\bthis\s+(month|week|year)\b|\bright\s+now\b", query.casefold()))
-    ) and not conversational_greeting
+    ) and not conversational_greeting and (
+        query.strip().endswith("?") or explicit
+        or bool(re.match(r"\s*(?:what|which|where|when|who|how|is|are|does|do|can|tell|show|give|summarize|summarise)\b", query, re.I))
+    )
     asks_when = "when" in word_set and (
         query.strip().endswith("?")
         or bool(re.match(r"\s*(?:when|what\s+date)\b", query, re.IGNORECASE))
@@ -154,7 +157,9 @@ def classify_request(query: str, planner_result: dict[str, Any] | None = None) -
     precise = bool(word_set.intersection(PRECISION_WORDS)) or asks_when
     conflict = bool(word_set.intersection(CONFLICT_WORDS))
     subject_query = _remove_assistant_invocation(query)
-    personal_context = _personal_context_present(subject_query, semantic)
+    personal_context = _personal_context_present(subject_query, semantic) or (
+        "vault" in word_set and explicit
+    )
     self_contained_clarification = "self_contained_clarification" in policy_overrides
     if self_contained_clarification:
         # Follow the controller's explicit decision to answer from the current
@@ -182,6 +187,8 @@ def classify_request(query: str, planner_result: dict[str, Any] | None = None) -
     planner_low_confidence = isinstance(semantic.get("confidence"), (int, float)) and float(semantic["confidence"]) < 0.55
     planner_ambiguous = str(semantic.get("ambiguity") or "").casefold() == "high"
     factual = bool(words and words[0] in FACTUAL_STARTERS) and not conversational_greeting
+    if not (factual or explicit or planner_requests_research or planner_current or query.strip().endswith("?")):
+        named = False
 
     for enabled, code in (
         (current or planner_current, "current_information"),
@@ -294,6 +301,12 @@ def decide(
         use_vault = vault_available and (personal or planner_memory or (
             mode == "local" and classification["verification_required"]))
         if policy.get("conversation_update_sufficient"):
+            use_vault = False
+        turn = semantic.get("turn") if isinstance(semantic.get("turn"), dict) else {}
+        if (turn.get("response_objective") in {"acknowledge_update", "social_acknowledgement"}
+                and not semantic.get("needs_personal_history")
+                and not classification["explicit_verification"]
+                and not query_words.intersection(PERSONAL_HISTORY_WORDS)):
             use_vault = False
 
     # Personal-fact verification belongs to the Vault. A web provider cannot

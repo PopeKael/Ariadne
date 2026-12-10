@@ -130,6 +130,10 @@ def assemble_turn(semantic, query, record, turn_id):
             and turn["response_objective"] == "answer"):
         turn = {**turn, "response_objective": "perform_task"}
         controller_fallbacks.append("response_objective_task_policy")
+    if (previous.get("objective") and turn["objective"] == previous.get("objective")
+            and turn["response_objective"] in {"acknowledge_update", "social_acknowledgement", "advance_idea"}):
+        turn = {**turn, "objective": ""}
+        controller_fallbacks.append("stale_conversation_objective")
     state = {"version": 1, "subject": turn["subject"], "objective": turn["objective"],
              "items": [dict(i) for i in previous.get("items", [])][-16:],
              "superseded": [dict(i) for i in previous.get("superseded", [])][-32:]}
@@ -326,7 +330,8 @@ def size(value):
     return {"characters": chars, "approx_tokens": (chars + 3) // 4}
 
 
-def generation_messages(messages, focus, instruction, mode, percentage, job=None, behavioral_memories=None):
+def generation_messages(messages, focus, instruction, mode, percentage, job=None, behavioral_memories=None,
+                        source_discussion=True):
     messages = [dict(message) for message in messages]
     messages[0]["content"] += (f"\nGeneration voice: {mode}, personality intensity {percentage}%. "
         "Scale expression of the existing personality to this level; preserve accuracy and task requirements.\n")
@@ -334,10 +339,11 @@ def generation_messages(messages, focus, instruction, mode, percentage, job=None
         "CONVERSATIONAL FOUNDATION — applies to every reply, even when no structured task is assembled. "
         "Answer the user's actual point in context and in proportion to it. For a simple exchange, be brief; for a complex question, cover its parts without padding. Do not add routine option lists or closing questions. "
         "When the user corrects you, compare the correction with your immediately preceding answer: acknowledge and fix what you actually got wrong, and do not attribute a claim to yourself that is not there. Do not defend an error or add new unsupported claims. "
-        "For source-based discussion, separate reported facts, the author's analysis, and inference. Never fill gaps about a named place, person's situation, or system capability with plausible specifics; say what the supplied evidence does not establish. "
-        "Evidence discipline: state what a source explicitly says, attribute an author's interpretation, and mark your own extrapolation as conditional inference. A source's silence means unknown; it does not prove a feature exists, is absent, or is likely to fail. Do not assign design intent, safeguards, or failure modes to a named system without evidence. When the source cannot answer, say precisely what it establishes and what it leaves open, then answer the practical hypothetical without presenting it as fact about that system. Keep this natural and concise; uncertainty should sharpen the answer, not replace it. "
+        + ("For source-based discussion, separate reported facts, the author's analysis, and inference. Never fill gaps about a named place, person's situation, or system capability with plausible specifics; say what the supplied evidence does not establish. "
+        "Evidence discipline: state what a source explicitly says, attribute an author's interpretation, and mark your own extrapolation as conditional inference. A source's silence means unknown; it does not prove a feature exists, is absent, or is likely to fail. Do not assign design intent, safeguards, or failure modes to a named system without evidence. When the source cannot answer, say precisely what it establishes and what it leaves open, then answer the practical hypothetical without presenting it as fact about that system. Keep this natural and concise; uncertainty should sharpen the answer, not replace it. " if source_discussion else "")
+        + (
         "When explaining your own knowledge or tool access, distinguish learned model knowledge from material retrieved or attached on this turn. The authoritative current-turn source state overrides earlier assistant claims. Do not invent a training cutoff or say browsing, Vault access, or attachment access is unavailable when the current source state shows it was used. "
-        "Use retrieval and tools to support the conversation, not to replace a useful answer with internal route explanations. Keep tool and policy names out of the reply unless the user asks.\n"
+        "Use retrieval and tools to support the conversation, not to replace a useful answer with internal route explanations. Keep tool and policy names out of the reply unless the user asks.\n")
     )
     memories = [item for item in (behavioral_memories or []) if isinstance(item, dict)
                 and isinstance(item.get("lesson"), str) and item.get("lesson", "").strip()]

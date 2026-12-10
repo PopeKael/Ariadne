@@ -249,7 +249,7 @@ def interpret_request(
         "Do not change semantic judgements because a capability is unavailable or a controller mode forbids it. "
         "Use low complexity for straightforward answers, medium for multi-part reasoning or synthesis, and high for architecture, difficult debugging, complex synthesis, or robust multi-constraint planning. "
         "Use high ambiguity only when the intended task or evidence source is genuinely unclear. Confidence is confidence in the whole interpretation, not mere word recognition. "
-        "In turn, identify conversational acts, current subject/objective and the next response objective. Thinking aloud calls for advance_idea, not a tutorial. "
+        "In turn, identify conversational acts, current subject/objective and the next response objective from the latest request. Earlier completed tasks are history unless renewed. Thinking aloud calls for advance_idea, not a tutorial. "
         "Choose external research only when the user asks for it or a correct answer materially depends on current public facts; curiosity, general explanations, hypothetical discussion, and questions about Ariadne's own identity or available capabilities do not qualify. "
         "For questions about Ariadne's own current capabilities, use the supplied runtime/tool context and answer only what it supports; do not search the web to discover what this installation can do. "
         "For external research, turn.search_query is a concise search phrase (about 4-8 core terms, at most 200 characters) for the actual question, using the interpreted subject and objective. "
