@@ -1443,7 +1443,7 @@ def oracle_reading(payload: dict[str, object]) -> tuple[dict[str, object], int]:
             error = "Ariadne could not admit the selected model safely. The offline reading is available."
         return {"ok": False, "state": state, "error": error, "diagnostic": diagnostic,
                 "model_status": {"installed": True, "resident": bool(selected_row.get("resident")),
-                                 "compatible_context_tokens": resident_context or None, "ready": False}}, 409
+                                 "resident_context_tokens": resident_context or None, "ready": False}}, 409
     except (OSError, urllib.error.URLError, TimeoutError) as exc:
         return {"ok": False, "error": f"The Ariadne-managed local model did not complete in time: {str(exc)[:320]}"}, 504 if isinstance(exc, TimeoutError) else 503
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
