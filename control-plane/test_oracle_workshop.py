@@ -137,6 +137,24 @@ class OracleWorkshopTests(unittest.TestCase):
         self.assertFalse(payload["complete"])
         self.assertEqual(payload["completion_status"], "incomplete")
 
+    def test_followup_keeps_original_draw_and_bounded_conversation_order(self):
+        followup = self.payload(history=[
+            {"role": "user", "content": "Original immutable draw prompt."},
+            {"role": "assistant", "content": "The first interpretation."},
+            {"role": "user", "content": "Please look closer at Justice."},
+        ])
+        patches = self._patch_generation()
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            result, status = server.oracle_reading(followup)
+        self.assertEqual(status, 200)
+        messages = _FakeConnection.created[-1].body["messages"]
+        self.assertEqual([message["role"] for message in messages], ["system", "user", "assistant", "user"])
+        self.assertIn("Original question: What should I notice?", messages[1]["content"])
+        self.assertIn("Justice", messages[1]["content"])
+        self.assertEqual(messages[-2]["content"], "The first interpretation.")
+        self.assertEqual(messages[-1]["content"], "Please look closer at Justice.")
+        self.assertEqual(result["answer"], "A complete reading.")
+
     def test_unlisted_model_is_rejected_before_opening_ollama(self):
         patches = self._patch_generation()
         _FakeConnection.created.clear()
