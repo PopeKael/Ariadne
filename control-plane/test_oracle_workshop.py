@@ -113,8 +113,9 @@ class OracleWorkshopTests(unittest.TestCase):
         return value
 
     def _patch_generation(self, fake_class=_FakeConnection, response_payload=None):
-        catalogue = {"ok": True, "models": [{"id": "chat:latest", "label": "Chat", "resident": True}]}
-        capabilities = {"available": True, "reasoning_modes": ["off", "thinking"]}
+        catalogue = {"ok": True, "models": [{"id": "chat:latest", "label": "Chat", "resident": True,
+                                                  "resident_context_tokens": 8192}]}
+        capabilities = {"available": True, "reasoning_modes": ["off", "thinking"], "context_max": 32768}
         return (
             patch.object(server, "oracle_model_catalogue", return_value=catalogue),
             patch.object(server, "ollama_model_capability_details", return_value=capabilities),
@@ -134,10 +135,12 @@ class OracleWorkshopTests(unittest.TestCase):
         self.assertIs(request["think"], False)
         self.assertFalse(request["stream"])
         self.assertEqual(request["model"], "chat:latest")
+        self.assertEqual(request["options"]["num_ctx"], 8192)
         serialized = json.dumps(request)
         self.assertNotIn("shuffleToCutMs", serialized)
         self.assertNotIn("startedMono", serialized)
-        lease.assert_called_once_with("chat:latest", server.OLLAMA_URL, context_length=8192, inference_kind="generate")
+        lease.assert_called_once_with("chat:latest", server.OLLAMA_URL, context_length=8192,
+                                      allow_calibration=False, inference_kind="generate")
         lease.return_value.__exit__.assert_called_once()
 
     def test_length_stopped_reading_is_returned_as_incomplete(self):
@@ -234,18 +237,98 @@ class OracleWorkshopTests(unittest.TestCase):
 
     def test_model_catalogue_filters_embeddings_and_prefers_resident_model(self):
         payload = {
-            "ok": True, "active_model": "chat-cold", "detail": "available",
+            "ok": False, "catalogue": [{"id": "chat-cold"}], "active_model": "chat-cold", "detail": "Home model is not resident",
             "models": [
                 {"can_chat": True, "runtime_model": "chat-cold", "canonical_name": "Chat cold", "resident": False},
-                {"can_chat": True, "runtime_model": "chat-warm", "canonical_name": "Chat warm", "resident": True},
+                {"can_chat": True, "runtime_model": "chat-warm", "canonical_name": "Chat warm", "resident": True,
+                 "resident_context_tokens": 32768},
                 {"can_chat": False, "runtime_model": "embed", "canonical_name": "Embedding", "resident": True},
             ],
         }
         with patch.object(server, "model_control_payload", return_value=payload):
             result = server.oracle_model_catalogue()
+        self.assertTrue(result["ok"], "installed chat catalogue is available even when Home is not resident")
         self.assertEqual([item["id"] for item in result["models"]], ["chat-cold", "chat-warm"])
         self.assertEqual(result["resident_model"], "chat-warm")
         self.assertEqual(result["preferred_model"], "chat-warm")
+        self.assertEqual(next(item for item in result["models"] if item["id"] == "chat-warm")["resident_context_tokens"], 32768)
+
+    def test_model_control_carries_context_from_actual_loaded_details(self):
+        catalog = {
+            "available": True,
+            "models": [{"name": "chat:latest", "digest": "abc"}],
+            "loaded_details": [{"name": "chat:latest", "context_length": 32768, "size_vram": 7000000000}],
+        }
+        model = {"can_chat": True, "canonical_name": "Chat", "runtime_model": "chat:latest",
+                 "installed_names": ["chat:latest"]}
+        with patch.object(server, "ollama_catalog", return_value=catalog), \
+             patch.object(server, "ollama_status", return_value={"available": True}), \
+             patch.object(server, "_ollama_model_index", return_value=[model]), \
+             patch.object(server.INFERENCE_REGISTRY, "route", return_value=None), \
+             patch.object(server, "gpu_owner_status", return_value={}), \
+             patch.object(server, "ai_gpu_work_in_flight", return_value={}):
+            result = server.model_control_payload()
+        self.assertTrue(result["models"][0]["resident"])
+        self.assertEqual(result["models"][0]["resident_context_tokens"], 32768)
+
+    def test_warm_model_context_is_reused_for_admission_and_generation(self):
+        catalogue = {"ok": True, "models": [{"id": "chat:latest", "label": "Chat", "resident": True,
+                                                  "resident_context_tokens": 32768}]}
+        capabilities = {"available": True, "reasoning_modes": ["off"], "context_max": 65536}
+        with patch.object(server, "oracle_model_catalogue", return_value=catalogue), \
+             patch.object(server, "ollama_model_capability_details", return_value=capabilities), \
+             patch.object(server, "_context_for_model", return_value=8192) as context_policy, \
+             patch.object(server, "inference_lease") as lease, \
+             patch("server.http.client.HTTPConnection", side_effect=_FakeConnection):
+            result, status = server.oracle_reading(self.payload())
+        self.assertEqual(status, 200)
+        self.assertTrue(result["complete"])
+        self.assertEqual(_FakeConnection.created[-1].body["options"]["num_ctx"], 32768)
+        lease.assert_called_once_with("chat:latest", server.OLLAMA_URL, context_length=32768,
+                                      allow_calibration=False, inference_kind="generate")
+        context_policy.assert_not_called()
+
+    def test_cold_model_uses_existing_context_policy_without_calibration(self):
+        catalogue = {"ok": True, "models": [{"id": "chat:latest", "label": "Chat", "resident": False,
+                                                  "resident_context_tokens": None}]}
+        with patch.object(server, "oracle_model_catalogue", return_value=catalogue), \
+             patch.object(server, "ollama_model_capability_details",
+                          return_value={"available": True, "reasoning_modes": [], "context_max": 32768}), \
+             patch.object(server, "_context_for_model", return_value=12288), \
+             patch.object(server, "inference_lease") as lease, \
+             patch("server.http.client.HTTPConnection", side_effect=_FakeConnection):
+            result, status = server.oracle_reading(self.payload())
+        self.assertEqual(status, 200)
+        self.assertEqual(_FakeConnection.created[-1].body["options"]["num_ctx"], 12288)
+        lease.assert_called_once_with("chat:latest", server.OLLAMA_URL, context_length=12288,
+                                      allow_calibration=False, inference_kind="generate")
+
+    def test_calibration_error_is_actionable_and_keeps_technical_detail(self):
+        patches = self._patch_generation()
+        with patches[0], patches[1], patches[2], patches[3] as lease, patches[4]:
+            lease.side_effect = RuntimeError("No verified full-GPU residency profile exists; explicit calibration required.")
+            result, status = server.oracle_reading(self.payload())
+        self.assertEqual(status, 409)
+        self.assertEqual(result["state"], "calibration_required")
+        self.assertIn("explicit model calibration workflow", result["error"])
+        self.assertIn("full-GPU residency profile", result["diagnostic"])
+        self.assertFalse(result["model_status"]["ready"])
+
+    def test_resource_and_busy_failures_have_distinct_user_messages(self):
+        cases = (
+            ("WDDM reports insufficient free VRAM for this admission.", "insufficient_resources", "GPU capacity"),
+            ("A model inference lease is currently busy.", "temporarily_busy", "temporarily busy"),
+        )
+        for detail, expected_state, expected_text in cases:
+            with self.subTest(expected_state=expected_state):
+                patches = self._patch_generation()
+                with patches[0], patches[1], patches[2], patches[3] as lease, patches[4]:
+                    lease.side_effect = RuntimeError(detail)
+                    result, status = server.oracle_reading(self.payload())
+                self.assertEqual(status, 409)
+                self.assertEqual(result["state"], expected_state)
+                self.assertIn(expected_text, result["error"])
+                self.assertIn(detail, result["diagnostic"])
 
     def test_launch_reuses_verified_instance_without_starting_duplicate(self):
         original_process = server.ORACLE_PROCESS

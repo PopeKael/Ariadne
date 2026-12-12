@@ -1297,9 +1297,14 @@ def oracle_model_catalogue() -> dict[str, object]:
             continue
         model = str(item.get("runtime_model") or item.get("canonical_name") or "").strip()
         if model:
-            models.append({"id": model, "label": str(item.get("canonical_name") or model), "resident": bool(item.get("resident"))})
+            models.append({"id": model, "label": str(item.get("canonical_name") or model),
+                           "resident": bool(item.get("resident")),
+                           "resident_context_tokens": item.get("resident_context_tokens")})
     resident = next((item["id"] for item in models if item["resident"]), None)
-    return {"ok": bool(payload.get("ok")), "models": models, "resident_model": resident,
+    # Catalogue health is independent of whether Ariadne's selected Home model
+    # is currently warm. Installed models remain selectable; Host admission is
+    # the authority for whether a particular request can run now.
+    return {"ok": bool(payload.get("catalogue")), "models": models, "resident_model": resident,
             "preferred_model": resident or payload.get("active_model"), "detail": payload.get("detail")}
 
 
@@ -1346,6 +1351,8 @@ def oracle_reading(payload: dict[str, object]) -> tuple[dict[str, object], int]:
             return {"ok": False, "error": "This Oracle reading request is already active."}, 409
         ORACLE_GENERATIONS[request_id] = entry
     connection: http.client.HTTPConnection | None = None
+    selected_row: dict[str, object] = {}
+    resident_context = 0
     try:
         prompt_names = ("eris-identity.md", "eris-personality.md", "eris-interpretation.md", "eris-conversation.md", "eris-examples.md")
         system = "\n\n".join((ORACLE_ROOT / "prompts" / filename).read_text(encoding="utf-8") for filename in prompt_names)
@@ -1358,7 +1365,24 @@ def oracle_reading(payload: dict[str, object]) -> tuple[dict[str, object], int]:
         capabilities = ollama_model_capability_details(selected)
         if not capabilities.get("available"):
             return {"ok": False, "error": "Ariadne could not inspect the selected model's local capabilities."}, 503
-        context_tokens = _context_for_model(selected, min(16_384, max(8_192, HOME_CONTEXT_TOKENS)))
+        # Match a warm runner's verified context exactly. Asking Ollama for a
+        # smaller num_ctx creates a different residency profile and can make
+        # Ariadne reject an otherwise reusable full-GPU model. Cold models
+        # retain the established context policy; Rust Host remains authoritative.
+        selected_row = next((item for item in catalogue.get("models", [])
+                             if isinstance(item, dict) and item.get("id") == selected), {})
+        raw_resident_context = selected_row.get("resident_context_tokens") if selected_row.get("resident") else None
+        try:
+            resident_context = int(raw_resident_context)
+        except (TypeError, ValueError, OverflowError):
+            resident_context = 0
+        try:
+            context_max = int(capabilities.get("context_max") or 0)
+        except (TypeError, ValueError, OverflowError):
+            context_max = 0
+        context_tokens = (resident_context if resident_context > 0 and
+                          (context_max <= 0 or resident_context <= context_max) else
+                          _context_for_model(selected, min(16_384, max(8_192, HOME_CONTEXT_TOKENS))))
         request_body: dict[str, object] = {
             "model": selected, "messages": messages, "stream": False,
             "options": {"temperature": 0.8, "num_ctx": context_tokens, "num_predict": 2048},
@@ -1375,7 +1399,8 @@ def oracle_reading(payload: dict[str, object]) -> tuple[dict[str, object], int]:
         connection = connection_type(endpoint.hostname, endpoint.port, timeout=ORACLE_REQUEST_TIMEOUT_SECONDS)
         target = (endpoint.path.rstrip("/") + "/api/chat") or "/api/chat"
         started = time.monotonic()
-        with inference_lease(selected, OLLAMA_URL, context_length=context_tokens, inference_kind="generate"):
+        with inference_lease(selected, OLLAMA_URL, context_length=context_tokens,
+                             allow_calibration=False, inference_kind="generate"):
             with ORACLE_GENERATION_LOCK:
                 if entry["cancelled"].is_set():
                     return {"ok": False, "error": "The Oracle reading was cancelled."}, 409
@@ -1401,7 +1426,24 @@ def oracle_reading(payload: dict[str, object]) -> tuple[dict[str, object], int]:
                 "completion_status": "complete" if complete else "incomplete",
                 "completion_detail": "The model stopped at its output limit; this reading may end mid-sentence." if not complete else ""}, 200
     except RuntimeError as exc:
-        return {"ok": False, "error": f"Ariadne could not admit this model for inference: {str(exc)[:420]}"}, 409
+        diagnostic = str(exc)[:1200]
+        lowered = diagnostic.casefold()
+        if "calibration" in lowered or "residency profile" in lowered or "verified full-gpu" in lowered:
+            state = "calibration_required"
+            error = ("This model needs a verified GPU setup before Ariadne can use it. "
+                     "No model was loaded or calibrated. Use Ariadne's explicit model calibration workflow, then retry.")
+        elif any(term in lowered for term in ("insufficient", "free vram", "gpu reserve", "wddm", "available vram")):
+            state = "insufficient_resources"
+            error = "Ariadne does not currently have enough GPU capacity to run this reading safely. Try again after other GPU work finishes."
+        elif any(term in lowered for term in ("busy", "lease", "in flight", "in-flight", "owned by", "transition")):
+            state = "temporarily_busy"
+            error = "The local model is temporarily busy with other Ariadne work. Try again shortly."
+        else:
+            state = "admission_failed"
+            error = "Ariadne could not admit the selected model safely. The offline reading is available."
+        return {"ok": False, "state": state, "error": error, "diagnostic": diagnostic,
+                "model_status": {"installed": True, "resident": bool(selected_row.get("resident")),
+                                 "compatible_context_tokens": resident_context or None, "ready": False}}, 409
     except (OSError, urllib.error.URLError, TimeoutError) as exc:
         return {"ok": False, "error": f"The Ariadne-managed local model did not complete in time: {str(exc)[:320]}"}, 504 if isinstance(exc, TimeoutError) else 503
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -2573,6 +2615,11 @@ def model_control_payload() -> dict[str, object]:
                          and str(item.get("name") or "").casefold() in installed_names), None)
         model["size_vram"] = resident.get("size_vram") if isinstance(resident, dict) else None
         model["resident"] = bool(resident)
+        try:
+            resident_context = int(resident.get("context_length") or 0) if isinstance(resident, dict) else 0
+        except (TypeError, ValueError, OverflowError):
+            resident_context = 0
+        model["resident_context_tokens"] = resident_context if resident_context > 0 else None
     active = next((item for item in model_index
                    if HOME_CHAT_MODEL.casefold() in {str(item.get("canonical_name") or "").casefold(),
                                                      str(item.get("runtime_model") or "").casefold(),
