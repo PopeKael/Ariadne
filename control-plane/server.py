@@ -8,6 +8,7 @@ STARTUP_TRACE.mark("imports_start", "started")
 import csv
 import base64
 import binascii
+import http.client
 from email import policy as email_policy
 from email.parser import BytesParser
 import hashlib
@@ -383,6 +384,14 @@ GODS_EYE_VIEW_ROOT = Path(os.environ.get("ARIADNE_GODS_EYE_VIEW_ROOT", r"F:\AI\G
 GODS_EYE_VIEW_URL = os.environ.get("ARIADNE_GODS_EYE_VIEW_URL", "http://localhost:4173/").rstrip("/")
 GODS_EYE_VIEW_PORT = int(os.environ.get("ARIADNE_GODS_EYE_VIEW_PORT", "4173"))
 GODS_EYE_VIEW_READY_TIMEOUT_SECONDS = max(5.0, float(os.environ.get("ARIADNE_GODS_EYE_VIEW_READY_TIMEOUT", "20")))
+ORACLE_ROOT = Path(os.environ.get(
+    "ARIADNE_ORACLE_ROOT", str(Path(__file__).resolve().parents[2] / "Oracle of Eris")
+)).expanduser().resolve()
+ORACLE_URL = os.environ.get("ARIADNE_ORACLE_URL", "http://127.0.0.1:8755/").rstrip("/")
+ORACLE_PORT = int(os.environ.get("ARIADNE_ORACLE_PORT", "8755"))
+ORACLE_READY_TIMEOUT_SECONDS = max(5.0, float(os.environ.get("ARIADNE_ORACLE_READY_TIMEOUT", "20")))
+ORACLE_REQUEST_TIMEOUT_SECONDS = max(30.0, float(os.environ.get("ARIADNE_ORACLE_REQUEST_TIMEOUT", "300")))
+ORACLE_PROXY_TIMEOUT_SECONDS = max(65.0, float(os.environ.get("ARIADNE_ORACLE_PROXY_TIMEOUT", "75")))
 DOCKER_RUNTIME_DISABLED_MESSAGE = (
     "Docker is an explicit build/deploy tool for Hera. Ariadne does not start, stop, "
     "probe, recover, or manage Docker during normal runtime."
@@ -537,6 +546,10 @@ IMAGE_ENGINE_STOPPING = False
 IMAGE_STOP_PENDING = False
 GODS_EYE_VIEW_PROCESS: subprocess.Popen | None = None
 GODS_EYE_VIEW_LOCK = threading.RLock()
+ORACLE_PROCESS: subprocess.Popen | None = None
+ORACLE_LOCK = threading.RLock()
+ORACLE_GENERATION_LOCK = threading.Lock()
+ORACLE_GENERATIONS: dict[str, dict[str, object]] = {}
 IMAGE_GENERATION_LOCK = threading.Lock()
 IMAGE_GENERATION_ACTIVE = False
 IMAGE_JOBS = ImageJobs()
@@ -1031,6 +1044,270 @@ def gods_eye_view_action(action: str) -> dict[str, object]:
     if action == "stop":
         return _stop_gods_eye_view()
     return {"ok": False, "message": "Unknown God's Eye View action."}
+
+
+def _oracle_identity() -> dict[str, object] | None:
+    """Verify the loopback listener is the Oracle before reusing or stopping it."""
+    try:
+        request = urllib.request.Request(ORACLE_URL + "/", headers={"User-Agent": "Ariadne Oracle integration"})
+        with urllib.request.urlopen(request, timeout=2.0) as response:
+            version = response.headers.get("X-Oracle-Of-Eris", "")
+            if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+                return None
+            page = response.read(512_000).decode("utf-8", errors="replace")
+            if "<title>The Oracle of Eris</title>" not in page:
+                return None
+        request = urllib.request.Request(ORACLE_URL + "/api/status", headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=2.0) as response:
+            status = json.loads(response.read(16_000).decode("utf-8"))
+        if not isinstance(status, dict) or status.get("provider") != "Groq" or status.get("model") != "openai/gpt-oss-120b":
+            return None
+        return status
+    except (OSError, ValueError, TypeError, urllib.error.URLError, json.JSONDecodeError):
+        return None
+
+
+def _oracle_process_alive() -> subprocess.Popen | None:
+    global ORACLE_PROCESS
+    process = ORACLE_PROCESS
+    if process is not None and process.poll() is not None:
+        ORACLE_PROCESS = None
+        process = None
+    return process
+
+
+def oracle_status() -> dict[str, object]:
+    """Report Oracle availability and whether this Ariadne process owns it."""
+    with ORACLE_LOCK:
+        process = _oracle_process_alive()
+        identity = _oracle_identity()
+    owned = process is not None
+    if identity is not None:
+        return {"state": "Running", "ready": True, "installed": True, "managed": owned,
+                "external_configured": bool(identity.get("external_configured")),
+                "detail": f"The Oracle is ready on localhost:{ORACLE_PORT} · " + ("Ariadne-managed" if owned else "already running independently"),
+                "action": "consult"}
+    if process is not None:
+        return {"state": "Starting", "ready": False, "installed": True, "managed": True,
+                "detail": f"Ariadne started the Oracle and is waiting for localhost:{ORACLE_PORT}.", "action": "wait"}
+    if not ORACLE_ROOT.is_dir() or not (ORACLE_ROOT / "server.py").is_file():
+        return {"state": "Unavailable", "ready": False, "installed": False, "managed": False,
+                "detail": "The Oracle installation was not found. Configure ARIADNE_ORACLE_ROOT to its project folder.", "action": "install"}
+    return {"state": "Stopped", "ready": False, "installed": True, "managed": False,
+            "detail": f"The Oracle is not serving on localhost:{ORACLE_PORT}.", "action": "start"}
+
+
+def start_oracle() -> dict[str, object]:
+    """Start only from the configured installation and wait for its verified identity."""
+    global ORACLE_PROCESS
+    with ORACLE_LOCK:
+        process = _oracle_process_alive()
+        if process is not None:
+            return {"ok": False, "message": "The Ariadne-managed Oracle is still starting; wait a moment and try again."}
+        if _oracle_identity() is not None:
+            return {"ok": True, "message": "The Oracle is already running and its identity is verified."}
+        if not ORACLE_ROOT.is_dir() or not (ORACLE_ROOT / "server.py").is_file():
+            return {"ok": False, "message": "The Oracle installation is missing. Configure ARIADNE_ORACLE_ROOT to its project folder."}
+        try:
+            ORACLE_PROCESS = subprocess.Popen(
+                [sys.executable, str(ORACLE_ROOT / "server.py")], cwd=ORACLE_ROOT,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=os.environ.copy(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            ORACLE_PROCESS = None
+            return {"ok": False, "message": f"Could not start the Oracle: {exc}"}
+        deadline = time.monotonic() + ORACLE_READY_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if ORACLE_PROCESS.poll() is not None:
+                code = ORACLE_PROCESS.returncode
+                ORACLE_PROCESS = None
+                return {"ok": False, "message": f"The Oracle stopped during startup (exit code {code})."}
+            if _oracle_identity() is not None:
+                return {"ok": True, "message": f"The Oracle is ready on localhost:{ORACLE_PORT}."}
+            time.sleep(0.25)
+        return {"ok": False, "message": f"The Oracle did not confirm its identity on localhost:{ORACLE_PORT}; Ariadne left its owned process available for a retry."}
+
+
+def stop_oracle() -> dict[str, object]:
+    """Request authenticated shutdown only for a process started by this Ariadne instance."""
+    global ORACLE_PROCESS
+    with ORACLE_LOCK:
+        process = _oracle_process_alive()
+        if process is None:
+            if _oracle_identity() is not None:
+                return {"ok": False, "message": "The Oracle is running, but Ariadne does not own that process."}
+            return {"ok": True, "message": "The Oracle is already stopped."}
+        if _oracle_identity() is None:
+            return {"ok": False, "message": "The owned Oracle endpoint no longer verifies its identity; no shutdown was sent."}
+        try:
+            token = (ORACLE_ROOT / ".oracle-server.token").read_text(encoding="ascii").strip()
+            if not token:
+                raise OSError("shutdown token is empty")
+            request = urllib.request.Request(ORACLE_URL + "/__oracle_shutdown", data=b"{}",
+                                             headers={"X-Oracle-Shutdown-Token": token, "Content-Type": "application/json"},
+                                             method="POST")
+            with urllib.request.urlopen(request, timeout=4.0) as response:
+                if response.status != 202:
+                    return {"ok": False, "message": f"The Oracle rejected its shutdown request (HTTP {response.status})."}
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            return {"ok": False, "message": f"Could not request authenticated Oracle shutdown: {exc}."}
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                ORACLE_PROCESS = None
+                return {"ok": True, "message": "The Ariadne-managed Oracle shut down cleanly."}
+            time.sleep(0.1)
+        return {"ok": False, "message": "The Oracle accepted shutdown but has not exited yet; Ariadne did not force-terminate it."}
+
+
+def oracle_model_catalogue() -> dict[str, object]:
+    """Expose installed chat models and residency for the Oracle selector only."""
+    payload = model_control_payload()
+    models = []
+    for item in payload.get("models", []):
+        if not isinstance(item, dict) or not item.get("can_chat"):
+            continue
+        model = str(item.get("runtime_model") or item.get("canonical_name") or "").strip()
+        if model:
+            models.append({"id": model, "label": str(item.get("canonical_name") or model), "resident": bool(item.get("resident"))})
+    resident = next((item["id"] for item in models if item["resident"]), None)
+    return {"ok": bool(payload.get("ok")), "models": models, "resident_model": resident,
+            "preferred_model": resident or payload.get("active_model"), "detail": payload.get("detail")}
+
+
+def oracle_reading(payload: dict[str, object]) -> tuple[dict[str, object], int]:
+    """Interpret one validated Oracle draw through Ariadne-admitted local Ollama."""
+    if SHUTDOWN_REQUESTED:
+        return {"ok": False, "error": "Ariadne is shutting down; local inference is unavailable."}, 503
+    name = payload.get("name", "")
+    question = payload.get("question", "")
+    cards = payload.get("cards")
+    influences = payload.get("influences")
+    history = payload.get("history")
+    model = payload.get("model")
+    request_id = str(payload.get("request_id") or "")
+    try:
+        request_id = str(uuid.UUID(request_id))
+    except (ValueError, AttributeError):
+        return {"ok": False, "error": "The Oracle reading request id is invalid."}, 400
+    if not isinstance(name, str) or len(name) > 48 or not isinstance(question, str) or len(question) > 500:
+        return {"ok": False, "error": "The Oracle reading fields are invalid or too long."}, 400
+    if not isinstance(cards, list) or len(cards) != 3 or not all(
+        isinstance(card, dict) and all(isinstance(card.get(key, ""), str) and len(card.get(key, "")) <= 2000
+                                       for key in ("position", "name", "orientation", "keywords", "meaning"))
+        for card in cards
+    ):
+        return {"ok": False, "error": "The reading needs exactly three valid locally drawn cards."}, 400
+    if not isinstance(influences, dict) or len(json.dumps(influences, ensure_ascii=False)) > 6000:
+        return {"ok": False, "error": "The Oracle's symbolic influences are invalid or too long."}, 400
+    if not isinstance(history, list) or len(history) > 10 or any(
+        not isinstance(item, dict) or item.get("role") not in {"user", "assistant"}
+        or not isinstance(item.get("content"), str) or len(item["content"]) > 6000 for item in history
+    ):
+        return {"ok": False, "error": "The Oracle conversation is invalid or too long."}, 400
+    catalogue = oracle_model_catalogue()
+    selected = str(model or "").strip()
+    allowed = {str(item["id"]) for item in catalogue.get("models", [])}
+    if selected not in allowed:
+        return {"ok": False, "error": "Choose an installed compatible chat model from Ariadne's catalogue."}, 400
+    entry: dict[str, object] = {"cancelled": threading.Event(), "connection": None}
+    with ORACLE_GENERATION_LOCK:
+        if len(ORACLE_GENERATIONS) >= 4:
+            return {"ok": False, "error": "The Oracle already has four local readings in progress."}, 429
+        if request_id in ORACLE_GENERATIONS:
+            return {"ok": False, "error": "This Oracle reading request is already active."}, 409
+        ORACLE_GENERATIONS[request_id] = entry
+    connection: http.client.HTTPConnection | None = None
+    try:
+        prompt_names = ("eris-identity.md", "eris-personality.md", "eris-interpretation.md", "eris-conversation.md", "eris-examples.md")
+        system = "\n\n".join((ORACLE_ROOT / "prompts" / filename).read_text(encoding="utf-8") for filename in prompt_names)
+        original = (f"Original visitor name: {name or 'anonymous'}\nOriginal question: {question or 'general reading'}\n"
+                    f"Cards drawn locally (immutable): {json.dumps(cards, ensure_ascii=False)}\n"
+                    f"Derived symbolic influences (arithmetic already performed by the application): {json.dumps(influences, ensure_ascii=False)}\n"
+                    "The timing values themselves are private and are not supplied.")
+        conversation = history[1:] if history and history[0].get("role") == "user" else history
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": original}, *conversation[-9:]]
+        capabilities = ollama_model_capability_details(selected)
+        if not capabilities.get("available"):
+            return {"ok": False, "error": "Ariadne could not inspect the selected model's local capabilities."}, 503
+        context_tokens = _context_for_model(selected, min(16_384, max(8_192, HOME_CONTEXT_TOKENS)))
+        request_body: dict[str, object] = {
+            "model": selected, "messages": messages, "stream": False,
+            "options": {"temperature": 0.8, "num_ctx": context_tokens, "num_predict": 2048},
+        }
+        seed = influences.get("seed")
+        if isinstance(seed, int) and not isinstance(seed, bool) and 0 <= seed <= 0x7fffffff:
+            request_body["options"]["seed"] = seed
+        if "thinking" in capabilities.get("reasoning_modes", []):
+            request_body["think"] = False
+        endpoint = urlsplit(OLLAMA_URL)
+        if endpoint.scheme not in {"http", "https"} or not endpoint.hostname:
+            return {"ok": False, "error": "Ariadne's local model endpoint is not a valid HTTP service."}, 503
+        connection_type = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
+        connection = connection_type(endpoint.hostname, endpoint.port, timeout=ORACLE_REQUEST_TIMEOUT_SECONDS)
+        target = (endpoint.path.rstrip("/") + "/api/chat") or "/api/chat"
+        started = time.monotonic()
+        with inference_lease(selected, OLLAMA_URL, context_length=context_tokens, inference_kind="generate"):
+            with ORACLE_GENERATION_LOCK:
+                if entry["cancelled"].is_set():
+                    return {"ok": False, "error": "The Oracle reading was cancelled."}, 409
+                entry["connection"] = connection
+            connection.request("POST", target, body=json.dumps(request_body).encode("utf-8"),
+                               headers={"Content-Type": "application/json", "Accept": "application/json"})
+            response = connection.getresponse()
+            if response.status < 200 or response.status >= 300:
+                raise OSError(f"Ollama returned HTTP {response.status}.")
+            result = json.loads(response.read(8_000_000).decode("utf-8"))
+            response.close()
+            if entry["cancelled"].is_set():
+                return {"ok": False, "error": "The Oracle reading was cancelled."}, 409
+        answer = result.get("message", {}).get("content") if isinstance(result, dict) else None
+        if not isinstance(answer, str) or not answer.strip():
+            return {"ok": False, "error": "The selected local model returned no reading text."}, 502
+        done_reason = str(result.get("done_reason") or "")
+        complete = bool(result.get("done")) and done_reason != "length"
+        usage = {key: result[key] for key in ("prompt_eval_count", "eval_count") if isinstance(result.get(key), int)}
+        return {"ok": True, "answer": answer.strip(), "provider": "Ariadne-managed local AI",
+                "model": selected, "duration_ms": round((time.monotonic() - started) * 1000),
+                "usage": usage, "complete": complete,
+                "completion_status": "complete" if complete else "incomplete",
+                "completion_detail": "The model stopped at its output limit; this reading may end mid-sentence." if not complete else ""}, 200
+    except RuntimeError as exc:
+        return {"ok": False, "error": f"Ariadne could not admit this model for inference: {str(exc)[:420]}"}, 409
+    except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        return {"ok": False, "error": f"The Ariadne-managed local model did not complete in time: {str(exc)[:320]}"}, 504 if isinstance(exc, TimeoutError) else 503
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return {"ok": False, "error": f"Ariadne could not read the local model response: {str(exc)[:320]}"}, 502
+    except http.client.HTTPException as exc:
+        return {"ok": False, "error": f"The Ariadne-managed local model connection ended: {str(exc)[:320]}"}, 503
+    finally:
+        if connection is not None:
+            connection.close()
+        with ORACLE_GENERATION_LOCK:
+            ORACLE_GENERATIONS.pop(request_id, None)
+
+
+def cancel_oracle_reading(request_id: str) -> dict[str, object]:
+    """Cancel one active Oracle generation and close its Ollama request socket."""
+    with ORACLE_GENERATION_LOCK:
+        entry = ORACLE_GENERATIONS.get(request_id)
+        if entry is None:
+            return {"ok": True, "cancelled": False, "message": "That Oracle reading is no longer active."}
+        event = entry.get("cancelled")
+        connection = entry.get("connection")
+        if isinstance(event, threading.Event):
+            event.set()
+        if connection is not None and callable(getattr(connection, "close", None)):
+            sock = getattr(connection, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            connection.close()
+    return {"ok": True, "cancelled": True, "message": "The local Oracle generation was cancelled."}
 
 
 def local_service_statuses() -> list[dict[str, object]]:
@@ -4624,6 +4901,10 @@ def restore_dungeon_suspended_workloads() -> None:
         start_wan2gp(allow_handoff_recovery=True)
     if ARIADNE_DELEGATION.get("gods_eye_was_running"):
         _start_gods_eye_view()
+    if ARIADNE_DELEGATION.get("oracle_was_running"):
+        result = start_oracle()
+        if not result.get("ok"):
+            print(f"[dungeon] Oracle restoration needs attention: {result.get('message', 'start failed')}", flush=True)
     if ARIADNE_DELEGATION.get("interactive_wsl_was_running"):
         result = wsl_environment_action(VIDEO_RENDERER_DISTRO, "start")
         if not result.get("ok"):
@@ -4754,14 +5035,24 @@ def begin_dungeon_handoff() -> dict[str, object]:
         stage = "stop_managed_workloads"
         eye = gods_eye_view_status()
         gods_eye_was_running = eye.get("state") in {"Running", "Starting"} and bool(eye.get("managed"))
+        oracle = oracle_status()
+        oracle_was_running = oracle.get("state") == "Running" and bool(oracle.get("managed"))
+        if oracle.get("state") == "Running" and not oracle.get("managed"):
+            raise RuntimeError("The Oracle is running independently. Close it before handing the GPU to Dungeon; Ariadne will not stop another launch.")
+        if oracle.get("state") == "Starting":
+            raise RuntimeError("The Oracle is still starting. Wait for its readiness check before handing the GPU to Dungeon.")
         renderer_was_running = bool(RENDERER_GPU_LEASE_ID) or GPU_OWNER == "RENDERER" or RENDERER_START_THREAD is not None and RENDERER_START_THREAD.is_alive()
         stopped_eye = _stop_gods_eye_view()
         if not stopped_eye.get("ok"):
             raise RuntimeError(str(stopped_eye.get("message") or "God's Eye View could not be safely released."))
+        stopped_oracle = stop_oracle() if oracle_was_running else {"ok": True}
+        if not stopped_oracle.get("ok"):
+            raise RuntimeError(str(stopped_oracle.get("message") or "The Oracle could not be safely released."))
         image_engine_was_running = IMAGE_GPU_LEASE_ID is not None and IMAGE_ENGINE_PROCESS is not None and IMAGE_ENGINE_PROCESS.poll() is None
         ARIADNE_DELEGATION.update(image_engine_was_running=image_engine_was_running,
                                   renderer_was_running=renderer_was_running,
                                   gods_eye_was_running=gods_eye_was_running,
+                                  oracle_was_running=oracle_was_running,
                                   interactive_wsl_was_running=interactive_wsl_was_running)
         if image_engine_was_running:
             image_stop = stop_image_engine()
@@ -5114,6 +5405,8 @@ def shutdown_all_workloads(*, stop_server: bool = True) -> None:
             f"[shutdown] God's Eye View cleanup: {gods_eye_report.get('message', 'no report')}",
             flush=True,
         )
+        oracle_report = stop_oracle()
+        print(f"[shutdown] Oracle cleanup: {oracle_report.get('message', 'no report')}", flush=True)
         image_result = stop_image_engine()
         if not image_result.get("ok"):
             print(f"[shutdown] image lifecycle cleanup needs attention: {image_result.get('message', 'stop failed')}", flush=True)
@@ -10587,12 +10880,14 @@ class AriadneHandler(BaseHTTPRequestHandler):
         return fields, filename, media
 
     def workspace_request(self) -> bool:
-        for prefix, origin in (("/workspaces/video/", VIDEO_RENDERER_URL), ("/workspaces/gods-eye-view/", GODS_EYE_VIEW_URL)):
+        for prefix, origin, timeout in (("/workspaces/video/", VIDEO_RENDERER_URL, 30),
+                                        ("/workspaces/gods-eye-view/", GODS_EYE_VIEW_URL, 30),
+                                        ("/workspaces/oracle-of-eris/", ORACLE_URL, ORACLE_PROXY_TIMEOUT_SECONDS)):
             if self.path.startswith(prefix):
                 if self.headers.get("X-Forwarded-Proto") != "https":
                     self.send_redirect(PUBLIC_ORIGIN + self.path)
                 else:
-                    proxy_workspace(self, prefix, origin)
+                    proxy_workspace(self, prefix, origin, timeout=timeout)
                 return True
         return False
 
@@ -10842,6 +11137,12 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if path == "/api/inference/models":
             self.send_json(inference_model_catalogue())
             return
+        if path == "/api/oracle/status":
+            self.send_json({"integrated": True, **oracle_status()})
+            return
+        if path == "/api/oracle/models":
+            self.send_json(oracle_model_catalogue())
+            return
         if path == "/api/configuration/health":
             self.send_json(configuration_health_payload())
             return
@@ -10867,6 +11168,13 @@ class AriadneHandler(BaseHTTPRequestHandler):
             result = _start_gods_eye_view()
             if result.get("ok") or _gods_eye_view_probe():
                 self.send_redirect(PUBLIC_ORIGIN + "/workspaces/gods-eye-view/")
+            else:
+                self.send_json(result, 409)
+            return
+        if path == "/launch/oracle-of-eris":
+            result = start_oracle()
+            if result.get("ok"):
+                self.send_redirect(PUBLIC_ORIGIN + "/workspaces/oracle-of-eris/?ariadne=1")
             else:
                 self.send_json(result, 409)
             return
@@ -11285,6 +11593,26 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self.read_json()
+            if path in {"/api/oracle/read", "/api/oracle/cancel"}:
+                origin = urlsplit(self.headers.get("Origin", ""))
+                public = urlsplit(PUBLIC_ORIGIN)
+                if ((origin.scheme.casefold(), origin.netloc.casefold()) !=
+                        (public.scheme.casefold(), public.netloc.casefold()) or
+                        self.headers.get("Sec-Fetch-Site", "") != "same-origin"):
+                    self.send_json({"ok": False, "error": "Oracle readings require the Ariadne page on its secure origin."}, 403)
+                    return
+                if path == "/api/oracle/cancel":
+                    request_id = str(body.get("request_id") or "")
+                    try:
+                        request_id = str(uuid.UUID(request_id))
+                    except (ValueError, AttributeError):
+                        self.send_json({"ok": False, "error": "The Oracle reading request id is invalid."}, 400)
+                        return
+                    self.send_json(cancel_oracle_reading(request_id))
+                    return
+                result, status = oracle_reading(body)
+                self.send_json(result, status)
+                return
             if path == "/api/news-service/sources":
                 origin = urlsplit(self.headers.get("Origin", ""))
                 public = urlsplit(PUBLIC_ORIGIN)

@@ -147,7 +147,7 @@ def rewrite_workspace_text(body, prefix, origin, *, javascript=False, html=False
     return text.encode("utf-8")
 
 
-def proxy_workspace(handler, prefix, origin):
+def proxy_workspace(handler, prefix, origin, *, timeout=30):
     target = urlsplit(origin)
     if target.hostname not in {"127.0.0.1", "localhost", "::1"} or target.scheme != "http":
         handler.send_json({"ok": False, "message": "Workspace backend must be loopback."}, 502)
@@ -178,7 +178,7 @@ def proxy_workspace(handler, prefix, origin):
         }}
         headers["X-Forwarded-Proto"] = "https"
         headers["X-Forwarded-Prefix"] = prefix.rstrip("/")
-        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=30)
+        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
         try:
             connection.request(handler.command, path, body=body, headers=headers)
             response = connection.getresponse()

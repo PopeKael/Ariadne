@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager
+from unittest.mock import patch
+
+import server
+from workspace_proxy import rewrite_workspace_text
+
+
+class _Response:
+    status = 200
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def read(self, _limit=None):
+        return json.dumps(self.payload).encode("utf-8")
+
+    def close(self):
+        pass
+
+
+class _IdentityResponse:
+    def __init__(self, body, headers=None):
+        self.body = body
+        self.headers = headers or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        pass
+
+    def read(self, _limit=None):
+        return self.body
+
+
+class _FakeConnection:
+    created = []
+
+    def __init__(self, *_args, **_kwargs):
+        self.body = None
+        self.headers = None
+        self.closed = threading.Event()
+        self.created.append(self)
+
+    def request(self, _method, _path, *, body, headers):
+        self.body = json.loads(body)
+        self.headers = headers
+
+    def getresponse(self):
+        return _Response({"message": {"content": "A complete reading."}, "done": True,
+                          "done_reason": "stop", "prompt_eval_count": 17, "eval_count": 8})
+
+    def close(self):
+        self.closed.set()
+
+
+class OracleWorkshopTests(unittest.TestCase):
+    def setUp(self):
+        self.original_root = server.ORACLE_ROOT
+        self.original_url = server.OLLAMA_URL
+        self.original_shutdown = server.SHUTDOWN_REQUESTED
+        server.ORACLE_ROOT = server.Path(__file__).resolve().parents[2] / "Oracle of Eris"
+        server.OLLAMA_URL = "http://127.0.0.1:11434"
+        server.SHUTDOWN_REQUESTED = False
+        with server.ORACLE_GENERATION_LOCK:
+            server.ORACLE_GENERATIONS.clear()
+        _FakeConnection.created.clear()
+
+    def tearDown(self):
+        server.ORACLE_ROOT = self.original_root
+        server.OLLAMA_URL = self.original_url
+        server.SHUTDOWN_REQUESTED = self.original_shutdown
+        with server.ORACLE_GENERATION_LOCK:
+            server.ORACLE_GENERATIONS.clear()
+
+    @staticmethod
+    def payload(**overrides):
+        value = {
+            "name": "", "question": "What should I notice?", "model": "chat:latest",
+            "cards": [
+                {"position": position, "name": name, "orientation": "upright",
+                 "keywords": "patience; craft", "meaning": "A reflective card."}
+                for position, name in (("PAST", "The Magician"), ("PRESENT", "Justice"), ("FUTURE", "The Star"))
+            ],
+            "influences": {"seed": 42, "style": "reflective"},
+            "history": [{"role": "user", "content": "Original reading prompt"}],
+            "request_id": "d6a046da-4c06-4a98-8d8b-b0e872324df1",
+        }
+        value.update(overrides)
+        return value
+
+    def _patch_generation(self, fake_class=_FakeConnection, response_payload=None):
+        catalogue = {"ok": True, "models": [{"id": "chat:latest", "label": "Chat", "resident": True}]}
+        capabilities = {"available": True, "reasoning_modes": ["off", "thinking"]}
+        return (
+            patch.object(server, "oracle_model_catalogue", return_value=catalogue),
+            patch.object(server, "ollama_model_capability_details", return_value=capabilities),
+            patch.object(server, "_context_for_model", return_value=8192),
+            patch.object(server, "inference_lease"),
+            patch("server.http.client.HTTPConnection", side_effect=fake_class),
+        )
+
+    def test_local_reading_disables_thinking_uses_lease_and_reports_complete_answer(self):
+        patches = self._patch_generation()
+        with patches[0], patches[1], patches[2], patches[3] as lease, patches[4] as connection_class:
+            payload, status = server.oracle_reading(self.payload())
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["complete"])
+        self.assertEqual(payload["answer"], "A complete reading.")
+        request = _FakeConnection.created[-1].body
+        self.assertIs(request["think"], False)
+        self.assertFalse(request["stream"])
+        self.assertEqual(request["model"], "chat:latest")
+        serialized = json.dumps(request)
+        self.assertNotIn("shuffleToCutMs", serialized)
+        self.assertNotIn("startedMono", serialized)
+        lease.assert_called_once_with("chat:latest", server.OLLAMA_URL, context_length=8192, inference_kind="generate")
+        lease.return_value.__exit__.assert_called_once()
+
+    def test_length_stopped_reading_is_returned_as_incomplete(self):
+        class LengthConnection(_FakeConnection):
+            def getresponse(self):
+                return _Response({"message": {"content": "The pattern may"}, "done": True,
+                                  "done_reason": "length"})
+
+        fake = LengthConnection
+        patches = self._patch_generation(fake)
+        with patches[0], patches[1], patches[2], patches[3] as lease, patches[4]:
+            payload, status = server.oracle_reading(self.payload())
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["complete"])
+        self.assertEqual(payload["completion_status"], "incomplete")
+
+    def test_unlisted_model_is_rejected_before_opening_ollama(self):
+        patches = self._patch_generation()
+        _FakeConnection.created.clear()
+        with patches[0], patches[4] as connection_class:
+            result, status = server.oracle_reading(self.payload(model="not-installed"))
+        self.assertEqual(status, 400)
+        self.assertIn("installed compatible", result["error"])
+        connection_class.assert_not_called()
+
+    def test_cancel_marks_request_and_closes_active_ollama_connection(self):
+        class BlockingConnection(_FakeConnection):
+            def getresponse(self):
+                self.closed.wait(2)
+                raise OSError("cancelled")
+
+        patches = self._patch_generation(BlockingConnection)
+        result_box = {}
+
+        def run_reading():
+            result_box["result"] = server.oracle_reading(self.payload())
+
+        with patches[0], patches[1], patches[2], patches[3] as lease, patches[4]:
+            worker = threading.Thread(target=run_reading)
+            worker.start()
+            for _ in range(100):
+                with server.ORACLE_GENERATION_LOCK:
+                    active = server.ORACLE_GENERATIONS.get(self.payload()["request_id"])
+                if active and active.get("connection"):
+                    break
+                threading.Event().wait(0.01)
+            cancelled = server.cancel_oracle_reading(self.payload()["request_id"])
+            worker.join(2)
+        self.assertTrue(cancelled["cancelled"])
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result_box["result"][1], 503)
+        self.assertNotIn(self.payload()["request_id"], server.ORACLE_GENERATIONS)
+        lease.return_value.__exit__.assert_called_once()
+
+    def test_independently_running_oracle_is_never_stopped(self):
+        original_process = server.ORACLE_PROCESS
+        server.ORACLE_PROCESS = None
+        try:
+            with patch.object(server, "_oracle_identity", return_value={"external_configured": False}):
+                result = server.stop_oracle()
+            self.assertFalse(result["ok"])
+            self.assertIn("does not own", result["message"])
+        finally:
+            server.ORACLE_PROCESS = original_process
+
+    def test_identity_accepts_independent_semantic_release_with_status_contract(self):
+        responses = [
+            _IdentityResponse(b"<title>The Oracle of Eris</title>", {"X-Oracle-Of-Eris": "0.4.1"}),
+            _IdentityResponse(b'{"provider":"Groq","model":"openai/gpt-oss-120b","external_configured":false}',
+                             {"Content-Type": "application/json"}),
+        ]
+        with patch("server.urllib.request.urlopen", side_effect=responses):
+            identity = server._oracle_identity()
+        self.assertEqual(identity["provider"], "Groq")
+        self.assertFalse(identity["external_configured"])
+
+    def test_model_catalogue_filters_embeddings_and_prefers_resident_model(self):
+        payload = {
+            "ok": True, "active_model": "chat-cold", "detail": "available",
+            "models": [
+                {"can_chat": True, "runtime_model": "chat-cold", "canonical_name": "Chat cold", "resident": False},
+                {"can_chat": True, "runtime_model": "chat-warm", "canonical_name": "Chat warm", "resident": True},
+                {"can_chat": False, "runtime_model": "embed", "canonical_name": "Embedding", "resident": True},
+            ],
+        }
+        with patch.object(server, "model_control_payload", return_value=payload):
+            result = server.oracle_model_catalogue()
+        self.assertEqual([item["id"] for item in result["models"]], ["chat-cold", "chat-warm"])
+        self.assertEqual(result["resident_model"], "chat-warm")
+        self.assertEqual(result["preferred_model"], "chat-warm")
+
+    def test_launch_reuses_verified_instance_without_starting_duplicate(self):
+        original_process = server.ORACLE_PROCESS
+        server.ORACLE_PROCESS = None
+        try:
+            with patch.object(server, "_oracle_identity", return_value={"external_configured": False}), \
+                 patch.object(server.subprocess, "Popen") as popen:
+                result = server.start_oracle()
+            self.assertTrue(result["ok"])
+            popen.assert_not_called()
+        finally:
+            server.ORACLE_PROCESS = original_process
+
+    def test_relative_oracle_proxy_routes_survive_ariadne_asset_rewriting(self):
+        source = (
+            "function oracleApiBase() { return '.'; }\n"
+            "function oracleAriadneApi(path) { return new URL(`../../${path}`, location.href).pathname; }\n"
+            "fetch(`${oracleApiBase()}/api/status`);"
+        )
+        rewritten = rewrite_workspace_text(source.encode(), "/workspaces/oracle-of-eris/",
+                                           "http://127.0.0.1:8755/", javascript=True).decode()
+        self.assertEqual(rewritten, source)
+
+    def test_oracle_workspace_proxy_allows_the_own_provider_timeout(self):
+        handler = server.AriadneHandler.__new__(server.AriadneHandler)
+        handler.path = "/workspaces/oracle-of-eris/api/interpret"
+        handler.headers = {"X-Forwarded-Proto": "https"}
+        with patch.object(server, "proxy_workspace") as proxy:
+            self.assertTrue(handler.workspace_request())
+        proxy.assert_called_once_with(handler, "/workspaces/oracle-of-eris/", server.ORACLE_URL,
+                                      timeout=server.ORACLE_PROXY_TIMEOUT_SECONDS)
+        self.assertGreaterEqual(server.ORACLE_PROXY_TIMEOUT_SECONDS, 65)
+
+    def test_missing_installation_is_reported_without_starting_a_process(self):
+        original_process = server.ORACLE_PROCESS
+        server.ORACLE_PROCESS = None
+        missing = server.Path(tempfile.gettempdir()) / "oracle-installation-not-present"
+        try:
+            with patch.object(server, "ORACLE_ROOT", missing), patch.object(server, "_oracle_identity", return_value=None), \
+                 patch.object(server.subprocess, "Popen") as popen:
+                status = server.oracle_status()
+                result = server.start_oracle()
+            self.assertFalse(status["installed"])
+            self.assertEqual(status["state"], "Unavailable")
+            self.assertFalse(result["ok"])
+            popen.assert_not_called()
+        finally:
+            server.ORACLE_PROCESS = original_process
+
+    def test_owned_instance_uses_authenticated_shutdown_and_is_not_force_killed(self):
+        class ShutdownResponse(_IdentityResponse):
+            status = 202
+
+        class OwnedProcess:
+            pid = 12345
+
+            def __init__(self):
+                self.poll = unittest.mock.Mock(side_effect=[None, 1])
+
+        original_process, original_root = server.ORACLE_PROCESS, server.ORACLE_ROOT
+        process = OwnedProcess()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = server.Path(temporary)
+            (root / ".oracle-server.token").write_text("simulated-shutdown-token", encoding="ascii")
+            server.ORACLE_ROOT, server.ORACLE_PROCESS = root, process
+            try:
+                with patch.object(server, "_oracle_identity", return_value={"external_configured": False}), \
+                     patch("server.urllib.request.urlopen", return_value=ShutdownResponse(b"{}")) as urlopen, \
+                     patch.object(server, "_terminate_process_tree") as force_kill:
+                    result = server.stop_oracle()
+                request = urlopen.call_args.args[0]
+                self.assertEqual(request.get_header("X-oracle-shutdown-token"), "simulated-shutdown-token")
+                self.assertTrue(result["ok"])
+                force_kill.assert_not_called()
+                self.assertIsNone(server.ORACLE_PROCESS)
+            finally:
+                server.ORACLE_ROOT, server.ORACLE_PROCESS = original_root, original_process
+
+
+if __name__ == "__main__":
+    unittest.main()

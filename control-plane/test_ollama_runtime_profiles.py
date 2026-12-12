@@ -164,7 +164,7 @@ class OllamaRuntimeProfileRequestTests(unittest.TestCase):
         self.assertEqual(answer, "warm reply")
         lease.assert_called_once_with(
             "qwen3.5:9b-q4_K_M", ariadne_mcp.DEFAULT_OLLAMA_URL,
-            context_length=32_768,
+            context_length=32_768, inference_kind="generate",
         )
 
     def test_embedding_host_adapter_forwards_explicit_context(self):
