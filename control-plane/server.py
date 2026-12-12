@@ -548,6 +548,8 @@ GODS_EYE_VIEW_PROCESS: subprocess.Popen | None = None
 GODS_EYE_VIEW_LOCK = threading.RLock()
 ORACLE_PROCESS: subprocess.Popen | None = None
 ORACLE_LOCK = threading.RLock()
+ORACLE_OPERATION: str | None = None
+ORACLE_LAST_FAILURE: str | None = None
 ORACLE_GENERATION_LOCK = threading.Lock()
 ORACLE_GENERATIONS: dict[str, dict[str, object]] = {}
 IMAGE_GENERATION_LOCK = threading.Lock()
@@ -1076,90 +1078,214 @@ def _oracle_process_alive() -> subprocess.Popen | None:
     return process
 
 
+def _oracle_listener_responds() -> bool:
+    try:
+        with urllib.request.urlopen(ORACLE_URL + "/", timeout=1.5):
+            return True
+    except urllib.error.HTTPError:
+        return True
+    except (OSError, ValueError, urllib.error.URLError, TimeoutError):
+        return False
+
+
 def oracle_status() -> dict[str, object]:
     """Report Oracle availability and whether this Ariadne process owns it."""
+    global ORACLE_OPERATION
     with ORACLE_LOCK:
         process = _oracle_process_alive()
-        identity = _oracle_identity()
+        operation = ORACLE_OPERATION
+    identity = _oracle_identity()
     owned = process is not None
+    if identity is not None and operation == "starting":
+        with ORACLE_LOCK:
+            if ORACLE_OPERATION == "starting":
+                ORACLE_OPERATION = None
+        operation = None
+    with ORACLE_GENERATION_LOCK:
+        active_readings = len(ORACLE_GENERATIONS)
+    if operation == "stopping":
+        return {"state": "Stopping", "ready": False, "installed": True, "managed": owned,
+                "active_readings": active_readings, "detail": "Ariadne is cancelling local readings and requesting a controlled shutdown.", "action": "wait"}
     if identity is not None:
-        return {"state": "Running", "ready": True, "installed": True, "managed": owned,
+        return {"state": "Running" if owned else "Running independently", "ready": True, "installed": True, "managed": owned,
+                "active_readings": active_readings,
                 "external_configured": bool(identity.get("external_configured")),
                 "detail": f"The Oracle is ready on localhost:{ORACLE_PORT} · " + ("Ariadne-managed" if owned else "already running independently"),
                 "action": "consult"}
-    if process is not None:
-        return {"state": "Starting", "ready": False, "installed": True, "managed": True,
-                "detail": f"Ariadne started the Oracle and is waiting for localhost:{ORACLE_PORT}.", "action": "wait"}
+    if operation == "starting":
+        state, detail = "Starting", f"Ariadne is waiting up to {ORACLE_READY_TIMEOUT_SECONDS:g} seconds for the Oracle on localhost:{ORACLE_PORT}."
+    elif process is not None:
+        state, detail = "Unresponsive", "Ariadne owns an Oracle process, but its application identity did not respond. Retry status or use a controlled restart."
+    elif _oracle_listener_responds():
+        state, detail = "Unresponsive", f"Something answers on localhost:{ORACLE_PORT}, but it did not identify itself as the Oracle. Ariadne will not stop or replace it."
+    else:
+        if not ORACLE_ROOT.is_dir() or not (ORACLE_ROOT / "server.py").is_file():
+            state, detail = "Installation unavailable", "The Oracle installation was not found. Configure ARIADNE_ORACLE_ROOT to its project folder."
+        elif ORACLE_LAST_FAILURE:
+            state, detail = "Failed", ORACLE_LAST_FAILURE
+        else:
+            state, detail = "Stopped", f"The Oracle is not serving on localhost:{ORACLE_PORT}."
+    if operation == "starting":
+        return {"state": state, "ready": False, "installed": True, "managed": process is not None,
+                "active_readings": active_readings, "detail": detail, "action": "wait"}
     if not ORACLE_ROOT.is_dir() or not (ORACLE_ROOT / "server.py").is_file():
-        return {"state": "Unavailable", "ready": False, "installed": False, "managed": False,
-                "detail": "The Oracle installation was not found. Configure ARIADNE_ORACLE_ROOT to its project folder.", "action": "install"}
-    return {"state": "Stopped", "ready": False, "installed": True, "managed": False,
-            "detail": f"The Oracle is not serving on localhost:{ORACLE_PORT}.", "action": "start"}
+        return {"state": "Installation unavailable", "ready": False, "installed": False, "managed": False,
+                "active_readings": active_readings, "detail": detail, "action": "install"}
+    return {"state": state, "ready": False, "installed": True, "managed": process is not None,
+            "active_readings": active_readings, "detail": detail, "action": "start" if state == "Stopped" else "recover"}
 
 
 def start_oracle() -> dict[str, object]:
     """Start only from the configured installation and wait for its verified identity."""
-    global ORACLE_PROCESS
+    global ORACLE_PROCESS, ORACLE_OPERATION, ORACLE_LAST_FAILURE
     with ORACLE_LOCK:
         process = _oracle_process_alive()
+        if ORACLE_OPERATION == "stopping":
+            return {"ok": False, "state": "Stopping", "message": "The Oracle is stopping. Retry once shutdown completes."}
+        if ORACLE_OPERATION == "starting" and process is not None:
+            wait_for_existing = True
+        elif process is not None:
+            wait_for_existing = False
+        else:
+            wait_for_existing = False
+    if _oracle_identity() is not None:
+        with ORACLE_LOCK:
+            if ORACLE_PROCESS is process:
+                ORACLE_OPERATION = None
+                ORACLE_LAST_FAILURE = None
+        return {"ok": True, "state": "Running", "message": "The Oracle is already running and its identity is verified."}
+    if process is not None and not wait_for_existing:
+        return {"ok": False, "state": "Unresponsive", "message": "Ariadne owns an Oracle process, but it is not ready. Retry status or restart it after it responds."}
+    with ORACLE_LOCK:
+        process = _oracle_process_alive()
+        if ORACLE_OPERATION == "stopping":
+            return {"ok": False, "state": "Stopping", "message": "The Oracle is stopping. Retry once shutdown completes."}
         if process is not None:
-            return {"ok": False, "message": "The Ariadne-managed Oracle is still starting; wait a moment and try again."}
-        if _oracle_identity() is not None:
-            return {"ok": True, "message": "The Oracle is already running and its identity is verified."}
-        if not ORACLE_ROOT.is_dir() or not (ORACLE_ROOT / "server.py").is_file():
-            return {"ok": False, "message": "The Oracle installation is missing. Configure ARIADNE_ORACLE_ROOT to its project folder."}
-        try:
-            ORACLE_PROCESS = subprocess.Popen(
-                [sys.executable, str(ORACLE_ROOT / "server.py")], cwd=ORACLE_ROOT,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=os.environ.copy(),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            ORACLE_PROCESS = None
-            return {"ok": False, "message": f"Could not start the Oracle: {exc}"}
-        deadline = time.monotonic() + ORACLE_READY_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            if ORACLE_PROCESS.poll() is not None:
-                code = ORACLE_PROCESS.returncode
+            wait_for_existing = ORACLE_OPERATION == "starting"
+        else:
+            wait_for_existing = False
+        if process is None and _oracle_listener_responds():
+            return {"ok": False, "state": "Unresponsive", "message": f"A service is already answering on port {ORACLE_PORT}, but it is not the Oracle. Ariadne will not replace it."}
+        if process is None:
+            if not ORACLE_ROOT.is_dir() or not (ORACLE_ROOT / "server.py").is_file():
+                return {"ok": False, "state": "Installation unavailable", "message": "The Oracle installation is missing. Configure ARIADNE_ORACLE_ROOT to its project folder."}
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, str(ORACLE_ROOT / "server.py")], cwd=ORACLE_ROOT,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env=os.environ.copy(),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                )
+                ORACLE_PROCESS = process
+                ORACLE_OPERATION = "starting"
+            except (OSError, subprocess.SubprocessError) as exc:
                 ORACLE_PROCESS = None
-                return {"ok": False, "message": f"The Oracle stopped during startup (exit code {code})."}
-            if _oracle_identity() is not None:
-                return {"ok": True, "message": f"The Oracle is ready on localhost:{ORACLE_PORT}."}
-            time.sleep(0.25)
-        return {"ok": False, "message": f"The Oracle did not confirm its identity on localhost:{ORACLE_PORT}; Ariadne left its owned process available for a retry."}
+                ORACLE_OPERATION = None
+                ORACLE_LAST_FAILURE = f"Could not start the Oracle: {exc}"
+                return {"ok": False, "state": "Failed", "message": f"Could not start the Oracle: {exc}"}
+            ORACLE_LAST_FAILURE = None
+    deadline = time.monotonic() + ORACLE_READY_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            code = process.returncode
+            with ORACLE_LOCK:
+                if ORACLE_PROCESS is process:
+                    ORACLE_PROCESS = None
+                ORACLE_OPERATION = None
+                ORACLE_LAST_FAILURE = f"The Oracle stopped during startup (exit code {code})."
+            return {"ok": False, "state": "Failed", "message": f"The Oracle stopped during startup (exit code {code}). Retry to start it again."}
+        if _oracle_identity() is not None:
+            with ORACLE_LOCK:
+                if ORACLE_PROCESS is process:
+                    ORACLE_OPERATION = None
+            return {"ok": True, "state": "Running", "message": f"The Oracle is ready on localhost:{ORACLE_PORT}."}
+        time.sleep(0.25)
+    with ORACLE_LOCK:
+        if ORACLE_OPERATION == "starting":
+            ORACLE_OPERATION = None
+    return {"ok": False, "state": "Unresponsive", "message": f"The Oracle did not confirm its identity on localhost:{ORACLE_PORT} within {ORACLE_READY_TIMEOUT_SECONDS:g} seconds. Ariadne kept its owned process available for a safe retry."}
 
 
 def stop_oracle() -> dict[str, object]:
     """Request authenticated shutdown only for a process started by this Ariadne instance."""
-    global ORACLE_PROCESS
+    global ORACLE_PROCESS, ORACLE_OPERATION
     with ORACLE_LOCK:
         process = _oracle_process_alive()
         if process is None:
             if _oracle_identity() is not None:
-                return {"ok": False, "message": "The Oracle is running, but Ariadne does not own that process."}
-            return {"ok": True, "message": "The Oracle is already stopped."}
+                return {"ok": False, "state": "Running independently", "message": "The Oracle is running, but Ariadne does not own that process."}
+            return {"ok": True, "state": "Stopped", "message": "The Oracle is already stopped."}
+        if ORACLE_OPERATION is not None:
+            return {"ok": False, "state": "Starting" if ORACLE_OPERATION == "starting" else "Stopping", "message": "An Oracle lifecycle operation is already in progress."}
         if _oracle_identity() is None:
-            return {"ok": False, "message": "The owned Oracle endpoint no longer verifies its identity; no shutdown was sent."}
-        try:
-            token = (ORACLE_ROOT / ".oracle-server.token").read_text(encoding="ascii").strip()
-            if not token:
-                raise OSError("shutdown token is empty")
-            request = urllib.request.Request(ORACLE_URL + "/__oracle_shutdown", data=b"{}",
-                                             headers={"X-Oracle-Shutdown-Token": token, "Content-Type": "application/json"},
-                                             method="POST")
-            with urllib.request.urlopen(request, timeout=4.0) as response:
-                if response.status != 202:
-                    return {"ok": False, "message": f"The Oracle rejected its shutdown request (HTTP {response.status})."}
-        except (OSError, ValueError, urllib.error.URLError) as exc:
-            return {"ok": False, "message": f"Could not request authenticated Oracle shutdown: {exc}."}
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                ORACLE_PROCESS = None
-                return {"ok": True, "message": "The Ariadne-managed Oracle shut down cleanly."}
-            time.sleep(0.1)
-        return {"ok": False, "message": "The Oracle accepted shutdown but has not exited yet; Ariadne did not force-terminate it."}
+            return {"ok": False, "state": "Unresponsive", "message": "The owned Oracle endpoint no longer verifies its identity; no shutdown was sent."}
+        ORACLE_OPERATION = "stopping"
+    with ORACLE_GENERATION_LOCK:
+        active_ids = list(ORACLE_GENERATIONS)
+    for request_id in active_ids:
+        cancel_oracle_reading(request_id)
+    drain_deadline = time.monotonic() + 12.0
+    while time.monotonic() < drain_deadline:
+        with ORACLE_GENERATION_LOCK:
+            if not ORACLE_GENERATIONS:
+                break
+        time.sleep(0.05)
+    with ORACLE_GENERATION_LOCK:
+        if ORACLE_GENERATIONS:
+            with ORACLE_LOCK:
+                ORACLE_OPERATION = None
+            return {"ok": False, "state": "Unresponsive", "message": "Local readings did not release their inference leases in time. The Oracle remains running; retry Stop after they finish."}
+    if _oracle_identity() is None:
+        with ORACLE_LOCK:
+            ORACLE_OPERATION = None
+        return {"ok": False, "state": "Unresponsive", "message": "The Oracle identity check failed before shutdown; no shutdown was sent."}
+    try:
+        token = (ORACLE_ROOT / ".oracle-server.token").read_text(encoding="ascii").strip()
+        if not token:
+            raise OSError("shutdown token is empty")
+        request = urllib.request.Request(ORACLE_URL + "/__oracle_shutdown", data=b"{}",
+                                         headers={"X-Oracle-Shutdown-Token": token, "Content-Type": "application/json"},
+                                         method="POST")
+        with urllib.request.urlopen(request, timeout=4.0) as response:
+            if response.status != 202:
+                with ORACLE_LOCK:
+                    ORACLE_OPERATION = None
+                return {"ok": False, "state": "Unresponsive", "message": f"The Oracle rejected its shutdown request (HTTP {response.status})."}
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        with ORACLE_LOCK:
+            ORACLE_OPERATION = None
+        return {"ok": False, "state": "Unresponsive", "message": f"Could not request authenticated Oracle shutdown: {exc}."}
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            with ORACLE_LOCK:
+                if ORACLE_PROCESS is process:
+                    ORACLE_PROCESS = None
+                ORACLE_OPERATION = None
+            return {"ok": True, "state": "Stopped", "message": "The Ariadne-managed Oracle shut down cleanly."}
+        time.sleep(0.1)
+    with ORACLE_LOCK:
+        ORACLE_OPERATION = None
+    return {"ok": False, "state": "Unresponsive", "message": "The Oracle accepted shutdown but has not exited yet; Ariadne did not force-terminate it. Retry status before another action."}
+
+
+def restart_oracle() -> dict[str, object]:
+    """Restart only an Ariadne-owned Oracle after authenticated shutdown confirms exit."""
+    with ORACLE_LOCK:
+        process = _oracle_process_alive()
+    if process is None:
+        return {"ok": False, "state": "Running independently" if _oracle_identity() is not None else "Stopped",
+                "message": "Restart is available only for an Oracle process started by this Ariadne instance."}
+    stopped = stop_oracle()
+    if not stopped.get("ok"):
+        return stopped
+    with ORACLE_LOCK:
+        if _oracle_process_alive() is not None:
+            return {"ok": False, "state": "Stopping", "message": "The Oracle process has not exited; Ariadne will not start a second instance."}
+    started = start_oracle()
+    if started.get("ok"):
+        started["message"] = "The Oracle restarted and confirmed readiness."
+    return started
 
 
 def oracle_model_catalogue() -> dict[str, object]:
@@ -10887,7 +11013,12 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 if self.headers.get("X-Forwarded-Proto") != "https":
                     self.send_redirect(PUBLIC_ORIGIN + self.path)
                 else:
-                    proxy_workspace(self, prefix, origin, timeout=timeout)
+                    # Oracle assets use relative URLs and nested template
+                    # literals. Its JavaScript must stay byte-for-byte intact;
+                    # the generic proxy scanner is for root-based workspaces.
+                    oracle_app = prefix == "/workspaces/oracle-of-eris/" and urlparse(self.path).path.endswith("/app.js")
+                    proxy_workspace(self, prefix, origin, timeout=timeout,
+                                    rewrite_javascript=not oracle_app)
                 return True
         return False
 
@@ -11176,7 +11307,13 @@ class AriadneHandler(BaseHTTPRequestHandler):
             if result.get("ok"):
                 self.send_redirect(PUBLIC_ORIGIN + "/workspaces/oracle-of-eris/?ariadne=1")
             else:
-                self.send_json(result, 409)
+                message = html.escape(str(result.get("message") or "The Oracle could not be opened."))
+                page = ("<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
+                        "<title>Oracle unavailable · Ariadne</title><body style='font:16px system-ui;max-width:680px;margin:12vh auto;padding:24px;background:#10191c;color:#eef5f3'>"
+                        "<h1>The Oracle could not be opened</h1><p>" + message + "</p>"
+                        "<p><a style='color:#80d8ce' href='/launch/oracle-of-eris'>Retry</a> · "
+                        "<a style='color:#80d8ce' href='/workshop'>Return to Workshop</a></p></body></html>")
+                self.send_bytes(page.encode("utf-8"), "text/html; charset=utf-8", 503)
             return
         if path == "/api/openwebui/models":
             self.send_json({"ok": False, "state": "retired", "message": "Open WebUI is retired from Ariadne runtime. Use /api/model-control for native Ollama control."}, 410)
@@ -11593,13 +11730,19 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self.read_json()
-            if path in {"/api/oracle/read", "/api/oracle/cancel"}:
+            if path in {"/api/oracle/read", "/api/oracle/cancel", "/api/oracle/stop", "/api/oracle/restart"}:
                 origin = urlsplit(self.headers.get("Origin", ""))
                 public = urlsplit(PUBLIC_ORIGIN)
                 if ((origin.scheme.casefold(), origin.netloc.casefold()) !=
                         (public.scheme.casefold(), public.netloc.casefold()) or
                         self.headers.get("Sec-Fetch-Site", "") != "same-origin"):
                     self.send_json({"ok": False, "error": "Oracle readings require the Ariadne page on its secure origin."}, 403)
+                    return
+                if path == "/api/oracle/stop":
+                    self.send_json(stop_oracle())
+                    return
+                if path == "/api/oracle/restart":
+                    self.send_json(restart_oracle())
                     return
                 if path == "/api/oracle/cancel":
                     request_id = str(body.get("request_id") or "")

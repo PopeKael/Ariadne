@@ -65,9 +65,13 @@ class OracleWorkshopTests(unittest.TestCase):
         self.original_root = server.ORACLE_ROOT
         self.original_url = server.OLLAMA_URL
         self.original_shutdown = server.SHUTDOWN_REQUESTED
+        self.original_operation = server.ORACLE_OPERATION
+        self.original_failure = server.ORACLE_LAST_FAILURE
         server.ORACLE_ROOT = server.Path(__file__).resolve().parents[2] / "Oracle of Eris"
         server.OLLAMA_URL = "http://127.0.0.1:11434"
         server.SHUTDOWN_REQUESTED = False
+        server.ORACLE_OPERATION = None
+        server.ORACLE_LAST_FAILURE = None
         with server.ORACLE_GENERATION_LOCK:
             server.ORACLE_GENERATIONS.clear()
         _FakeConnection.created.clear()
@@ -76,8 +80,21 @@ class OracleWorkshopTests(unittest.TestCase):
         server.ORACLE_ROOT = self.original_root
         server.OLLAMA_URL = self.original_url
         server.SHUTDOWN_REQUESTED = self.original_shutdown
+        server.ORACLE_OPERATION = self.original_operation
+        server.ORACLE_LAST_FAILURE = self.original_failure
         with server.ORACLE_GENERATION_LOCK:
             server.ORACLE_GENERATIONS.clear()
+
+    def test_oracle_application_javascript_bypasses_generic_proxy_rewriter(self):
+        oracle_app = server.ORACLE_ROOT / "app.js"
+        if not oracle_app.is_file():
+            self.skipTest("Oracle of Eris checkout is unavailable")
+        source = oracle_app.read_bytes()
+        delivered = rewrite_workspace_text(
+            source, "/workspaces/oracle-of-eris", "http://127.0.0.1:8755",
+            javascript=True, rewrite_javascript=False,
+        )
+        self.assertEqual(delivered, source)
 
     @staticmethod
     def payload(**overrides):
@@ -242,6 +259,67 @@ class OracleWorkshopTests(unittest.TestCase):
         finally:
             server.ORACLE_PROCESS = original_process
 
+    def test_failed_launch_returns_html_recovery_page_not_raw_json(self):
+        handler = server.AriadneHandler.__new__(server.AriadneHandler)
+        handler.path = "/launch/oracle-of-eris"
+        with patch.object(server, "start_oracle", return_value={"ok": False, "message": "Oracle not ready"}), \
+             patch.object(handler, "send_bytes") as send_bytes:
+            handler.do_GET()
+        payload, content_type, status = send_bytes.call_args.args
+        page = payload.decode("utf-8")
+        self.assertEqual(status, 503)
+        self.assertTrue(content_type.startswith("text/html"))
+        self.assertIn("Retry", page)
+        self.assertIn("Return to Workshop", page)
+        self.assertNotIn('"ok": false', page)
+
+    def test_reentry_accepts_ready_managed_process_instead_of_reporting_starting(self):
+        class RunningProcess:
+            def poll(self):
+                return None
+
+        original_process, original_operation = server.ORACLE_PROCESS, server.ORACLE_OPERATION
+        server.ORACLE_PROCESS, server.ORACLE_OPERATION = RunningProcess(), "starting"
+        try:
+            with patch.object(server, "_oracle_identity", return_value={"external_configured": False}), \
+                 patch.object(server.subprocess, "Popen") as popen:
+                result = server.start_oracle()
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["state"], "Running")
+            self.assertIsNone(server.ORACLE_OPERATION)
+            popen.assert_not_called()
+        finally:
+            server.ORACLE_PROCESS, server.ORACLE_OPERATION = original_process, original_operation
+
+    def test_failed_start_is_reported_and_a_later_retry_recovers(self):
+        class RunningProcess:
+            returncode = None
+            def poll(self): return None
+
+        original_process, original_root = server.ORACLE_PROCESS, server.ORACLE_ROOT
+        process = RunningProcess()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = server.Path(temporary)
+            (root / "server.py").write_text("# test", encoding="utf-8")
+            server.ORACLE_ROOT, server.ORACLE_PROCESS = root, None
+            try:
+                with patch.object(server, "_oracle_identity", return_value=None), \
+                     patch.object(server, "_oracle_listener_responds", return_value=False), \
+                     patch.object(server.subprocess, "Popen", side_effect=OSError("simulated bind failure")):
+                    failed = server.start_oracle()
+                self.assertEqual(failed["state"], "Failed")
+                with patch.object(server, "_oracle_identity", return_value=None), \
+                     patch.object(server, "_oracle_listener_responds", return_value=False):
+                    self.assertEqual(server.oracle_status()["state"], "Failed")
+                with patch.object(server, "_oracle_identity", side_effect=[None, {"external_configured": False}]), \
+                     patch.object(server, "_oracle_listener_responds", return_value=False), \
+                     patch.object(server.subprocess, "Popen", return_value=process):
+                    recovered = server.start_oracle()
+                self.assertTrue(recovered["ok"])
+                self.assertEqual(server.ORACLE_LAST_FAILURE, None)
+            finally:
+                server.ORACLE_PROCESS, server.ORACLE_ROOT = original_process, original_root
+
     def test_relative_oracle_proxy_routes_survive_ariadne_asset_rewriting(self):
         source = (
             "function oracleApiBase() { return '.'; }\n"
@@ -254,12 +332,12 @@ class OracleWorkshopTests(unittest.TestCase):
 
     def test_oracle_workspace_proxy_allows_the_own_provider_timeout(self):
         handler = server.AriadneHandler.__new__(server.AriadneHandler)
-        handler.path = "/workspaces/oracle-of-eris/api/interpret"
+        handler.path = "/workspaces/oracle-of-eris/app.js"
         handler.headers = {"X-Forwarded-Proto": "https"}
         with patch.object(server, "proxy_workspace") as proxy:
             self.assertTrue(handler.workspace_request())
         proxy.assert_called_once_with(handler, "/workspaces/oracle-of-eris/", server.ORACLE_URL,
-                                      timeout=server.ORACLE_PROXY_TIMEOUT_SECONDS)
+                                      timeout=server.ORACLE_PROXY_TIMEOUT_SECONDS, rewrite_javascript=False)
         self.assertGreaterEqual(server.ORACLE_PROXY_TIMEOUT_SECONDS, 65)
 
     def test_missing_installation_is_reported_without_starting_a_process(self):
@@ -272,7 +350,7 @@ class OracleWorkshopTests(unittest.TestCase):
                 status = server.oracle_status()
                 result = server.start_oracle()
             self.assertFalse(status["installed"])
-            self.assertEqual(status["state"], "Unavailable")
+            self.assertEqual(status["state"], "Installation unavailable")
             self.assertFalse(result["ok"])
             popen.assert_not_called()
         finally:

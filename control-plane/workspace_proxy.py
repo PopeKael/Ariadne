@@ -126,9 +126,12 @@ def _rewrite_workspace_javascript(text, prefix, origin):
     return "".join(output)
 
 
-def rewrite_workspace_text(body, prefix, origin, *, javascript=False, html=False):
+def rewrite_workspace_text(body, prefix, origin, *, javascript=False, html=False,
+                           rewrite_javascript=True):
     text = body.decode("utf-8")
     if javascript:
+        if not rewrite_javascript:
+            return body
         return _rewrite_workspace_javascript(text, prefix, origin).encode("utf-8")
     if html:
         # Ariadne's fixed HTTP proxy does not tunnel Vite's HMR WebSocket.
@@ -147,7 +150,7 @@ def rewrite_workspace_text(body, prefix, origin, *, javascript=False, html=False
     return text.encode("utf-8")
 
 
-def proxy_workspace(handler, prefix, origin, *, timeout=30):
+def proxy_workspace(handler, prefix, origin, *, timeout=30, rewrite_javascript=True):
     target = urlsplit(origin)
     if target.hostname not in {"127.0.0.1", "localhost", "::1"} or target.scheme != "http":
         handler.send_json({"ok": False, "message": "Workspace backend must be loopback."}, 502)
@@ -196,6 +199,7 @@ def proxy_workspace(handler, prefix, origin, *, timeout=30):
                 prefix,
                 origin,
                 javascript="javascript" in content_type,
+                rewrite_javascript=rewrite_javascript,
                 html="text/html" in content_type,
             ) if textual else None
             if (
