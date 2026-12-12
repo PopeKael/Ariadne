@@ -68,6 +68,15 @@ class OracleWorkshopTests(unittest.TestCase):
         self.original_operation = server.ORACLE_OPERATION
         self.original_failure = server.ORACLE_LAST_FAILURE
         server.ORACLE_ROOT = server.Path(__file__).resolve().parents[2] / "Oracle of Eris"
+        # These tests can run in a standalone Ariadne checkout.
+        if not (server.ORACLE_ROOT / "prompts").is_dir():
+            root = tempfile.TemporaryDirectory()
+            self.addCleanup(root.cleanup)
+            server.ORACLE_ROOT = server.Path(root.name)
+            prompts = server.ORACLE_ROOT / "prompts"
+            prompts.mkdir()
+            for name in ("identity", "personality", "interpretation", "conversation", "examples"):
+                (prompts / f"eris-{name}.md").write_text(f"Test {name}", encoding="utf-8")
         server.OLLAMA_URL = "http://127.0.0.1:11434"
         server.SHUTDOWN_REQUESTED = False
         server.ORACLE_OPERATION = None
@@ -288,20 +297,45 @@ class OracleWorkshopTests(unittest.TestCase):
                                       allow_calibration=False, inference_kind="generate")
         context_policy.assert_not_called()
 
-    def test_cold_model_uses_existing_context_policy_without_calibration(self):
-        catalogue = {"ok": True, "models": [{"id": "chat:latest", "label": "Chat", "resident": False,
-                                                  "resident_context_tokens": None}]}
+    def test_cold_reading_uses_the_same_profile_as_explicit_preload_without_home(self):
+        # The selected model may have a different limit from the current Home model.
+        cases = ((32768, 32768, 65536, 32768), (24576, 8192, 65536, 24576),
+                 (32768, 32768, 12288, 12288), (4096, 4096, 65536, 4096))
+        for policy, home_context, model_limit, expected in cases:
+            with self.subTest(policy=policy, limit=model_limit):
+                catalogue = {"ok": True, "models": [{"id": "chat:latest", "resident": False}]}
+                capabilities = {"available": True, "context_max": model_limit}
+                with patch.object(server, "SESSIONS", {}), \
+                     patch.object(server, "HOME_CONTEXT_POLICY_TOKENS", policy), \
+                     patch.object(server, "HOME_CONTEXT_TOKENS", home_context), \
+                     patch.object(server, "oracle_model_catalogue", return_value=catalogue), \
+                     patch.object(server, "ollama_model_capability_details", return_value=capabilities), \
+                     patch.object(server, "inference_lease") as lease, \
+                     patch("server.http.client.HTTPConnection", side_effect=_FakeConnection):
+                    result, status = server.oracle_reading(self.payload(name="Jim", question="I'm bored."))
+                self.assertEqual(status, 200)
+                self.assertTrue(result["complete"])
+                lease.assert_called_once_with("chat:latest", server.OLLAMA_URL, context_length=expected,
+                                              allow_calibration=False, inference_kind="generate")
+                lease.return_value.__exit__.assert_called_once()
+                options = _FakeConnection.created[-1].body["options"]
+                self.assertEqual(options["num_ctx"], expected)
+                self.assertEqual(options["num_predict"], 2048)
+
+    def test_cold_unverified_model_does_not_calibrate_or_send_a_chat_request(self):
+        catalogue = {"ok": True, "models": [{"id": "chat:latest", "resident": False}]}
         with patch.object(server, "oracle_model_catalogue", return_value=catalogue), \
-             patch.object(server, "ollama_model_capability_details",
-                          return_value={"available": True, "reasoning_modes": [], "context_max": 32768}), \
-             patch.object(server, "_context_for_model", return_value=12288), \
-             patch.object(server, "inference_lease") as lease, \
-             patch("server.http.client.HTTPConnection", side_effect=_FakeConnection):
+             patch.object(server, "ollama_model_capability_details", return_value={"available": True}), \
+             patch.object(server, "inference_lease", side_effect=RuntimeError(
+                 "No verified full-GPU residency profile exists")) as lease, \
+             patch("server.http.client.HTTPConnection") as connection:
             result, status = server.oracle_reading(self.payload())
-        self.assertEqual(status, 200)
-        self.assertEqual(_FakeConnection.created[-1].body["options"]["num_ctx"], 12288)
-        lease.assert_called_once_with("chat:latest", server.OLLAMA_URL, context_length=12288,
-                                      allow_calibration=False, inference_kind="generate")
+        self.assertEqual(status, 409)
+        self.assertEqual(result["state"], "calibration_required")
+        self.assertFalse(result["model_status"]["resident"])
+        self.assertEqual(lease.call_count, 1)
+        self.assertFalse(lease.call_args.kwargs["allow_calibration"])
+        connection.return_value.request.assert_not_called()
 
     def test_calibration_error_is_actionable_and_keeps_technical_detail(self):
         patches = self._patch_generation()

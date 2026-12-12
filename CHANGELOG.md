@@ -6,6 +6,7 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ### Changed
 
+- Fixed managed Oracle readings after idle unload. Cold readings now use the same model context policy as Ariadne preload, and **Use this model** reloads an unloaded selection without rewriting its routes.
 - Reuse the Host-reported context for already-resident models in Oracle readings, passing the same context to lease admission and Ollama. Keep cold-model admission calibration-disabled and classify its resource, busy and calibration failures while preserving detailed diagnostics for the Oracle's Behind the Veil panel.
 - Corrected Oracle re-entry, explicit managed lifecycle states and same-origin Start/Stop/Restart controls; shutdown drains active managed readings and releases their inference leases before authenticated exit. Added in-app Workshop navigation and fixed the Oracle `app.js` proxy corruption caused by nested template literals.
 - Added The Oracle of Eris as a separately maintained Workshop app with identity-checked lifecycle management, loopback workspace proxying, and a protected Ariadne-managed local inference route. See [the integration guide](docs/oracle-of-eris-workshop-integration.md).

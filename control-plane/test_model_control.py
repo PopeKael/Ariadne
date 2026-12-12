@@ -148,6 +148,25 @@ class ModelControlTests(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertIn("exclusive GPU workload lease", payload["message"])
 
+    def test_use_this_model_reloads_a_cold_selection_without_rewriting_routes(self):
+        server.HOME_CHAT_MODEL = server.PLANNER_MODEL = "alpha"
+        for loaded, admitted, expected in (((), True, 200), ((), False, 503), (("alpha",), True, 200)):
+            with self.subTest(loaded=loaded, admitted=admitted), \
+                 patch.object(server, "ollama_catalog", return_value=self.catalog("alpha", loaded=loaded)), \
+                 patch.object(server, "_ollama_model_index", return_value=self.index("alpha")), \
+                 patch.object(server, "ollama_model_capabilities", return_value=("completion",)), \
+                 patch.object(server, "model_control_payload", return_value={}), \
+                 patch.object(server, "save_configuration") as save, \
+                 patch.object(server, "preload_ollama_model", return_value={"ok": admitted, "detail": "blocked"}) as preload:
+                payload, status = server.switch_active_model("alpha")
+                self.assertEqual(status, expected)
+                self.assertEqual(payload["ok"], admitted)
+                save.assert_not_called()
+                if loaded:
+                    preload.assert_not_called()
+                else:
+                    preload.assert_called_once_with("alpha", reason="selected_model_switch", allow_calibration=True)
+
     def test_successful_switch_preloads_then_persists_and_activates(self):
         server.HOME_CHAT_MODEL = "old-model"
         server.PLANNER_MODEL = "old-model"

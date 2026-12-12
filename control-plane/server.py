@@ -1366,9 +1366,9 @@ def oracle_reading(payload: dict[str, object]) -> tuple[dict[str, object], int]:
         if not capabilities.get("available"):
             return {"ok": False, "error": "Ariadne could not inspect the selected model's local capabilities."}, 503
         # Match a warm runner's verified context exactly. Asking Ollama for a
-        # smaller num_ctx creates a different residency profile and can make
-        # Ariadne reject an otherwise reusable full-GPU model. Cold models
-        # retain the established context policy; Rust Host remains authoritative.
+        # smaller num_ctx creates a different residency profile. For a cold
+        # model use the same policy as explicit preload, independent of the
+        # current Home model's effective limit or any open browser sessions.
         selected_row = next((item for item in catalogue.get("models", [])
                              if isinstance(item, dict) and item.get("id") == selected), {})
         raw_resident_context = selected_row.get("resident_context_tokens") if selected_row.get("resident") else None
@@ -1382,7 +1382,7 @@ def oracle_reading(payload: dict[str, object]) -> tuple[dict[str, object], int]:
             context_max = 0
         context_tokens = (resident_context if resident_context > 0 and
                           (context_max <= 0 or resident_context <= context_max) else
-                          _context_for_model(selected, min(16_384, max(8_192, HOME_CONTEXT_TOKENS))))
+                          _context_for_model(selected, HOME_CONTEXT_POLICY_TOKENS))
         request_body: dict[str, object] = {
             "model": selected, "messages": messages, "stream": False,
             "options": {"temperature": 0.8, "num_ctx": context_tokens, "num_predict": 2048},
@@ -3345,7 +3345,10 @@ def switch_active_model(model: object) -> tuple[dict[str, object], int]:
         capabilities = ollama_model_capabilities(requested)
         if capabilities and "completion" not in capabilities:
             return {"ok": False, "message": f"{requested} is not a conversation model; Ollama reports {', '.join(capabilities)} capability."}, 400
-        if requested == HOME_CHAT_MODEL and requested == PLANNER_MODEL:
+        already_selected = requested == HOME_CHAT_MODEL and requested == PLANNER_MODEL
+        # A saved route can outlive its runner after idle release. In that
+        # case an explicit "Use this model" still needs normal Host admission.
+        if already_selected and requested in catalog.get("loaded", []):
             return {**model_control_payload(), "ok": True, "message": f"{requested} is already Ariadne's active model."}, 200
         with SESSION_LOCK:
             busy_home = any(
@@ -3372,6 +3375,12 @@ def switch_active_model(model: object) -> tuple[dict[str, object], int]:
             if previous_model and previous_model != requested:
                 preload_ollama_model(previous_model, reason="selected_model_switch_rollback", allow_calibration=True)
             return {"ok": False, "message": str(preload.get("detail") or "The selected model could not be loaded.")}, 503
+
+        if already_selected:
+            with MODEL_ACTIVITY_LOCK:
+                MODEL_LAST_USED[requested] = time.monotonic()
+            succeeded = True
+            return {**model_control_payload(), "ok": True, "message": f"Ariadne loaded {requested}."}, 200
 
         saved = save_configuration(inference=_inference_configuration_for_model(requested))
         configuration_persisted = True
