@@ -200,6 +200,15 @@ class CameraCapabilityTests(unittest.TestCase):
         self.assertIn('.camera-viewport{align-self:start;height:auto;max-height:76vh}', css)
         self.assertIn('.camera-placeholder{grid-area:1/1;', css)
 
+    def test_navigation_buttons_leave_through_existing_camera_session_cleanup(self):
+        html = Path(__file__).with_name("camera-console.html").read_text(encoding="utf-8")
+        script = Path(__file__).with_name("camera-console.js").read_text(encoding="utf-8")
+        self.assertIn('<a class="camera-nav-button" href="/plugins">← Back to Tools</a>', html)
+        self.assertIn('<a class="camera-nav-button" href="/">⌂ Ariadne Home</a>', html)
+        self.assertIn('window.addEventListener("pagehide"', script)
+        self.assertIn('navigator.sendBeacon("/api/camera/session", body)', script)
+        self.assertIn('JSON.stringify({action: "stop"})', script)
+
     def test_controls_start_disabled_and_audio_requires_explicit_activation(self):
         html = Path(__file__).with_name("camera-console.html").read_text(encoding="utf-8")
         script = Path(__file__).with_name("camera-console.js").read_text(encoding="utf-8")

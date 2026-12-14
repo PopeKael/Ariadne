@@ -1,7 +1,10 @@
 .camera-shell{width:min(100% - 36px,1440px);margin:0 auto;padding:20px 0 18px}
 .camera-heading{position:relative;padding:8px 0 15px;border-bottom:1px solid rgba(105,213,210,.2)}
-.camera-back{display:inline-block;margin-bottom:10px;color:#9aabb4;text-decoration:none;font-size:13px}
-.camera-back:hover{color:#69d5d2}.camera-heading h1{margin:4px 0;font-size:clamp(24px,3vw,34px)}.camera-heading p{margin:0;color:#9aabb4}
+.camera-navigation{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.camera-nav-button{display:inline-flex;align-items:center;justify-content:center;min-height:38px;padding:8px 13px;border:1px solid #3a6270;border-radius:8px;background:rgba(19,48,59,.72);color:#dcebed;text-decoration:none;font:650 12px/1.25 Inter,"Segoe UI",system-ui,sans-serif;transition:border-color .15s ease,background .15s ease,color .15s ease}
+.camera-nav-button:hover,.camera-nav-button:focus-visible{border-color:#69d5d2;background:rgba(105,213,210,.14);color:#f3ffff;outline:none}
+.camera-navigation .camera-nav-button:last-child{background:rgba(9,26,37,.8)}
+.camera-heading h1{margin:4px 0;font-size:clamp(24px,3vw,34px)}.camera-heading p{margin:0;color:#9aabb4}
 .camera-panel{position:relative;margin-top:14px;padding:12px;border:1px solid #25404d;border-radius:16px;background:rgba(8,23,32,.94);box-shadow:0 20px 55px rgba(0,0,0,.22)}
 .camera-topline{display:flex;align-items:center;gap:9px;min-height:24px;color:#d9e6e7;font-size:13px}.camera-dot{width:9px;height:9px;border-radius:50%;background:#71838d}.camera-dot.connecting{background:#e1b879;box-shadow:0 0 12px #e1b879}.camera-dot.connected{background:#76dda4;box-shadow:0 0 12px #76dda4}.camera-dot.error{background:#ff8d92}.camera-resolution{margin-left:auto;color:#71838d;font-size:11px}
 .camera-console-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(270px,320px);gap:12px;margin-top:8px;align-items:stretch}
