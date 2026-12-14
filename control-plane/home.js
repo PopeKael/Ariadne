@@ -213,7 +213,8 @@ async function loadTools() {
     renderTools(result.tools || []);
   } catch (error) {
     renderTools([]);
-    document.querySelector("#ask-status").textContent = "Tools unavailable: " + error.message;
+    const status = document.querySelector("#ask-status");
+    if (status) status.textContent = "Tools unavailable: " + error.message;
   }
 }
 async function attachFile(file) {
@@ -294,8 +295,10 @@ function renderHealth(payload) {
   const homeRoute = payload.inference?.routes?.home_chat || {};
   const modelLabel = payload.canonical_model || homeRoute.model_id || payload.resident_model || "No Home model selected";
   const contextLabel = `${Math.round((payload.context_tokens || 32768) / 1024)}K context · ${homeRoute.provider_id || "unconfigured"} · ${homeRoute.location || "—"}`;
-  document.querySelector("#model-name").textContent = modelLabel;
-  document.querySelector("#model-context").textContent = contextLabel;
+  const modelName = document.querySelector("#model-name");
+  const modelContext = document.querySelector("#model-context");
+  if (modelName) modelName.textContent = modelLabel;
+  if (modelContext) modelContext.textContent = contextLabel;
 }
 function formatInformationNumber(value, digits = 1) {
   const number = Number(value);
@@ -1375,6 +1378,84 @@ function localDateKey(value) {
   const date = new Date(value || 0);
   return Number.isNaN(date.getTime()) ? "older" : date.toLocaleDateString();
 }
+
+function parseQuickCaptureSubjectTags(raw, existing = []) {
+  const tags = [...existing];
+  const seen = new Set(tags.map(tag => tag.toLocaleLowerCase()));
+  for (const item of String(raw || "").split(",")) {
+    const value = item.trim().replace(/^#+/, "").trim();
+    if (!value) continue;
+    if (value.length > 80) return {tags: existing, error: "Each subject tag must be 80 characters or fewer."};
+    const key = value.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    tags.push(value);
+    seen.add(key);
+  }
+  return {tags, error: ""};
+}
+
+function initializeQuickCapture() {
+  const form = document.querySelector("#quick-capture-form");
+  if (!form) return;
+  const tagInput = document.querySelector("#capture-tag-input");
+  const tagList = document.querySelector("#capture-tags");
+  const submit = document.querySelector("#capture-submit");
+  const status = document.querySelector("#capture-status");
+  const subjectTags = [];
+  const renderTags = () => {
+    tagList.replaceChildren();
+    for (const [index, value] of subjectTags.entries()) {
+      const chip = el("span", "capture-tag-chip", value);
+      const remove = el("button", "capture-tag-remove", "×");
+      remove.type = "button";
+      remove.setAttribute("aria-label", `Remove ${value} tag`);
+      remove.addEventListener("click", () => { subjectTags.splice(index, 1); renderTags(); });
+      chip.append(remove);
+      tagList.append(chip);
+    }
+  };
+  const addTag = () => {
+    const parsed = parseQuickCaptureSubjectTags(tagInput.value, subjectTags);
+    if (parsed.error) { status.textContent = parsed.error; return false; }
+    subjectTags.splice(0, subjectTags.length, ...parsed.tags);
+    tagInput.value = "";
+    status.textContent = "Ready.";
+    renderTags();
+    return true;
+  };
+  document.querySelector("#capture-tag-add")?.addEventListener("click", addTag);
+  tagInput.addEventListener("keydown", event => {
+    if (event.key === "Enter" || event.key === ",") { event.preventDefault(); addTag(); }
+  });
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (tagInput.value.trim() && !addTag()) return;
+    const content = document.querySelector("#capture-content").value;
+    if (!content.trim()) { status.textContent = "Enter a note before saving."; return; }
+    const payload = {
+      title: document.querySelector("#capture-title").value,
+      content,
+      source_url: document.querySelector("#capture-source-url").value,
+      purpose_tags: Array.from(form.querySelectorAll('input[name="purpose_tags"]:checked'), input => input.value),
+      subject_tags: [...subjectTags]
+    };
+    submit.disabled = true;
+    status.textContent = "Saving to Inbox…";
+    try {
+      const result = await postJson("/api/home/quick-capture", payload);
+      if (!result.ok || !result.inbox_path) throw new Error("Ariadne did not confirm the Inbox file.");
+      form.reset();
+      subjectTags.splice(0, subjectTags.length);
+      renderTags();
+      status.textContent = `Saved to ${result.inbox_path}`;
+    } catch (error) {
+      status.textContent = "Could not save: " + error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+}
+
 function recentGroupLabel(value) {
   const date = new Date(value || 0);
   if (Number.isNaN(date.getTime())) return "Older";
@@ -1454,7 +1535,8 @@ async function selectRecentChat(chatId) {
     await refreshChatActivity();
     renderRecentChats((await getJson("/api/home/chats")).chats || []);
   } catch (error) {
-    document.querySelector("#ask-status").textContent = "Could not restore that chat: " + error.message;
+    const status = document.querySelector("#ask-status") || document.querySelector("#capture-status");
+    if (status) status.textContent = "Could not restore that chat: " + error.message;
   }
 }
 async function startNewChat() {
@@ -2881,6 +2963,7 @@ document.querySelector("#knowledge-mode")?.addEventListener("change", () => {
   syncChatLaunchStateToUrl();
 });
 initializeChatSidebar();
+initializeQuickCapture();
 const askForm = document.querySelector("#ask-form");
 if (askForm) askForm.addEventListener("submit", ask);
 const askCancel = document.querySelector("#ask-cancel");

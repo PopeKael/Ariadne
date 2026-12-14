@@ -14,6 +14,21 @@ The canonical product picture is:
 
 Evaluate every substantial architectural change against this North Star while implementing changes incrementally and testably.
 
+## Knowledge Vault Quick Capture
+
+When recommending that Warren save information to the Knowledge Vault, provide a ready-to-paste Quick Capture block with these fields:
+
+```text
+Title: <short title>
+Purpose: <one or more of knowledge, task, scheduler, calendar, monitoring>
+Note:
+<the complete Markdown note>
+Subject Tags: <comma-separated phrases; keep multiword phrases together>
+Source URL: <URL, when available>
+```
+
+Title and Source URL may be omitted when unavailable. Do not invent a URL or route the item based on its purpose. Subject tags are plain comma-separated keywords; no `#` prefix is needed. See [Homepage Quick Capture](docs/quick-capture.md) for the saved note format.
+
 ## Networking changes
 
 Map the complete request/service topology (browser, TLS edge, control plane,

@@ -22,21 +22,36 @@
             <h1>Good to see you, Warren.</h1>
             <p>Your local assistant, vault, and daily starting point.</p>
           </section>
-          <section class="panel ask-panel" aria-labelledby="ask-heading">
-            <div class="panel-heading compact"><div><span class="eyebrow">ASK ARIADNE</span><h2 id="ask-heading">Start a new chat</h2><p>Your question will open in a new page.</p></div><div class="ask-heading-actions"><div class="model-note"><span class="status-dot"></span><span><strong id="model-name">qwen3.5:9b-q4_K_M</strong><small id="model-context">32K context · local Ollama</small></span></div></div></div>
-            <form id="ask-form" class="ask-form">
-              <label class="sr-only" for="ask-input">Ask Ariadne a question</label>
-              <div class="ask-input-row"><textarea id="ask-input" rows="1" maxlength="8000" placeholder="Ask Ariadne anything…"></textarea><button id="ask-submit" class="primary-button" type="submit">Ask <span>↗</span></button></div><div class="tool-row"><label class="attach-button" for="document-input">+ Attach</label><input id="document-input" type="file" accept=".md,.txt,text/markdown,text/plain" multiple hidden><div class="tools-wrap"><button id="tools-button" class="tool-button" type="button" aria-expanded="false" aria-controls="tools-palette">Tools</button><div id="tools-palette" class="tools-palette" hidden></div></div><div id="attachment-list" class="attachment-list" aria-live="polite"></div></div>
-              <div class="ask-controls"><label class="mode-label" for="knowledge-mode">Sources <select id="knowledge-mode"><option value="all">All Sources</option><option value="local">Local only</option><option value="always">Always use my Vault</option><option value="never">Conversation only</option></select></label><span id="ask-status" class="quiet" role="status">Ready.</span></div>
-            </form>
-            <button id="new-chat" class="new-chat-button left-new-chat" type="button">+ New Chat</button>
-          </section>
-          <section class="panel recent-panel" aria-labelledby="recent-heading">
-            <div class="panel-heading compact recent-heading">
-              <div><span class="eyebrow">CHAT MEMORY</span><h2 id="recent-heading">Recent Chats</h2><p>Local conversations, kept for seven days.</p></div>
-            </div>
-            <div id="recent-chat-list" class="recent-chat-list" aria-live="polite"><div class="loading-row">Reading recent chats…</div></div>
-          </section>
+          <div class="home-left-scroll" aria-label="Home panels">
+            <section class="panel quick-capture-panel" aria-labelledby="capture-heading">
+              <div class="panel-heading compact"><div><span class="eyebrow">KNOWLEDGE VAULT</span><h2 id="capture-heading">Quick Capture</h2><p>Save a note directly to your Vault Inbox.</p></div><a class="capture-chat-link" href="/chat">Open Chat ↗</a></div>
+              <form id="quick-capture-form" class="quick-capture-form">
+                <label for="capture-title">Title <span>(optional)</span></label>
+                <input id="capture-title" name="title" maxlength="240" placeholder="A short title">
+                <label for="capture-content">Note <span>(Markdown supported)</span></label>
+                <textarea id="capture-content" name="content" rows="6" maxlength="100000" placeholder="Capture an idea, task, or useful detail…" required></textarea>
+                <fieldset class="capture-purposes"><legend>Purpose</legend>
+                  <label><input type="checkbox" name="purpose_tags" value="knowledge"> knowledge</label>
+                  <label><input type="checkbox" name="purpose_tags" value="task"> task</label>
+                  <label><input type="checkbox" name="purpose_tags" value="scheduler"> scheduler</label>
+                  <label><input type="checkbox" name="purpose_tags" value="calendar"> calendar</label>
+                  <label><input type="checkbox" name="purpose_tags" value="monitoring"> monitoring</label>
+                </fieldset>
+                <label for="capture-source-url">Source URL <span>(optional)</span></label>
+                <input id="capture-source-url" name="source_url" type="url" maxlength="2048" placeholder="https://…">
+                <label for="capture-tag-input">Subject tags <span>(comma-separated)</span></label>
+                <div class="capture-tag-entry"><input id="capture-tag-input" maxlength="512" placeholder="e.g. local AI, project planning"><button id="capture-tag-add" class="capture-secondary-button" type="button">Add tags</button></div>
+                <div id="capture-tags" class="capture-tags" aria-live="polite"></div>
+                <div class="capture-submit-row"><button id="capture-submit" class="primary-button" type="submit">Save to Inbox</button><span id="capture-status" class="quiet" role="status" aria-live="polite">Ready.</span></div>
+              </form>
+            </section>
+            <section class="panel recent-panel" aria-labelledby="recent-heading">
+              <div class="panel-heading compact recent-heading">
+                <div><span class="eyebrow">CHAT MEMORY</span><h2 id="recent-heading">Recent Chats</h2><p>Local conversations, kept for seven days.</p></div>
+              </div>
+              <div id="recent-chat-list" class="recent-chat-list" aria-live="polite"><div class="loading-row">Reading recent chats…</div></div>
+            </section>
+          </div>
         </aside>
         <div class="home-main-column">
           <section class="panel signals-panel" aria-labelledby="today-heading">

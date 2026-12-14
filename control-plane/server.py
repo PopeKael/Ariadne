@@ -11945,6 +11945,20 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self.read_json()
+            if path == "/api/home/quick-capture":
+                try:
+                    from quick_capture import save_to_inbox
+                    saved = save_to_inbox(VAULT_ROOT, body)
+                except ValueError as exc:
+                    self.send_json({"ok": False, "message": str(exc)}, 400)
+                    return
+                except OSError as exc:
+                    print(f"Quick Capture could not write to Inbox: {exc}")
+                    self.send_json({"ok": False, "message": "The note could not be written to the active Knowledge Vault Inbox."}, 503)
+                    return
+                record_home_event("quick_capture_saved_to_inbox", saved["inbox_path"])
+                self.send_json({"ok": True, **saved})
+                return
             if path == "/api/camera/credential":
                 if not self._camera_request_origin_is_trusted(require_origin=True):
                     self.send_json({"ok": False, "message": "Camera credential changes require Ariadne's configured HTTPS origin or the local loopback UI."}, 403)
