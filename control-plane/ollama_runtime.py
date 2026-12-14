@@ -398,6 +398,7 @@ def _request_host_model(kind: str, *, endpoint: str, model: str | None = None,
                         inference_kind: str | None = None,
                         workload: str | None = None, min_free_bytes: int | None = None,
                         owner_pid: int | None = None,
+                        session_id: str | None = None,
                         timeout: float = 20.0) -> dict[str, object]:
     """Transport a residency request to the Rust host; policy lives there."""
     if os.name != "nt":
@@ -426,6 +427,8 @@ def _request_host_model(kind: str, *, endpoint: str, model: str | None = None,
         request["min_free_bytes"] = int(min_free_bytes)
     if owner_pid is not None:
         request["owner_pid"] = int(owner_pid)
+    if session_id is not None:
+        request["session_id"] = session_id
     try:
         payload = _windows_named_pipe_exchange(pipe_name, request, timeout=timeout)
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -434,6 +437,19 @@ def _request_host_model(kind: str, *, endpoint: str, model: str | None = None,
         detail = payload.get("detail") if isinstance(payload, dict) else None
         raise RuntimeError(str(detail or "Rust host denied local inference."))
     return payload
+
+
+def host_camera_session(kind: str, session_id: str, *, timeout: float = 10.0) -> dict[str, object]:
+    """Register, renew or release a non-inference camera capability in Rust Host."""
+    if kind not in {"register_camera_session", "renew_camera_session", "release_camera_session"}:
+        raise ValueError("Unsupported camera session operation.")
+    try:
+        return _request_host_model(kind, endpoint=DEFAULT_ENDPOINT, session_id=session_id,
+                                   owner_pid=os.getpid() if kind == "register_camera_session" else None,
+                                   timeout=timeout)
+    except Exception as exc:
+        detail = str(exc).replace("Rust-host residency request failed; local inference is blocked: ", "")
+        raise RuntimeError(f"Rust Host camera-session IPC failed: {detail}") from None
 
 
 @contextmanager

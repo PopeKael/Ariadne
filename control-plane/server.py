@@ -11014,8 +11014,59 @@ class AriadneHandler(BaseHTTPRequestHandler):
             self.log_message("asset failure for %s: %s", filename, exc)
             self.send_bytes(f"Ariadne asset unavailable: {filename}".encode("utf-8"), "text/plain; charset=utf-8", 500)
 
-    def send_json(self, payload: dict[str, object], status: int = 200) -> None:
-        self.send_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", status)
+    def send_json(self, payload: dict[str, object], status: int = 200,
+                  headers: dict[str, str] | None = None) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _camera_request_origin_is_trusted(self, *, require_origin: bool) -> bool:
+        """Require Ariadne's configured HTTPS origin or the local loopback UI."""
+        def trusted_origin(value: str) -> bool:
+            try:
+                candidate = urlsplit(value)
+                public = urlsplit(PUBLIC_ORIGIN)
+                same_public = bool(candidate.netloc) and (candidate.scheme.casefold(), candidate.netloc.casefold()) == (public.scheme.casefold(), public.netloc.casefold()) and candidate.scheme.casefold() == "https"
+                local = candidate.scheme.casefold() in {"http", "https"} and (candidate.hostname or "").casefold() in {"localhost", "127.0.0.1", "::1"}
+                return same_public or local
+            except ValueError:
+                return False
+        origin = self.headers.get("Origin", "")
+        referer = self.headers.get("Referer", "")
+        if require_origin:
+            return bool(origin) and trusted_origin(origin) and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin"
+        return bool(origin or referer) and (not origin or trusted_origin(origin)) and (not referer or trusted_origin(referer))
+
+    def _camera_session_cookie(self) -> str:
+        from http.cookies import CookieError, SimpleCookie
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return ""
+        morsel = cookie.get("AriadneCameraSession")
+        return str(morsel.value) if morsel else ""
+
+    def _camera_session_authorized(self) -> bool:
+        from camera_capability import authorize_browser_session
+        return authorize_browser_session(self._camera_session_cookie())
+
+    def _camera_session_cookie_header(self, token: str | None) -> str:
+        origin = self.headers.get("Origin", "") or self.headers.get("Referer", "")
+        try:
+            secure = urlsplit(origin).scheme.casefold() == "https" or self.headers.get("X-Forwarded-Proto", "").casefold() == "https"
+        except ValueError:
+            secure = False
+        secure_flag = "; Secure" if secure else ""
+        if not token:
+            return f"AriadneCameraSession=; Path=/api/camera; Max-Age=0; HttpOnly{secure_flag}; SameSite=Strict"
+        return f"AriadneCameraSession={token}; Path=/api/camera; Max-Age=60; HttpOnly{secure_flag}; SameSite=Strict"
 
     def send_redirect(self, location: str, status: int = 302) -> None:
         self.send_response(status)
@@ -11081,6 +11132,109 @@ class AriadneHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == "/api/camera/credential":
+            if not self._camera_request_origin_is_trusted(require_origin=False):
+                self.send_json({"ok": False, "message": "Camera credential status requires Ariadne's configured HTTPS origin or the local loopback UI."}, 403)
+                return
+            try:
+                from camera_capability import camera_password_saved
+                self.send_json({"ok": True, "saved": camera_password_saved()})
+            except (OSError, ValueError):
+                self.send_json({"ok": False, "message": "Windows Credential Manager status is unavailable."}, 503)
+            return
+        if path == "/api/camera/feed":
+            if (not self._camera_request_origin_is_trusted(require_origin=False)
+                    or not self._camera_session_authorized()):
+                self.send_json({"ok": False, "message": "Camera video requires Ariadne's configured HTTPS origin or the local loopback UI."}, 403)
+                return
+            from camera_capability import latest_frame, snapshot
+            boundary = b"ariadne-frame"
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=ariadne-frame")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            sequence = 0
+            try:
+                while True:
+                    state = snapshot()
+                    if state["state"] != "connected":
+                        break
+                    item = latest_frame(sequence, timeout=5.0)
+                    if item is None:
+                        continue
+                    frame, sequence = item
+                    self.wfile.write(b"--" + boundary + b"\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(frame)).encode("ascii") + b"\r\n\r\n" + frame + b"\r\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                self.close_connection = True
+            return
+        if path == "/api/camera/audio":
+            if (not self._camera_request_origin_is_trusted(require_origin=False)
+                    or not self._camera_session_authorized()):
+                self.send_json({"ok": False, "message": "Camera audio requires an active authenticated camera session."}, 403)
+                return
+            from camera_capability import audio_chunk, claim_audio_client, release_audio_client, snapshot, stop_audio
+            if snapshot()["state"] != "connected":
+                self.send_json({"ok": False, "message": "Connect to the camera before listening."}, 409)
+                return
+            if not claim_audio_client():
+                self.send_json({"ok": False, "message": "Camera audio is already being played in this session."}, 409)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                while True:
+                    chunk = audio_chunk()
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                stop_audio()
+                release_audio_client()
+                self.close_connection = True
+            return
+        if path == "/api/camera/status":
+            if (not self._camera_request_origin_is_trusted(require_origin=False)
+                    or not self._camera_session_authorized()):
+                self.send_json({"ok": False, "message": "Camera status requires Ariadne's configured HTTPS origin or the local loopback UI."}, 403)
+                return
+            from camera_capability import snapshot
+            self.send_json(snapshot())
+            return
+        if path in {"/api/camera/capabilities", "/api/camera/snapshot"}:
+            if (not self._camera_request_origin_is_trusted(require_origin=False)
+                    or not self._camera_session_authorized()):
+                self.send_json({"ok": False, "message": "Camera access requires an active authenticated camera session."}, 403)
+                return
+            if path.endswith("/snapshot"):
+                from camera_capability import capture_snapshot
+                try:
+                    image = capture_snapshot()
+                except RuntimeError as exc:
+                    self.send_json({"ok": False, "message": str(exc)}, 409)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(image)))
+                self.end_headers()
+                self.wfile.write(image)
+            else:
+                from camera_capability import onvif_capabilities
+                self.send_json({"ok": True, **onvif_capabilities()})
+            return
         from news_sync_api import handle_get
         if handle_get(self, path, ROOT / "runtime" / "news-service.sqlite3"):
             return
@@ -11601,6 +11755,11 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if path == "/plugins":
             self.send_asset("plugins.html", "text/html; charset=utf-8")
             return
+        if path in {"/camera-console", "/camera-console.js", "/camera-console.css"}:
+            name = "camera-console.html" if path == "/camera-console" else path[1:]
+            content_type = "text/html; charset=utf-8" if name.endswith(".html") else "text/javascript; charset=utf-8" if name.endswith(".js") else "text/css; charset=utf-8"
+            self.send_asset(name, content_type)
+            return
         if path == "/knowledge-vault":
             self.send_asset("knowledge-vault.html", "text/html; charset=utf-8")
             return
@@ -11786,6 +11945,82 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self.read_json()
+            if path == "/api/camera/credential":
+                if not self._camera_request_origin_is_trusted(require_origin=True):
+                    self.send_json({"ok": False, "message": "Camera credential changes require Ariadne's configured HTTPS origin or the local loopback UI."}, 403)
+                    return
+                action = body.get("action")
+                try:
+                    if action == "remember":
+                        if not self._camera_session_authorized():
+                            self.send_json({"ok": False, "message": "Connect to the camera before saving its password."}, 403)
+                            return
+                        from camera_capability import remember_active_password
+                        remember_active_password()
+                        self.send_json({"ok": True, "saved": True})
+                    elif action == "forget":
+                        from camera_capability import forget_camera_password
+                        forget_camera_password()
+                        self.send_json({"ok": True, "saved": False})
+                    else:
+                        self.send_json({"ok": False, "message": "Unknown camera credential action."}, 400)
+                except (OSError, RuntimeError, ValueError):
+                    self.send_json({"ok": False, "message": "Ariadne could not update the saved camera password in Windows Credential Manager."}, 503)
+                return
+            if path == "/api/camera/session":
+                if not self._camera_request_origin_is_trusted(require_origin=True):
+                    self.send_json({"ok": False, "message": "Camera access requires Ariadne's configured HTTPS origin or the local loopback UI."}, 403)
+                    return
+                from camera_capability import start as start_camera, stop as stop_camera, renew as renew_camera
+                action = body.get("action")
+                try:
+                    if action == "start":
+                        result = start_camera(body.get("password", ""), use_saved=body.get("use_saved") is True)
+                        session_cookie = self._camera_session_cookie_header(str(result.pop("session_token", "")))
+                    else:
+                        if not self._camera_session_authorized():
+                            self.send_json({"ok": False, "message": "The camera session is missing or has expired."}, 403)
+                            return
+                        if action == "stop":
+                            result = stop_camera()
+                            session_cookie = self._camera_session_cookie_header(None)
+                        elif action == "heartbeat":
+                            result = renew_camera()
+                            session_cookie = self._camera_session_cookie_header(
+                                self._camera_session_cookie() if result.get("state") == "connected" else None
+                            )
+                        elif action == "ptz_move":
+                            from camera_capability import ptz_move
+                            ptz_move(str(body.get("direction", "")))
+                            result = {"state": "connected", "detail": "Camera movement command sent."}
+                        elif action == "ptz_stop":
+                            from camera_capability import ptz_stop
+                            ptz_stop()
+                            result = {"state": "connected", "detail": "Camera movement stopped."}
+                        elif action == "home":
+                            from camera_capability import go_home
+                            go_home()
+                            result = {"state": "connected", "detail": "Camera returned to its saved home position."}
+                        elif action == "set_home":
+                            from camera_capability import set_home
+                            set_home()
+                            result = {"state": "connected", "detail": "Current position saved as home."}
+                        elif action == "audio_start":
+                            from camera_capability import start_audio
+                            result = start_audio()
+                        elif action == "audio_stop":
+                            from camera_capability import stop_audio
+                            stop_audio()
+                            result = {"state": "connected", "detail": "Camera listening stopped."}
+                        else:
+                            self.send_json({"ok": False, "message": "Unknown camera session action."}, 400)
+                            return
+                    self.send_json({"ok": True, **result}, headers={"Set-Cookie": session_cookie})
+                except (RuntimeError, ValueError) as exc:
+                    response_headers = {"Set-Cookie": self._camera_session_cookie_header(None)} if action == "start" else None
+                    self.send_json({"ok": False, "state": "error", "message": str(exc)}, 503,
+                                   headers=response_headers)
+                return
             if path in {"/api/oracle/read", "/api/oracle/cancel", "/api/oracle/stop", "/api/oracle/restart"}:
                 origin = urlsplit(self.headers.get("Origin", ""))
                 public = urlsplit(PUBLIC_ORIGIN)

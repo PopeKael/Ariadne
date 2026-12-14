@@ -52,6 +52,7 @@ struct RuntimeRequest {
     workload: Option<String>,
     min_free_bytes: Option<u64>,
     owner_pid: Option<u32>,
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +115,11 @@ struct GpuLease {
     owner_process: Option<ClientProcessHandle>,
 }
 
+struct CameraSession {
+    owner_pid: u32,
+    last_renewed_at: Instant,
+}
+
 struct ClientProcessHandle(isize);
 
 impl Drop for ClientProcessHandle {
@@ -140,6 +146,7 @@ struct State {
     reconcile_failures: u32,
     inference_leases: std::collections::HashMap<String, InferenceLease>,
     gpu_leases: std::collections::HashMap<String, GpuLease>,
+    camera_sessions: std::collections::HashMap<String, CameraSession>,
     model_last_used: std::collections::HashMap<String, Instant>,
     externally_delegated: bool,
     vault_transition_pending: bool,
@@ -162,6 +169,11 @@ impl OllamaSupervisor {
             let Ok(mut state) = state.lock() else { continue };
             prune_expired_leases(&mut state);
             prune_dead_gpu_leases(&mut state);
+            state.camera_sessions.retain(|session_id, session| {
+                let active = session.last_renewed_at.elapsed() < Duration::from_secs(45);
+                if !active { log_line(&format!("Expired abandoned camera capability session '{session_id}' (owner process {}).", session.owner_pid)); }
+                active
+            });
             if state.externally_delegated { continue; }
             let Some((endpoint, store, models)) = state.desired.clone() else { continue };
             let healthy = state.runtime.as_mut().is_some_and(|runtime| {
@@ -278,6 +290,36 @@ impl OllamaSupervisor {
             RuntimeResponse { v: 1, ok: true, state: "released".into(), detail: "Inference lease released.".into(), pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None }
         } else {
             RuntimeResponse::error("Unknown or already released inference lease.")
+        }
+    }
+
+    fn camera_session(&self, kind: &str, session_id: &str, owner_pid: Option<u32>) -> RuntimeResponse {
+        if session_id.len() != 32 || !session_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return RuntimeResponse::error("Camera session identifier is invalid.");
+        }
+        let Ok(mut state) = self.state.lock() else { return RuntimeResponse::error("Ollama supervisor state is unavailable.") };
+        match kind {
+            "register_camera_session" => {
+                let Some(owner_pid) = owner_pid.filter(|pid| *pid > 0) else {
+                    return RuntimeResponse::error("Camera session registration requires its Ariadne process ID.");
+                };
+                state.camera_sessions.insert(session_id.to_owned(), CameraSession { owner_pid, last_renewed_at: Instant::now() });
+                log_line(&format!("Registered camera capability session '{session_id}' for Ariadne process {owner_pid}; no model or GPU lease was requested."));
+                RuntimeResponse { v: 1, ok: true, state: "registered".into(), detail: "Camera session registered with Rust Host.".into(), pid: Some(owner_pid), version: None, models: Vec::new(), lease_id: Some(session_id.into()), residency: None }
+            }
+            "renew_camera_session" => match state.camera_sessions.get_mut(session_id) {
+                Some(session) => {
+                    session.last_renewed_at = Instant::now();
+                    RuntimeResponse { v: 1, ok: true, state: "active".into(), detail: "Camera session is active.".into(), pid: Some(session.owner_pid), version: None, models: Vec::new(), lease_id: Some(session_id.into()), residency: None }
+                }
+                None => RuntimeResponse::error("Camera session is unknown or expired."),
+            },
+            "release_camera_session" => {
+                let removed = state.camera_sessions.remove(session_id).is_some();
+                if removed { log_line(&format!("Released camera capability session '{session_id}'.")); }
+                RuntimeResponse { v: 1, ok: true, state: if removed { "released" } else { "already_released" }.into(), detail: "Camera session released.".into(), pid: None, version: None, models: Vec::new(), lease_id: Some(session_id.into()), residency: None }
+            }
+            _ => RuntimeResponse::error("Unsupported camera session operation."),
         }
     }
 
@@ -802,6 +844,9 @@ fn serve_one(supervisor: &OllamaSupervisor) -> Result<(), String> {
             ),
             Ok(request) if request.v == 1 && request.kind == "release_gpu_lease" => supervisor.release_gpu_lease(
                 request.lease_id.as_deref().unwrap_or_default(),
+            ),
+            Ok(request) if request.v == 1 && matches!(request.kind.as_str(), "register_camera_session" | "renew_camera_session" | "release_camera_session") => supervisor.camera_session(
+                &request.kind, request.session_id.as_deref().unwrap_or_default(), request.owner_pid,
             ),
             Ok(request) if request.v == 1 && request.kind == "update_vault_gpu_lease_model" => supervisor.update_vault_gpu_lease_model(
                 request.lease_id.as_deref().unwrap_or_default(), request.model.unwrap_or_default(), request.owner_pid,

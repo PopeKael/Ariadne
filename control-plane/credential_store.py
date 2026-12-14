@@ -20,6 +20,7 @@ _TARGETS = {
     "ARIADNE_DISCORD_AI_NOISE": "Ariadne/NewsService/Discord/AINoise",
     "ARIADNE_NEWS_ADMIN": "Ariadne/NewsService/AdminPasswordVerifier",
     "ARIADNE_NEWS_N8N_SYNC_TOKEN": "Ariadne/NewsService/N8nSyncToken",
+    "ARIADNE_CAMERA_TAPO_RTSP_PASSWORD": "Ariadne/Camera/TapoC220/RTSP_PASSWORD",
 }
 
 
@@ -92,10 +93,11 @@ def credential_exists(reference: str) -> bool:
     return True
 
 
-def save_credential(reference: str, secret: str) -> None:
-    value = secret.strip()
+def save_credential(reference: str, secret: str, *, strip_whitespace: bool = True,
+                    username: str = "Ariadne") -> None:
+    value = secret.strip() if strip_whitespace else secret
     if not value:
-        raise ValueError("Enter an API key.")
+        raise ValueError("Enter a non-empty credential.")
     if os.name != "nt":
         raise OSError("Secure API-key storage is available only on Windows.")
     encoded = value.encode("utf-8")
@@ -105,7 +107,7 @@ def save_credential(reference: str, secret: str) -> None:
         Comment=f"Ariadne secured runtime credential: {reference}", LastWritten=wintypes.FILETIME(0, 0),
         CredentialBlobSize=len(encoded), CredentialBlob=ctypes.cast(blob, ctypes.POINTER(ctypes.c_ubyte)),
         Persist=_CRED_PERSIST_LOCAL_MACHINE, AttributeCount=0, Attributes=None,
-        TargetAlias=None, UserName="Ariadne",
+        TargetAlias=None, UserName=username,
     )
     advapi = ctypes.WinDLL("Advapi32", use_last_error=True)
     write = advapi.CredWriteW

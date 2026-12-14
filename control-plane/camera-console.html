@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Camera Console · Ariadne</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/page-shell.css">
+  <link rel="stylesheet" href="/camera-console.css">
+</head>
+<body class="ariadne-page camera-page">
+  <main class="camera-shell">
+    <header class="camera-heading">
+      <a class="camera-back" href="/plugins">← Tools</a>
+      <span class="eyebrow">LOCAL DEVICE · LIVE VIDEO</span>
+      <h1>Camera Console</h1>
+      <p>TP-Link Tapo C220 · High resolution · Audio off by default</p>
+    </header>
+    <section class="camera-panel" aria-label="Camera console">
+      <div class="camera-topline"><span id="camera-indicator" class="camera-dot"></span><span id="camera-status" role="status" aria-live="polite">Disconnected</span><span class="camera-resolution">Live view · No recording</span></div>
+      <div class="camera-console-layout">
+        <div id="camera-viewport" class="camera-viewport">
+          <img id="camera-feed" alt="Live Tapo camera video" hidden>
+          <div id="camera-placeholder" class="camera-placeholder">
+            <svg class="camera-sigil" viewBox="0 0 360 360" aria-hidden="true" focusable="false">
+              <circle class="sigil-ring sigil-outer" cx="180" cy="180" r="158"/><circle class="sigil-ring" cx="180" cy="180" r="142"/><circle class="sigil-ring sigil-dash" cx="180" cy="180" r="124"/><circle class="sigil-ring" cx="180" cy="180" r="104"/>
+              <path class="sigil-lines" d="M180 22v30M180 308v30M22 180h30M308 180h30M68 68l22 22M270 270l22 22M292 68l-22 22M90 270l-22-22"/><path class="sigil-star" d="M180 68l14 86 64 26-64 26-14 86-14-86-64-26 64-26z"/><path class="sigil-eye" d="M103 180c20-29 47-44 77-44s57 15 77 44c-20 29-47 44-77 44s-57-15-77-44z"/><circle class="sigil-iris" cx="180" cy="180" r="23"/><circle class="sigil-pupil" cx="180" cy="180" r="7"/><path class="sigil-mark" d="M180 31l8 15-8 15-8-15zM180 299l8 15-8 15-8-15zM31 180l15-8 15 8-15 8zM299 180l15-8 15 8-15 8z"/><path class="sigil-glyph" d="M180 91v16m-8-8h16M180 253v16m-8-8h16M91 180h16m-8-8v16M253 180h16m-8-8v16M117 117l12 12m-6-18v12h12M243 243l-12-12m6 18v-12h-12M243 117l-12 12m18-6h-12v12M117 243l12-12m-18 6h12v-12"/>
+            </svg>
+            <strong id="camera-placeholder-title">The signal awaits</strong>
+            <span id="camera-placeholder-detail">Enter the camera password to open the local view.</span>
+          </div>
+        </div>
+        <aside class="camera-side-controls" aria-label="Camera controls">
+          <div class="camera-controls" role="group" aria-labelledby="camera-password-label">
+            <label id="camera-password-label" for="camera-access-key">Camera password</label>
+            <div class="camera-input-row"><input id="camera-access-key" type="password" autocomplete="off" autocapitalize="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" spellcheck="false" aria-describedby="camera-privacy"><button id="camera-connect-button" type="button">Connect</button><button id="camera-stop-button" type="button" class="secondary" disabled>Disconnect</button></div>
+            <p id="camera-privacy">Enter the password for a new session, or choose Connect with the saved password. The password is never placed in browser storage. Privacy Mode remains camera-controlled.</p>
+            <div class="camera-credential-actions"><button id="camera-remember-password" type="button" disabled>Remember on this PC</button><button id="camera-forget-password" type="button" class="secondary" hidden>Forget saved password</button></div>
+            <p id="camera-credential-status" role="status" aria-live="polite">Checking saved camera password…</p>
+          </div>
+          <div class="camera-control-group">
+            <div class="camera-control-heading"><strong>Position</strong><span id="ptz-status">Available after connection check</span></div>
+            <div class="camera-dpad" role="group" aria-label="Manual pan and tilt">
+              <span></span><button type="button" data-direction="up" aria-label="Tilt up" disabled>▲</button><span></span>
+              <button type="button" data-direction="left" aria-label="Pan left" disabled>◀</button><button id="ptz-stop" type="button" aria-label="Stop movement" disabled>■</button><button type="button" data-direction="right" aria-label="Pan right" disabled>▶</button>
+              <span></span><button type="button" data-direction="down" aria-label="Tilt down" disabled>▼</button><span></span>
+            </div>
+            <div class="camera-button-row"><button id="camera-home" type="button" disabled>Go Home</button><button id="camera-set-home" type="button" disabled>Set Home Here</button></div>
+          </div>
+          <div class="camera-control-group camera-tools">
+            <div class="camera-control-heading"><strong>Tools</strong><span id="snapshot-status">Snapshots are on-demand</span></div>
+            <div class="camera-button-row"><button id="camera-snapshot" type="button" disabled>Take Snapshot</button><button id="camera-fullscreen" type="button" disabled>Full Screen</button></div>
+            <div class="camera-button-row"><button id="camera-listen" type="button" disabled aria-pressed="false">Enable Listening</button><button id="camera-talk" type="button" disabled title="ONVIF Profile S does not provide speaker transmission; go2rtc's Tapo path needs a separate Tapo account credential.">Push to Talk · unavailable</button></div>
+            <audio id="camera-audio" controls muted hidden></audio>
+            <div class="camera-audio-controls"><label for="camera-volume">Volume</label><input id="camera-volume" type="range" min="0" max="1" step="0.05" value="0.5" disabled><button id="camera-mute" type="button" disabled>Unmute</button></div>
+            <p id="audio-status">Audio is off. Listening starts only when enabled. Speaker transmission is not available.</p>
+          </div>
+        </aside>
+      </div>
+      <div id="snapshot-preview" class="snapshot-preview" hidden role="dialog" aria-modal="true" aria-labelledby="snapshot-title">
+        <div class="snapshot-card"><div class="snapshot-title-row"><strong id="snapshot-title">Camera snapshot</strong><button id="snapshot-close" type="button" aria-label="Close snapshot">×</button></div><img id="snapshot-image" alt="On-demand camera snapshot"><a id="snapshot-save" download="ariadne-camera-snapshot.jpg">Save image</a><p>Not archived by Ariadne. Saving happens only when you select Save image.</p></div>
+      </div>
+    </section>
+    <footer class="camera-footer">Ariadne Host session tracked · no inference · no Vault access · no cloud requests</footer>
+  </main>
+  <script src="/camera-console.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "manifest_version": "0.1",
+  "plugin_id": "camera-console",
+  "name": "Camera Console",
+  "version": "0.2.0",
+  "description": "View and manually position the local Tapo camera, capture an on-demand snapshot, and explicitly enable audio listening.",
+  "author": "Ariadne Core",
+  "plugin_type": "capability",
+  "capabilities": ["camera.live_video", "camera.ptz", "camera.snapshot", "camera.audio.listen"],
+  "entry_point": "Ariadne camera capability service",
+  "ui": {"available": true, "route": "/camera-console", "label": "Open Camera Console"},
+  "settings": {"available": false, "route": null},
+  "permissions": ["network.request", "rust-host.session"],
+  "dependencies": ["FFmpeg and FFprobe available on the Ariadne host", "libmp3lame FFmpeg encoder for listening", "TP-Link Tapo C220 RTSP and ONVIF services"],
+  "hardware_requirements": {},
+  "resource_requirements": {"execution": "One FFmpeg process for video; an additional FFprobe call and FFmpeg process only while listening", "storage": "No recording or persistent image storage"},
+  "startup": "on_demand",
+  "enabled": true,
+  "health": {"state": "healthy", "detail": "Camera access is on-demand; PTZ, home and audio availability are checked against the active device session."},
+  "activity": {"supported": false, "transport": "ariadne-core"}
+}
