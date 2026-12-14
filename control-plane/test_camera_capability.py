@@ -188,6 +188,18 @@ class CameraCapabilityTests(unittest.TestCase):
         self.assertIn('remember_active_password()', server)
         self.assertIn('get_credential(CAMERA_PASSWORD_REFERENCE, allow_environment=False)', Path(__file__).with_name("camera_capability.py").read_text(encoding="utf-8"))
 
+    def test_camera_console_layout_bounds_display_and_separates_control_groups(self):
+        html = Path(__file__).with_name("camera-console.html").read_text(encoding="utf-8")
+        css = Path(__file__).with_name("camera-console.css").read_text(encoding="utf-8")
+        self.assertIn('class="camera-connection-actions"', html)
+        self.assertIn('class="camera-control-group camera-position"', html)
+        self.assertIn('class="camera-control-group camera-tools"', html)
+        self.assertIn('class="camera-control-group camera-audio"', html)
+        self.assertIn('grid-template-areas:"display controls"', css)
+        self.assertIn('grid-template-areas:"display" "controls"', css)
+        self.assertIn('.camera-viewport{align-self:start;height:auto;max-height:76vh}', css)
+        self.assertIn('.camera-placeholder{grid-area:1/1;', css)
+
     def test_controls_start_disabled_and_audio_requires_explicit_activation(self):
         html = Path(__file__).with_name("camera-console.html").read_text(encoding="utf-8")
         script = Path(__file__).with_name("camera-console.js").read_text(encoding="utf-8")
@@ -356,6 +368,18 @@ class CameraCapabilityTests(unittest.TestCase):
                     camera.CAMERA_PASSWORD_REFERENCE, "fixture-camera-password",
                     strip_whitespace=False, username=camera.CAMERA_ACCOUNT,
                 )
+
+            with patch.object(credential_store, "delete_credential") as delete:
+                connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=4)
+                connection.request("POST", "/api/camera/credential", b'{"action":"forget"}', {
+                    **headers, "Content-Type": "application/json",
+                })
+                response = connection.getresponse()
+                forget_body = response.read()
+                connection.close()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(__import__("json").loads(forget_body), {"ok": True, "saved": False})
+                delete.assert_called_once_with(camera.CAMERA_PASSWORD_REFERENCE)
 
             with camera._FRAME_CONDITION:
                 camera._STATE = "connected"

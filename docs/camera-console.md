@@ -149,14 +149,32 @@ Opera after the full Windows restart on 14 December 2026. The page reported
 video connected, audio off and no recording; the optional ONVIF `GetProfiles`
 probe showed HTTP 401. That optional failure does not prevent streaming.
 
-Live checks still required: successful ONVIF authorization with the local camera
-account; directional movement and release stop; home support and behavior;
-snapshot preview/save; actual audio codec and playback/mute; privacy-mode
-handling; unavailable-camera behavior; repeated browser close/reopen; and
-resource counts after each cycle. Push to talk remains intentionally disabled.
-The new Remember, reopen-and-connect-with-saved-password, typed replacement and
-Forget workflow still needs live acceptance. Changes remain local and
-uncommitted until that acceptance.
+Warren has since confirmed that manual password entry, **Remember on this PC**,
+reopening with **Connect (saved)**, saved-password reconnect and Forget are
+working in his live environment. The optional ONVIF profile probe still returns
+HTTP 401; that does not affect video. Layout changes below do not alter the
+credential or session code.
+
+### Outstanding live device acceptance
+
+The live console continues to report `ONVIF GetProfiles failed (HTTP 401)`.
+Video playback is confirmed independently and remains available; the ONVIF
+authorization issue is unresolved. Position/home controls must remain disabled
+unless a later authenticated capability check advertises them. Do not treat the
+401 as a video-stream failure or change camera configuration to clear it.
+
+Separate physical-device acceptance is still outstanding for directional
+movement and release stop, home behavior, snapshot preview/save, supported audio
+codec and playback/mute, camera-unavailable handling, and Privacy Mode behavior.
+Audio listening remains off until explicitly enabled; Push to Talk remains
+intentionally unavailable. Repeated session cleanup has automated coverage and
+basic live connect/disconnect validation, but deployed process/resource counts
+after repeated browser close/reopen cycles have not been measured on the device.
+The live Forget action was not exercised during layout validation to preserve
+the saved credential; its endpoint is covered by a test with deletion mocked.
+
+Warren accepted the layout following live inspection. The accepted changes are
+ready for GitHub synchronization.
 
 ## 14 December 2026 regression diagnosis
 
@@ -177,6 +195,37 @@ That means the retained logs do not contain the failed request/response, so no
 specific rejection from the Host can be claimed from this evidence alone. A
 full Windows restart later that day started a new Host from the canonical
 release path and a new Core after the edited Python modules. Startup and v1 Host
-IPC readiness succeeded. No camera registration request is present in the new
-Host log yet; a live retry is still needed to confirm registration and playback
-end-to-end.
+IPC readiness succeeded. Warren subsequently confirmed a successful live feed,
+resolving the earlier pending playback check.
+
+## 14 December 2026 layout refinement
+
+The original two-column grid did not fully constrain the display item's
+intrinsic width and stretched the 16:9 viewport to the full height of the taller
+controls column. In Warren's desktop screenshot the display edge encroached on
+the right control panel; the disconnected artwork shared that oversized frame.
+The corrected layout gives the display and controls named grid areas, bounds
+both columns and their children with `min-width: 0` and `max-width: 100%`, and
+keeps the viewport aligned to the top at its own aspect ratio. The image and
+placeholder occupy the same clipped display cell. At 1050 CSS pixels and below,
+the display sits above the controls; the control groups then use two columns,
+collapsing to one column on narrow phones.
+
+Connection entry and its two actions now have separate rows. Connection,
+position, snapshot and audio controls each have distinct grouped panels. Status
+text wraps within its group instead of stretching other columns. The masked
+credential field, JavaScript selectors, camera transport and backend were not
+changed for this layout refinement.
+
+Internal-browser validation used an 1800 x 1000 desktop viewport, 775 x 855
+narrow viewport and 390 x 844 phone-width viewport. Desktop measurements showed
+the display at 1078 x 606 and the 320-pixel controls column starting 16 pixels
+after it; no overlap or horizontal overflow was present. The disconnected
+placeholder remained clipped within the display. At phone width the 321 x 210
+display reflowed above the controls without overlap or horizontal overflow.
+Using the already-saved credential, the internal page connected and reported a
+visible 1280 x 720 feed; Disconnect returned to the placeholder, removed the
+feed URL and disabled session controls. Audio remained off. The live Forget
+button was not used because it would remove Warren's actual saved credential;
+the route is covered by a mocked test that does not delete it. These checks used
+the internal browser, not Opera's desktop window.

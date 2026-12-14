@@ -33,12 +33,13 @@
         <aside class="camera-side-controls" aria-label="Camera controls">
           <div class="camera-controls" role="group" aria-labelledby="camera-password-label">
             <label id="camera-password-label" for="camera-access-key">Camera password</label>
-            <div class="camera-input-row"><input id="camera-access-key" type="password" autocomplete="off" autocapitalize="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" spellcheck="false" aria-describedby="camera-privacy"><button id="camera-connect-button" type="button">Connect</button><button id="camera-stop-button" type="button" class="secondary" disabled>Disconnect</button></div>
+            <div class="camera-input-row"><input id="camera-access-key" type="password" autocomplete="off" autocapitalize="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" spellcheck="false" aria-describedby="camera-privacy"></div>
+            <div class="camera-connection-actions"><button id="camera-connect-button" type="button">Connect</button><button id="camera-stop-button" type="button" class="secondary" disabled>Disconnect</button></div>
             <p id="camera-privacy">Enter the password for a new session, or choose Connect with the saved password. The password is never placed in browser storage. Privacy Mode remains camera-controlled.</p>
             <div class="camera-credential-actions"><button id="camera-remember-password" type="button" disabled>Remember on this PC</button><button id="camera-forget-password" type="button" class="secondary" hidden>Forget saved password</button></div>
             <p id="camera-credential-status" role="status" aria-live="polite">Checking saved camera password…</p>
           </div>
-          <div class="camera-control-group">
+          <div class="camera-control-group camera-position">
             <div class="camera-control-heading"><strong>Position</strong><span id="ptz-status">Available after connection check</span></div>
             <div class="camera-dpad" role="group" aria-label="Manual pan and tilt">
               <span></span><button type="button" data-direction="up" aria-label="Tilt up" disabled>▲</button><span></span>
@@ -48,8 +49,11 @@
             <div class="camera-button-row"><button id="camera-home" type="button" disabled>Go Home</button><button id="camera-set-home" type="button" disabled>Set Home Here</button></div>
           </div>
           <div class="camera-control-group camera-tools">
-            <div class="camera-control-heading"><strong>Tools</strong><span id="snapshot-status">Snapshots are on-demand</span></div>
+            <div class="camera-control-heading"><strong>Snapshot</strong><span id="snapshot-status">On-demand only</span></div>
             <div class="camera-button-row"><button id="camera-snapshot" type="button" disabled>Take Snapshot</button><button id="camera-fullscreen" type="button" disabled>Full Screen</button></div>
+          </div>
+          <div class="camera-control-group camera-audio">
+            <div class="camera-control-heading"><strong>Audio</strong><span>Off until enabled</span></div>
             <div class="camera-button-row"><button id="camera-listen" type="button" disabled aria-pressed="false">Enable Listening</button><button id="camera-talk" type="button" disabled title="ONVIF Profile S does not provide speaker transmission; go2rtc's Tapo path needs a separate Tapo account credential.">Push to Talk · unavailable</button></div>
             <audio id="camera-audio" controls muted hidden></audio>
             <div class="camera-audio-controls"><label for="camera-volume">Volume</label><input id="camera-volume" type="range" min="0" max="1" step="0.05" value="0.5" disabled><button id="camera-mute" type="button" disabled>Unmute</button></div>

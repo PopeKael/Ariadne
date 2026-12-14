@@ -17,3 +17,51 @@
 @media(max-width:900px){.camera-console-layout{grid-template-columns:minmax(0,1fr) 260px;gap:8px}.camera-panel{padding:9px}.camera-dpad{grid-template-columns:repeat(3,38px);grid-template-rows:repeat(3,34px)}}
 @media(max-width:680px){.camera-shell{width:min(100% - 20px,1440px);padding-top:12px}.camera-console-layout{grid-template-columns:1fr}.camera-viewport{min-height:210px;aspect-ratio:16/10}.camera-side-controls{display:grid;grid-template-columns:1fr 1fr;align-items:start}.camera-controls{grid-column:1/-1}.camera-sigil{width:min(58vw,220px)}}
 @media(max-width:420px){.camera-side-controls{grid-template-columns:1fr}.camera-controls{grid-column:auto}.camera-input-row{grid-template-columns:1fr 1fr}.camera-input-row input{grid-column:1/-1}.camera-resolution{font-size:9px}.camera-panel{padding:7px}}
+
+/* Keep the display and controls inside their assigned columns at every scale. */
+.camera-page,.camera-page *,.camera-page *::before,.camera-page *::after{box-sizing:border-box}
+.camera-panel,.camera-console-layout,.camera-viewport,.camera-side-controls{min-width:0;max-width:100%}
+.camera-console-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(280px,320px);grid-template-areas:"display controls";gap:16px;width:100%;margin-top:10px;align-items:stretch}
+.camera-viewport{grid-area:display;width:100%;min-height:0;aspect-ratio:16/9}
+.camera-viewport>img{grid-area:1/1;width:100%;height:100%;min-width:0;min-height:0;max-height:none;object-fit:contain}
+.camera-placeholder{grid-area:1/1;width:100%;height:100%;min-width:0;min-height:0;overflow:hidden;padding:clamp(14px,2vw,24px)}
+.camera-sigil{width:clamp(132px,18vw,250px);max-width:58%;max-height:55%;flex:0 1 auto}
+#camera-placeholder-detail{max-width:min(100%,440px);overflow-wrap:anywhere}
+.camera-side-controls{grid-area:controls;display:flex;flex-direction:column;gap:10px;width:100%;max-width:320px}
+.camera-controls,.camera-control-group{min-width:0;padding:12px;border:1px solid rgba(58,98,112,.55);border-radius:10px;background:rgba(10,30,39,.72)}
+.camera-controls{background:rgba(9,25,34,.84)}
+.camera-input-row{display:block;width:100%;min-width:0}
+.camera-input-row input{display:block;width:100%;min-width:0;height:40px;padding:8px 10px}
+.camera-connection-actions,.camera-credential-actions,.camera-button-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%;min-width:0;margin-top:8px}
+.camera-credential-actions{margin-top:8px}
+.camera-side-controls button{width:100%;min-width:0;min-height:36px;line-height:1.25;white-space:normal;overflow-wrap:anywhere}
+.camera-control-heading{align-items:flex-start;min-width:0}
+.camera-control-heading span{min-width:0;overflow-wrap:anywhere}
+.camera-position .camera-dpad{margin-block:8px 10px}
+.camera-audio-controls{min-width:0}
+.camera-audio-controls label{white-space:nowrap}
+.camera-audio-controls input{min-width:0}
+.camera-controls p,.camera-tools p,.camera-audio p{overflow-wrap:anywhere}
+.camera-credential-actions [hidden]{display:none!important}
+.camera-page{color:#e6eff0;font:14px/1.45 Inter,"Segoe UI",system-ui,sans-serif}
+.camera-heading h1{color:#eef6f7;line-height:1.15;letter-spacing:.2px}
+.camera-heading .eyebrow{color:#69d5d2;font-size:10px;font-weight:800;letter-spacing:1.8px}
+.camera-side-controls button{font:inherit;font-size:12px;font-weight:650}
+.camera-viewport{align-self:start;height:auto;max-height:76vh}
+@media(max-width:1050px){
+  .camera-console-layout{grid-template-columns:minmax(0,1fr);grid-template-areas:"display" "controls";gap:12px}
+  .camera-side-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));max-width:none;align-items:start}
+  .camera-controls{grid-column:1/-1}
+  .camera-sigil{width:clamp(132px,22vw,240px)}
+}
+@media(max-width:620px){
+  .camera-shell{width:min(100% - 20px,1440px);padding-top:12px}
+  .camera-panel{padding:8px}
+  .camera-console-layout{gap:10px}
+  .camera-viewport{min-height:210px;aspect-ratio:16/10}
+  .camera-side-controls{grid-template-columns:minmax(0,1fr)}
+  .camera-controls{grid-column:auto}
+  .camera-sigil{width:clamp(120px,38vw,190px)}
+  .camera-topline{flex-wrap:wrap}
+  .camera-resolution{font-size:9px}
+}
