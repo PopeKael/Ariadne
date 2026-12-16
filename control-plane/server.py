@@ -12391,6 +12391,14 @@ class AriadneHandler(BaseHTTPRequestHandler):
                     "avatar": avatar_configuration_payload(selected_directory, avatar.get("state_assets")),
                 })
                 return
+            if path == "/api/configuration/avatar/workbench/start":
+                if not self._camera_request_origin_is_trusted(require_origin=True):
+                    self.send_json({"ok": False, "message": "Trusted Ariadne origin required."}, 403)
+                    return
+                from avatar_workbench import start as start_avatar_workbench
+                result = start_avatar_workbench()
+                self.send_json(result, 200 if result["ok"] else 503)
+                return
             if path == "/api/configuration/avatar/open-folder":
                 self.send_json(open_avatar_folder(), 200)
                 return

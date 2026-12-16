@@ -84,3 +84,21 @@ async function testAll() { if (testing) { stopRequested = true; return; } if (!c
 document.querySelector("#validate-assets").addEventListener("click", validateAssets); document.querySelector("#save-avatar").addEventListener("click", save); document.querySelector("#open-folder").addEventListener("click", openFolder); document.querySelector("#return-idle").addEventListener("click", () => previewState("idle")); document.querySelector("#test-all-states").addEventListener("click", testAll); document.querySelector("#use-default-pack").addEventListener("click", () => { document.querySelector("#avatar-asset-directory").value = currentAvatar?.default_asset_directory || ""; dirty = true; validateAssets(); }); document.querySelector("#avatar-enabled").addEventListener("change", () => { dirty = true; currentAvatar.enabled = document.querySelector("#avatar-enabled").checked; setTestingControls(); }); document.querySelector("#avatar-asset-directory").addEventListener("input", () => { dirty = true; });
 window.addEventListener("beforeunload", event => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
 load();
+
+document.querySelector("#start-workbench").addEventListener("click", async () => {
+  const status = document.querySelector("#workbench-status");
+  const button = document.querySelector("#start-workbench");
+  button.disabled = true;
+  status.textContent = "Starting the local Workbench…";
+  try {
+    const result = await avatarJson("/api/configuration/avatar/workbench/start", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"
+    });
+    status.textContent = result.message;
+    window.location.assign(result.url + "#production-tools");
+  } catch (error) {
+    status.textContent = "Workbench unavailable: " + error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
