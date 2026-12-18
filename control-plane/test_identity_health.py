@@ -84,6 +84,9 @@ class IdentityKernelLoaderTests(unittest.TestCase):
                 with patch.object(server, "MCP_MODULE_PATH", source_system / "ariadne_mcp.py"), \
                      patch.object(server, "VAULT_SYSTEM", vault_system):
                     loaded = server._home_mcp()
+                    # Home health and new article chats reuse the cached module.
+                    self.assertIs(server._home_mcp(), loaded)
+                    self.assertEqual(server.home_identity_kernel_metadata()["version"], "1.1.0")
                     lease = sys.modules["ariadne_embeddings"].host_inference_lease("model", "endpoint")
                 self.assertEqual(loaded.identity_system_prefix()[1]["version"], "1.1.0")
                 self.assertEqual(lease, ("app", "model", "endpoint"))

@@ -111,7 +111,7 @@ class HomeNewsSnapshotIntegrationTests(unittest.TestCase):
         self.assertIn('article_context: item.article_id ? "news"', source)
         self.assertIn("cached articles", source)
         self.assertNotIn("Signal Service is the authoritative Home feed", source)
-        home_load = source.split("async function loadHome(", 1)[1].split("\nfunction sessionLost", 1)[0]
+        home_load = source.split("async function refreshHome(", 1)[1].split("\nfunction sessionLost", 1)[0]
         self.assertIn("void loadNewsSnapshot();", home_load)
         self.assertIn('const data = await getJson("/api/home/activity")', home_load)
         self.assertIn("loadHome({refreshNews: true})", source)
@@ -137,7 +137,7 @@ class HomeNewsSnapshotIntegrationTests(unittest.TestCase):
         self.assertIn("TLDR · Loading cached article from Hera…", source)
         self.assertIn("TLDR · Hera cache", source)
         self.assertIn("cache_retrieval_ms", source)
-        snapshot_loader = source.split("async function loadNewsSnapshot", 1)[1].split("async function loadHome", 1)[0]
+        snapshot_loader = source.split("async function loadNewsSnapshot", 1)[1].split("function loadHome", 1)[0]
         self.assertIn('getJson("/api/news/briefing-snapshot")', snapshot_loader)
         self.assertNotIn("8791", source)
 
@@ -220,6 +220,11 @@ class HomeNewsSnapshotIntegrationTests(unittest.TestCase):
                     status, started = post("/api/session/start", {})
                     self.assertEqual(status, 200)
                     session_id = started["session_id"]
+                    status, new_chat = post("/api/home/chat/new", {
+                        "session_id": session_id, "chat_id": started["chat_id"],
+                    })
+                    self.assertEqual(status, 200)
+                    started["chat_id"] = new_chat["chat"]["chat_id"]
                     status, attached = post("/api/home/news/article-context", {
                         "session_id": session_id, "article_id": article_id, "action": "tldr_opened",
                     })
@@ -250,7 +255,7 @@ class HomeNewsSnapshotIntegrationTests(unittest.TestCase):
                     self.assertTrue(retried["seen"])
                     self.assertEqual(server.NEWS_RECOMMENDATIONS.profile()["rated_articles"], 0)
                     self.assertTrue(interaction_done.wait(1.0))
-                    self.assertCountEqual(api_log, [(article_id, "interactions"), (article_id, "")])
+                self.assertCountEqual(api_log, [(article_id, "interactions"), (article_id, "")])
                 signal_client.briefing.assert_not_called()
                 self.assertTrue(context_file.is_file())
                 self.assertIn("Ariadne inference boundary", context_file.read_text(encoding="utf-8"))

@@ -44,3 +44,17 @@ visible. Opening a completed Vault result must not load a model.
 Rollback by reverting the Phase 2 commit and restarting Ariadne. No host binary,
 network configuration or persistent job format changes are required. Phase 3
 progress estimation and companion arbitration remain outside this phase.
+
+## Production regression correction
+
+The Phase 2 cache-copy edit accidentally changed `_home_mcp()` to convert a
+cached Python module to a dictionary. Repeated calls raised `TypeError`,
+interrupting Home health and new-chat creation for article launches. The
+module is now returned unchanged. The status response still returns a shallow
+copy of its own cached dictionary.
+
+Regression checks cover repeated module access, new-chat creation followed by
+cached article attachment, and the operational projection. After the full
+restart, verify Home health, Discovery TLDR and Think with Ariadne, including
+the article query in the new chat. The separate timing investigation is in
+[Vault embedding timing](vault-embedding-timing-2026-12-18.md).

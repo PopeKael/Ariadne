@@ -8075,7 +8075,7 @@ def _home_mcp():
     sys.path[:0] = [source_system, vault_system]
     cached = sys.modules.get(module_name)
     if cached is not None:
-        return dict(cached)
+        return cached
     spec = importlib.util.spec_from_file_location(module_name, module_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Active Vault MCP module is unavailable: {module_path}")
@@ -11195,7 +11195,7 @@ def status_payload() -> dict[str, object]:
             STATUS_REFRESH_IN_FLIGHT = True
             threading.Thread(target=_refresh_status_cache, name="ariadne-status-refresh", daemon=True).start()
     if cached is not None:
-        return cached
+        return dict(cached)
     return {**_status_skeleton(), "vault": {"available": False, "activity": None}}
 
 

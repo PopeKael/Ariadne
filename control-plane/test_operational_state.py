@@ -50,7 +50,8 @@ class OperationalProjectionTests(unittest.TestCase):
              patch.object(server, "OPERATIONAL_REFRESHING", True), \
              patch.object(server, "vault_session_status", side_effect=AssertionError("vault scan")), \
              patch.object(server, "ollama_catalog", side_effect=AssertionError("model read")):
-            self.assertIs(server.status_payload(), cached)
+            self.assertEqual(server.status_payload(), cached)
+            self.assertIsNot(server.status_payload(), cached)
             result = server.operational_state_payload(cached)
         self.assertEqual(result["version"], 1)
 
