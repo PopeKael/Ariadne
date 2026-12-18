@@ -532,6 +532,7 @@ VAULT_ACTION_TIMEOUT_SECONDS = {
 }
 MAX_JOB_OUTPUT_CHARS = 12_000
 SESSION_LOCK = threading.RLock()
+VAULT_START_LOCK = threading.RLock()
 READER_LOCK = threading.Lock()
 SESSIONS: dict[str, dict[str, object]] = {}
 JOBS: dict[str, dict[str, object]] = {}
@@ -5673,8 +5674,9 @@ def _close_session_locked(session_id: str) -> bool:
         _terminate_process(job.get("process"))
         presenter = job.get("activity_presenter")
         with SESSION_LOCK:
-            job["state"] = "cancelled"
-            job["message"] = "Cancelled when the Ariadne page closed."
+            if job.get("state") in {"running", "releasing"}:
+                job["state"] = "cancelled"
+                job["message"] = "Cancelled when the Ariadne page closed."
         gpu_release = _release_vault_ingestion_gpu(job)
         if gpu_release:
             job["gpu_state"] = gpu_release
@@ -5931,7 +5933,7 @@ def _release_vault_ingestion_gpu(job: dict[str, object]) -> dict[str, object] | 
     if not verified:
         detail = f"Batch arbitration is released, but {model} residency could not be verified. Check local Ollama status before the next batch."
     elif resident:
-        detail = f"{model} remains resident until the Rust-host residency governor releases it. Closing this page unloads it immediately."
+        detail = f"{model} remains subject to the Rust Host residency governor."
     else:
         detail = f"{model} is no longer resident; it will be verified and loaded before the next batch."
     return {"state": "cooldown", "model": model, "resident": resident, "verified": verified,
@@ -6068,6 +6070,41 @@ def _change_vault_model_stage(session_id: str, job_id: str, stage: str) -> dict[
             raise RuntimeError(f"Vault model handoff failed and {old_model} was restored: {exc}") from exc
 
 
+def _release_vault_workspace_leases(session_id: object) -> None:
+    """End exclusive batch ownership. Rust Host decides subsequent residency."""
+    global GPU_OWNER, GPU_VAULT_RESERVATION
+    with HOME_MODEL_LIFECYCLE_LOCK:
+        with SESSION_LOCK:
+            session = SESSIONS.get(session_id)
+            if not session or not session.get("host_gpu_lease_id"):
+                return
+            model_lease = session.pop("host_model_lease_id", None)
+            gpu_lease = session.pop("host_gpu_lease_id", None)
+            reservation = session.pop("gpu_reservation_id", None)
+            model = session.get("gpu_active_model")
+            protected = session.pop("ingestion_model_protected", False)
+        try:
+            if model_lease:
+                host_release_model_lease(str(model_lease), OLLAMA_URL)
+        finally:
+            try:
+                if gpu_lease:
+                    host_release_gpu_lease(str(gpu_lease), OLLAMA_URL)
+            finally:
+                if protected and model:
+                    with MODEL_ACTIVITY_LOCK:
+                        remaining = MODEL_IN_FLIGHT.get(model, 1) - 1
+                        if remaining > 0:
+                            MODEL_IN_FLIGHT[model] = remaining
+                        else:
+                            MODEL_IN_FLIGHT.pop(model, None)
+                        MODEL_LAST_USED[model] = time.monotonic()
+                with GPU_ARBITRATION_LOCK:
+                    if GPU_VAULT_RESERVATION == reservation:
+                        GPU_VAULT_RESERVATION = None
+                        GPU_OWNER = "AI" if GPU_AI_ADMISSIONS else "NONE"
+
+
 def _watch_action(job_id: str, process: subprocess.Popen) -> None:
     output: list[str] = []
     if process.stdout:
@@ -6099,7 +6136,7 @@ def _watch_action(job_id: str, process: subprocess.Popen) -> None:
             _release_vault_ingestion_gpu(job or {})
             return
         terminal_state = "complete" if return_code == 0 else "error"
-        job["state"] = "releasing" if job.get("gpu_reservation_id") else terminal_state
+        job["state"] = "releasing" if job.get("action") in {"ingest", "full_rebuild"} else terminal_state
         job["message"] = "Operation complete." if return_code == 0 else f"Operation exited with code {return_code}."
         technical_output = "\n".join(line for line in output if not line.startswith("ARIADNE_RESULT_JSON:"))
         job["output"] = technical_output[-8000:]
@@ -6115,11 +6152,14 @@ def _watch_action(job_id: str, process: subprocess.Popen) -> None:
         with SESSION_LOCK:
             if JOBS.get(job_id) is job:
                 job["gpu_state"] = gpu_release
+    if job.get("action") in {"ingest", "full_rebuild"}:
+        try:
+            _release_vault_workspace_leases(job.get("session_id"))
+        except Exception as exc:
+            job["residency_notice"] = f"Rust Host lease release needs attention: {exc}"
     with SESSION_LOCK:
         if JOBS.get(job_id) is job and job.get("state") == "releasing":
             job["state"] = terminal_state
-    if job.get("action") == "ingest":
-        _start_vault_session_model_cooldown(job.get("session_id"), str(job.get("gpu_model") or ""))
     if isinstance(presenter, CoreActivityPresenter):
         if return_code == 0:
             presenter.completed("Cleanup operation completed.")
@@ -6274,8 +6314,119 @@ def _vault_ingest_recovery() -> Path | None:
 def _vault_control_status(job: dict) -> dict:
     path = job.get("control_status_path")
     if isinstance(path, Path) and path.is_file():
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        try:
+            value = json.loads(path.read_text(encoding="utf-8-sig"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
     return {}
+
+
+def _vault_completion_result(run_dir: object) -> dict | None:
+    """Read a committed daily result, checking its checkpoint and index report."""
+    try:
+        run = Path(str(run_dir)).resolve()
+        base = (VAULT_ROOT / "00_System/Data/vault-v2").resolve()
+        relative = run.relative_to(base)
+        if not (relative == Path("daily-current") or
+                (len(relative.parts) == 2 and relative.parts[0] == "daily")):
+            return None
+        report = json.loads((run / "completion-report.json").read_text(encoding="utf-8-sig"))
+        state = json.loads((run / "state.json").read_text(encoding="utf-8-sig"))
+        manifest = json.loads((run / "source-manifest.json").read_text(encoding="utf-8-sig"))
+        embedding = json.loads((run / "embedding-update.json").read_text(encoding="utf-8-sig"))
+        completed = state["completed"]
+        ids = {record["stable_source_id"] for record in manifest["records"]}
+        if (not state.get("integration_complete") or set(completed) != ids
+                or report["total_records"] != len(ids) or report.get("embedding_update") != embedding
+                or embedding.get("failure_count") != 0 or embedding.get("failed", 0) != 0):
+            return None
+        from collections import Counter
+        counts = Counter(item["outcome"]["status"] for item in completed.values())
+        if dict(counts) != report.get("outcome_counts"):
+            return None
+        review = [{"source": item["record"]["relative_path"], "reason": item["outcome"].get("reason")}
+                  for item in completed.values() if item["outcome"]["status"] == "manual_review"]
+        queued = sorted(p.name for p in (VAULT_ROOT / "Inbox").glob("*.md")
+                        if p.name.casefold() != "readme.md")
+        return {**report, "manual_review_items": review, "currently_queued": queued}
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _saved_vault_job() -> dict | None:
+    """The last durable worker status is evidence, not proof of a live process."""
+    try:
+        paths = sorted(VAULT_JOB_ROOT.glob("*.control.json.status.json"),
+                       key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    except OSError:
+        return None
+    for path in paths:
+        status = _vault_control_status({"control_status_path": path})
+        if not status or not status.get("run_dir"):
+            continue
+        try:
+            run = Path(status["run_dir"]).resolve()
+            base = VAULT_ROOT.resolve() / "00_System/Data"
+            relative = run.relative_to(base)
+        except (OSError, ValueError, TypeError):
+            continue
+        if relative.parts[:1] == ("vault-v2",) and (run / "state.json").is_file() and (run / "source-manifest.json").is_file():
+            action = "ingest"
+        elif relative == Path("full-vault-rebuild-v2") and (run / "checkpoint.json").is_file():
+            action = "full_rebuild"
+        else:
+            continue
+        state = status.get("state")
+        result = _vault_completion_result(run) if action == "ingest" else None
+        if result and state in {"running", "complete", "interrupted"}:
+            state = "complete"
+        if state in {"running", "paused", "pausing", "stopping"}:
+            state = "interrupted"
+            message = "Ariadne restarted before this job finished. Resume its saved checkpoint."
+        else:
+            message = status.get("message") or "Last saved Vault operation."
+        return {**status, "state": state, "message": message, "action": action, "result": result,
+                "controllable": state in {"interrupted", "stopped"},
+                "job_id": path.name.removesuffix(".control.json.status.json")}
+    # A CLI run or an older host may have published results without a
+    # browser control file. Recover the read-only result from the vault.
+    try:
+        reports = sorted((VAULT_ROOT / "00_System/Data/vault-v2/daily").glob("*/completion-report.json"),
+                         key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    except OSError:
+        return None
+    for report in reports:
+        result = _vault_completion_result(report.parent)
+        if result:
+            return {"job_id": "completed-" + report.parent.name, "action": "ingest",
+                    "state": "complete", "controllable": False, "run_dir": str(report.parent),
+                    "message": "Ingestion and embedding publication complete.", "result": result}
+    return None
+
+
+def _latest_vault_workspace_job(session_id: str) -> dict | None:
+    with SESSION_LOCK:
+        candidates = [(key, job) for key, job in JOBS.items()
+                      if job.get("session_id") == session_id and job.get("action") in VAULT_ACTIONS]
+        if candidates:
+            key, _ = max(candidates, key=lambda item: (item[1].get("state") in {"running", "releasing"},
+                                                        item[1].get("started", 0)))
+            return job_payload(key)
+    return None
+
+
+def _attach_saved_vault_job(session_id: str) -> dict | None:
+    saved = _saved_vault_job()
+    if not saved:
+        return None
+    with SESSION_LOCK:
+        key = saved["job_id"]
+        JOBS[key] = {**saved, "session_id": session_id, "kind": "action",
+                     "started": time.monotonic(), "saved_checkpoint": True,
+                     "output": saved["message"]}
+        SESSIONS[session_id]["jobs"].add(key)
+        return job_payload(key)
 
 
 def control_vault_action(session_id: str, job_id: str, command: str) -> dict:
@@ -6283,17 +6434,22 @@ def control_vault_action(session_id: str, job_id: str, command: str) -> dict:
         raise ValueError("Unknown ingest control.")
     with SESSION_LOCK:
         job = JOBS.get(job_id)
-        if not job or job.get("session_id") != session_id or not job.get("control_path"):
+        if not job or job.get("session_id") != session_id or not (job.get("control_path") or job.get("saved_checkpoint")):
             raise RuntimeError("No controllable ingest belongs to this session.")
-        status = _vault_control_status(job)
+        status = job if job.get("saved_checkpoint") else _vault_control_status(job)
         process = job.get("process")
-        exited = process.poll() is not None
+        exited = process is None or process.poll() is not None
         if exited:
-            if command != "resume" or status.get("state") not in {"stopped", "paused"}:
+            if command != "resume" or status.get("state") not in {"stopped", "paused", "interrupted"}:
                 raise RuntimeError("This ingest has already ended.")
             run_dir = Path(status["run_dir"]).resolve()
             run_dir.relative_to(VAULT_ROOT.resolve() / "00_System/Data")
             action = str(job["action"])
+            if job.get("saved_checkpoint"):
+                if action == "ingest" and not ((run_dir / "state.json").is_file() and (run_dir / "source-manifest.json").is_file()):
+                    raise RuntimeError("The saved intake checkpoint is unavailable.")
+                if action == "full_rebuild" and run_dir != VAULT_ROOT.resolve() / "00_System/Data/full-vault-rebuild-v2":
+                    raise RuntimeError("The saved rebuild checkpoint is unavailable.")
         else:
             control_path = job["control_path"]
             control_path.parent.mkdir(parents=True, exist_ok=True)
@@ -6309,6 +6465,43 @@ def control_vault_action(session_id: str, job_id: str, command: str) -> dict:
 
 
 def start_vault_action(session_id: str, action: str, *, resume_run: Path | None = None) -> str:
+    with VAULT_START_LOCK:
+        with SESSION_LOCK:
+            session = SESSIONS.get(session_id)
+            if not session or session.get("closing"):
+                raise RuntimeError("The Knowledge Vault workspace is finishing and no longer accepts jobs.")
+            if any(job.get("session_id") == session_id and job.get("state") in {"running", "releasing"}
+                   for job in JOBS.values()):
+                raise RuntimeError("A Vault operation is already active. Reopen its monitor.")
+            session["processing"] = True
+        try:
+            if action in {"ingest", "full_rebuild"} and not session.get("host_gpu_lease_id"):
+                admission = vault_gpu_entry_preflight(session_id)
+                if not admission.get("ok"):
+                    raise RuntimeError(str(admission.get("detail") or "Vault model admission failed."))
+                with SESSION_LOCK:
+                    session.update(
+                        gpu_entry={k: v for k, v in admission.items() if not k.startswith("_")},
+                        gpu_active_model=admission["ingestion_model"],
+                        gpu_active_context_tokens=admission["context_tokens"],
+                        gpu_model_stage="ingestion", ingestion_model_protected=True,
+                        host_model_lease_id=admission["_host_model_lease_id"],
+                        host_gpu_lease_id=admission["_host_gpu_lease_id"],
+                        gpu_reservation_id=admission["_gpu_reservation_id"],
+                    )
+            return _start_vault_action_locked(session_id, action, resume_run=resume_run)
+        except Exception:
+            if action in {"ingest", "full_rebuild"}:
+                _release_vault_workspace_leases(session_id)
+            raise
+        finally:
+            with SESSION_LOCK:
+                if SESSIONS.get(session_id) is session:
+                    session["processing"] = False
+                    session["last_seen"] = time.monotonic()
+
+
+def _start_vault_action_locked(session_id: str, action: str, *, resume_run: Path | None = None) -> str:
     with SESSION_LOCK:
         session = SESSIONS.get(session_id)
         if not session or session.get("closing"):
@@ -6636,6 +6829,14 @@ def job_payload(job_id: str) -> dict[str, object] | None:
         control_status = _vault_control_status(job)
         if control_status and (control_status.get("state") in {"paused", "stopped"} or job.get("state") == "running"):
             result.update(control_status)
+            # Worker publication precedes process exit and resource cleanup.
+            if result.get("state") == "complete" and job.get("state") == "running":
+                result["state"] = "releasing"
+        if job.get("action") == "ingest" and job.get("state") == "complete":
+            run_dir = control_status.get("run_dir") or job.get("run_dir")
+            result["result"] = _vault_completion_result(run_dir) if run_dir else job.get("result")
+            if result.get("result"):
+                result["controllable"] = False
         if result.get("state") == "stopped" and job.get("state") in {"running", "releasing"}:
             result["state"] = "stopping"
             result["message"] = "Checkpoint saved; waiting for the worker to release its resources…"
@@ -6658,7 +6859,13 @@ def vault_session_status() -> dict[str, object]:
     with SESSION_LOCK:
         active = len(SESSIONS)
         jobs = sum(1 for job in JOBS.values() if job.get("state") == "running")
+        owners = [key for key, session in SESSIONS.items() if session.get("surface") == "knowledge-vault"]
+        latest = next((job for key in owners if (job := _latest_vault_workspace_job(key))), None)
+    latest = latest or _saved_vault_job()
+    # The shared status feed contains no session credentials, source paths or output.
+    activity = ({key: latest.get(key) for key in ("state", "action", "segment", "segments")} if latest else None)
     return {"available": vault_control_available(), "active_sessions": active, "active_jobs": jobs,
+            "activity": activity,
             "detail": "Integrated Knowledge Vault controls" if vault_control_available() else "Vault unavailable"}
 
 
@@ -10932,8 +11139,8 @@ def status_payload() -> dict[str, object]:
             STATUS_REFRESH_IN_FLIGHT = True
             threading.Thread(target=_refresh_status_cache, name="ariadne-status-refresh", daemon=True).start()
     if cached is not None:
-        return dict(cached)
-    return _status_skeleton()
+        return {**cached, "vault": vault_session_status()}
+    return {**_status_skeleton(), "vault": vault_session_status()}
 
 
 class AriadneHandler(BaseHTTPRequestHandler):
@@ -12550,35 +12757,40 @@ class AriadneHandler(BaseHTTPRequestHandler):
             if path == "/api/session/start":
                 surface = str(body.get("surface") or "home").strip().casefold()
                 if surface == "knowledge-vault":
-                    with SESSION_LOCK:
-                        existing_vault_session = any(item.get("surface") == "knowledge-vault" for item in SESSIONS.values())
-                    if existing_vault_session:
-                        self.send_json({"ok": False, "message": "A Knowledge Vault session is already active in another tab."}, 409)
+                    with VAULT_START_LOCK:
+                        with SESSION_LOCK:
+                            existing = next(((key, item) for key, item in SESSIONS.items()
+                                             if item.get("surface") == "knowledge-vault"), None)
+                            if existing:
+                                if not self._camera_request_origin_is_trusted(require_origin=True):
+                                    self.send_json({"ok": False, "message": "Reopen Knowledge Vault from Ariadne's own browser origin."}, 403)
+                                    return
+                                session_id, session = existing
+                                if session.get("closing"):
+                                    self.send_json({"ok": False, "message": "The Vault is stopping at its next checkpoint. Retry shortly."}, 409)
+                                    return
+                                session["last_seen"] = time.monotonic()
+                                job = _latest_vault_workspace_job(session_id)
+                                gpu = session.get("gpu_entry") or {}
+                        if existing:
+                            # The private, single-user Ariadne UI may attach another monitor.
+                            self.send_json({"ok": True, "session_id": session_id, "surface": surface,
+                                            "gpu": gpu, "heartbeat_seconds": 5, "reattached": True, "job": job})
+                            return
+                        session_id = uuid.uuid4().hex
+                        public_preflight = {"state": "idle", "ingestion_model": VAULT_INGESTION_MODEL,
+                                            "context_tokens": VAULT_INGESTION_CONTEXT_TOKENS}
+                        with SESSION_LOCK:
+                            SESSIONS[session_id] = {
+                                "last_seen": time.monotonic(), "jobs": set(), "used_ollama": False,
+                                "processing": False, "surface": "knowledge-vault", "gpu_entry": public_preflight,
+                                "ingestion_model": VAULT_INGESTION_MODEL,
+                                "ingestion_context_tokens": VAULT_INGESTION_CONTEXT_TOKENS,
+                            }
+                        saved_job = _attach_saved_vault_job(session_id)
+                        self.send_json({"ok": True, "session_id": session_id, "surface": surface,
+                                        "gpu": public_preflight, "heartbeat_seconds": 5, "job": saved_job})
                         return
-                    session_id = uuid.uuid4().hex
-                    preflight = vault_gpu_entry_preflight(session_id)
-                    if not preflight.get("ok"):
-                        self.send_json({"ok": False, "message": preflight.get("detail"), "gpu": preflight}, 409)
-                        return
-                    public_preflight = {key: value for key, value in preflight.items() if not key.startswith("_")}
-                    IDLE_SHUTDOWN_DONE = False
-                    with SESSION_LOCK:
-                        SESSIONS[session_id] = {
-                            "last_seen": time.monotonic(), "jobs": set(), "used_ollama": False,
-                            "processing": False, "surface": "knowledge-vault", "gpu_entry": public_preflight,
-                            "ingestion_model": preflight.get("ingestion_model"),
-                            "ingestion_context_tokens": preflight.get("context_tokens"),
-                            "gpu_active_model": preflight.get("ingestion_model"),
-                            "gpu_active_context_tokens": preflight.get("context_tokens"),
-                            "gpu_model_stage": "ingestion",
-                            "ingestion_model_protected": True,
-                            "host_model_lease_id": preflight.get("_host_model_lease_id"),
-                            "host_gpu_lease_id": preflight.get("_host_gpu_lease_id"),
-                            "gpu_reservation_id": preflight.get("_gpu_reservation_id"),
-                        }
-                    self.send_json({"ok": True, "session_id": session_id, "surface": surface,
-                                    "gpu": public_preflight, "heartbeat_seconds": 5})
-                    return
                 expire_home_chats()
                 requested_chat_id = body.get("chat_id")
                 fresh_home_session = body.get("fresh") is True

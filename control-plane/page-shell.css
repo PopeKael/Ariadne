@@ -15,3 +15,5 @@ html.ariadne-page, body.ariadne-page {background-color:#030712;background-image:
 @media(max-width:470px){.ariadne-appbar-inner{align-items:flex-start}.ariadne-command-area{width:100%;margin:0}.ariadne-model-wrap,.ariadne-model-trigger{width:100%;max-width:none}.ariadne-model-trigger-copy strong{max-width:250px}.ariadne-primary-nav a{padding:7px 9px}}
 
 @media(min-width:1101px) and (max-width:1550px){.ariadne-page.has-ariadne-shell .home-shell{height:calc(100dvh - 100px);max-height:calc(1080px - 100px)}}
+
+.ariadne-primary-nav .vault-nav-link.vault-job-active{background:#24433d;color:#b4f4cc;border:1px solid #69d5a4;box-shadow:0 0 10px rgba(105,213,164,.18)}

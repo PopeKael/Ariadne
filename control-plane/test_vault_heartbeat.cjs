@@ -3,9 +3,9 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(__dirname + '/app.js', 'utf8');
 const body = source.slice(source.indexOf('function activateVaultSession('), source.indexOf('async function startVaultSession('));
-assert.match(source, /const VAULT_WORKSPACE_STATE_KEY = "ariadne\.vault-workspace\.v1"/);
-assert.match(source, /async function restoreVaultSession\(surface\)/);
-assert.match(source, /window\.addEventListener\("pagehide", \(\) => \{\s*if \(isVaultWorkspaceLocation\(\)\) \{[\s\S]*?persistVaultWorkspaceState\(\);\s*return;/);
+assert.doesNotMatch(source, /sessionStorage\.getItem/);
+assert.match(source, /monitorAttachedVaultJob\(session.job\)/);
+assert.match(source, /window\.addEventListener\("pagehide", \(\) => \{\s*if \(isVaultWorkspaceLocation\(\)\) \{[\s\S]*?return;/);
 
 async function check() {
   let heartbeat;
@@ -37,13 +37,27 @@ async function check() {
   await heartbeat(); await heartbeat();
   assert.equal(lost.length, 0, 'successful heartbeat resets the failure count');
   await heartbeat();
-  assert.equal(lost.length, 1);
-  assert.deepEqual(closed, ['owner']);
+  assert.equal(lost.length, 0, 'a detached Vault monitor never closes a running job');
+  assert.deepEqual(closed, []);
   context.activateVaultSession({session_id: 'expired'}, 'knowledge-vault');
   failure = Object.assign(new Error('not active'), {status: 404});
   await heartbeat();
-  assert.equal(lost.length, 2);
-  assert.deepEqual(closed, ['owner', 'expired']);
-  console.log('Vault heartbeat: transient recovery, persistent cleanup and expired-session checks passed.');
+  assert.equal(lost.length, 1);
+  assert.deepEqual(closed, []);
+  let rendered, watched, disabled;
+  context.renderVaultJob = job => { rendered = job; };
+  context.setVaultControlsDisabled = value => { disabled = value; };
+  context.waitForVaultJob = async id => { watched = id; return {state:'complete'}; };
+  context.monitorAttachedVaultJob({job_id:'live', state:'running', action:'ingest'});
+  assert.equal(rendered.job_id, 'live');
+  assert.equal(watched, 'live');
+  assert.equal(disabled, true);
+  await Promise.resolve();
+  watched = null;
+  context.monitorAttachedVaultJob({job_id:'checkpoint', state:'interrupted', action:'ingest'});
+  assert.equal(rendered.state, 'interrupted');
+  assert.equal(watched, null, 'interrupted checkpoint does not poll a dead worker');
+  assert.equal(disabled, true);
+  console.log('Vault heartbeat: transient recovery, persistent reconnect and expired-session checks passed.');
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });

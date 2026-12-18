@@ -1,6 +1,6 @@
 (function () {
   "use strict";
-  const routes = [["Home","/",["/","/home"]],["Chat","/chat",["/chat"]],["Create","/create",["/create"]],["Tools","/plugins",["/plugins","/rabbit-hole","/watchlist"]],["Workshop","/workshop",["/workshop"],"workshop-link"],["Model Lab","/model-lab",["/model-lab"],"model-lab-link"],["Setup","/configuration",["/configuration","/setup","/configuration/avatar"]],["System","/system-details",["/system-details","/details","/index.html"]],["About","/about",["/about"]]];
+  const routes = [["Home","/",["/","/home"]],["Chat","/chat",["/chat"]],["Create","/create",["/create"]],["Vault","/knowledge-vault",["/knowledge-vault"],"vault-nav-link"],["Tools","/plugins",["/plugins","/rabbit-hole","/watchlist"]],["Workshop","/workshop",["/workshop"],"workshop-link"],["Model Lab","/model-lab",["/model-lab"],"model-lab-link"],["Setup","/configuration",["/configuration","/setup","/configuration/avatar"]],["System","/system-details",["/system-details","/details","/index.html"]],["About","/about",["/about"]]];
   function make(tag,className,text){const node=document.createElement(tag);if(className)node.className=className;if(text!==undefined)node.textContent=text;return node}
   function addRuntimeChip(root,label,value,id){const chip=make("span","ariadne-runtime-chip");chip.id=id;chip.append(make("span","chip-label",label),make("span","chip-value",value));root.append(chip);return chip}
   const bar=make("header","ariadne-appbar"),inner=make("div","ariadne-appbar-inner"),brand=make("a","ariadne-appbrand");brand.href="/";brand.setAttribute("aria-label","Ariadne Home");
@@ -60,6 +60,21 @@
   function refreshRuntime() { void loadRuntime().catch(() => {}); }
   modelTrigger.addEventListener("click",()=>{panel.hidden=!panel.hidden;modelTrigger.setAttribute("aria-expanded",String(!panel.hidden))});document.addEventListener("click",event=>{if(!modelWrap.contains(event.target)){panel.hidden=true;modelTrigger.setAttribute("aria-expanded","false")}});
   apply.addEventListener("click",async()=>{const model=select.value;if(!model)return;apply.disabled=true;status.className="ariadne-model-status";status.textContent=`Ariadne is loading ${model}…`;try{const response=await fetch("/api/model-control/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model})}),payload=await response.json();if(!response.ok||!payload.ok)throw new Error(payload.message||`HTTP ${response.status}`);status.className="ariadne-model-status success";status.textContent=payload.message;await Promise.all([loadModelControl(),loadRuntime()])}catch(error){status.className="ariadne-model-status error";status.textContent=error.message}finally{apply.disabled=!select.options.length}});
+  const vaultLink = nav.querySelector(".vault-nav-link");
+  window.addEventListener("ariadne:runtime", event => {
+    const job = event.detail?.vault?.activity;
+    const state = job?.state;
+    const active = ["running", "paused", "pausing", "stopping", "releasing"].includes(state);
+    const recoverable = ["interrupted", "stopped"].includes(state);
+    vaultLink.textContent = active ? `Vault: ${state}` : recoverable ? "Vault: Resume" : "Vault";
+    vaultLink.classList.toggle("vault-job-active", active || recoverable);
+    vaultLink.title = job ? `Knowledge Vault: ${state}${job.segments ? ` — segment ${job.segment || 0}/${job.segments}` : ""}` : "Open Knowledge Vault";
+  });
+  window.addEventListener("ariadne:runtime-error", () => {
+    vaultLink.textContent = "Vault";
+    vaultLink.classList.remove("vault-job-active");
+    vaultLink.title = "Knowledge Vault status unavailable; open monitor";
+  });
   window.addEventListener("focus", refreshRuntime);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshRuntime(); void loadModelControl(); } });
   loadModelControl();refreshRuntime();window.setInterval(refreshRuntime,5000);window.setInterval(loadModelControl,30000);

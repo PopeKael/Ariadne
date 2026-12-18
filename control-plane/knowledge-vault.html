@@ -34,9 +34,15 @@
           <div><h2 id="vault-workspace-heading">Ingestion workspace</h2><p>Independent from Ariadne Home chat and the Knowledge Vault MCP interface.</p></div>
           <span class="badge" id="vault-session-state">Starting session</span>
         </div>
-        <div class="vault-workspace-actions"><span class="badge muted-badge" id="vault-query-model">MODEL · NOT PREPARED</span><button class="view-back" id="vault-stop-session" type="button">Stop and return to Tools</button></div>
+        <div class="vault-workspace-actions"><span class="badge muted-badge" id="vault-query-model">MODEL · CONFIGURED</span><span id="vault-active-navigation" hidden><a class="view-back" href="/">Home (keep job running)</a><button class="view-back" id="vault-stop-session" type="button">Stop job and return to Tools</button></span></div>
         <p id="vault-query-status" class="vault-status" role="status" aria-live="polite">Preparing the configured runtime…</p>
         <div class="vault-job-monitor" id="vault-job-monitor" hidden>
+          <section id="vault-completion" hidden aria-labelledby="vault-completion-title">
+            <h2 id="vault-completion-title">Ingestion Complete</h2>
+            <p id="vault-completion-summary"></p>
+            <pre id="vault-completion-details"></pre>
+            <div class="vault-workspace-actions"><a class="view-back" href="/">Home</a><a class="view-back" href="/plugins">Return to Tools</a><button class="view-back" id="vault-dismiss-completion" type="button">Back to Vault controls</button></div>
+          </section>
           <div class="vault-job-monitor-head"><strong id="vault-job-title">Vault operation</strong><span id="vault-job-state">Waiting</span></div>
           <div class="vault-job-controls" id="vault-job-controls" hidden>
             <button data-vault-control="pause">Pause</button>
