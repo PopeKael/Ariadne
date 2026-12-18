@@ -12,6 +12,36 @@ import server  # noqa: E402
 
 
 class RendererStartTests(unittest.TestCase):
+    def test_start_does_not_overwrite_another_gpu_owner(self):
+        with patch.object(server, "GPU_OWNER", "IMAGE"), \
+             patch.object(server, "wan2gp_status", return_value={"state": "offline"}), \
+             patch.object(server, "RENDERER_START_THREAD", None), \
+             patch.object(server, "RENDERER_STOP_THREAD", None), \
+             patch.object(server.threading, "Thread") as thread:
+            result = server.start_wan2gp()
+            self.assertFalse(result["ok"])
+            self.assertEqual(server.GPU_OWNER, "IMAGE")
+            thread.assert_not_called()
+
+    def test_denied_admission_does_not_stop_an_unowned_backend(self):
+        with patch.object(server, "RENDERER_STOP_REQUESTED", False), \
+             patch.object(server, "host_acquire_gpu_lease", side_effect=RuntimeError("busy")), \
+             patch.object(server, "_stop_wan2gp_backend") as stop, \
+             patch.object(server, "log_renderer_lifecycle"), \
+             patch.object(server, "announce_media_lifecycle"), \
+             patch.object(server, "GPU_OWNER", "TRANSITION"), \
+             patch.object(server, "GPU_TRANSITION_STATE", "IDLE"), \
+             patch.object(server, "GPU_TRANSITION_DETAIL", ""), \
+             patch.object(server, "GPU_TRANSITION_OPERATION", None), \
+             patch.object(server, "GPU_TRANSITION_STARTED_AT", None), \
+             patch.object(server, "RENDERER_LIFECYCLE_STATE", "STOPPED"), \
+             patch.object(server, "RENDERER_LIFECYCLE_ERROR", None), \
+             patch.object(server, "RENDERER_GPU_LEASE_ID", None):
+            server._renderer_start_worker("test")
+            stop.assert_not_called()
+            self.assertEqual(server.GPU_OWNER, "NONE")
+            self.assertEqual(server.RENDERER_LIFECYCLE_STATE, "ERROR")
+
     def test_renderer_start_returns_pending_operation_without_browser_timeout(self):
         original_process = server.WAN2GP_PROCESS
         original_log = server.WAN2GP_LOG

@@ -145,6 +145,7 @@ struct State {
     last_reconcile: Option<Instant>,
     reconcile_failures: u32,
     inference_leases: std::collections::HashMap<String, InferenceLease>,
+    suspended_session_leases: std::collections::HashMap<String, Instant>,
     gpu_leases: std::collections::HashMap<String, GpuLease>,
     camera_sessions: std::collections::HashMap<String, CameraSession>,
     model_last_used: std::collections::HashMap<String, Instant>,
@@ -284,6 +285,9 @@ impl OllamaSupervisor {
 
     fn release_model(&self, lease_id: &str) -> RuntimeResponse {
         let Ok(mut state) = self.state.lock() else { return RuntimeResponse::error("Ollama supervisor state is unavailable.") };
+        if state.suspended_session_leases.remove(lease_id).is_some() {
+            return RuntimeResponse { v: 1, ok: true, state: "released".into(), detail: "Suspended session lease released.".into(), pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
+        }
         if let Some(lease) = state.inference_leases.remove(lease_id) {
             state.model_last_used.insert(lease.model.clone(), Instant::now());
             log_line(&format!("Released Rust-host inference lease '{lease_id}' for '{}'.", lease.model));
@@ -407,13 +411,21 @@ impl OllamaSupervisor {
             }
             break state;
         };
-        if state.externally_delegated && workload == "ai" {
+        if state.externally_delegated && workload != "dungeon" {
             return RuntimeResponse::error("GPU admission is suspended while Ariadne's GPU is delegated to Dungeon.");
         }
         let active_workloads: Vec<String> = state.gpu_leases.values().map(|lease| lease.workload.clone()).collect();
-        if gpu_workload_conflicts(&workload, state.externally_delegated, &active_workloads, state.inference_leases.len()) {
+        // Media may hand off idle session pins just as Vault does. Live
+        // inference and every GPU workload lease still prevent admission.
+        let media_handoff = matches!(workload.as_str(), "image" | "renderer");
+        let inference_count = blocking_inference_count(media_handoff,
+            state.inference_leases.values().map(|lease| lease.session_lease));
+        if gpu_workload_conflicts(&workload, state.externally_delegated, &active_workloads, inference_count) {
             if is_exclusive_gpu_workload(&workload) {
-                return RuntimeResponse::error("Rust host has active GPU or model leases; exclusive workload admission was denied.");
+                return RuntimeResponse::error(format!("Rust Host denied exclusive '{workload}' admission: GPU workloads [{}], active inference {}, session pins {}.",
+                    active_workloads.join(", "),
+                    state.inference_leases.values().filter(|lease| !lease.session_lease).count(),
+                    state.inference_leases.values().filter(|lease| lease.session_lease).count()));
             }
             return RuntimeResponse::error("Rust host has an exclusive GPU workload lease; AI admission was denied.");
         }
@@ -469,6 +481,16 @@ impl OllamaSupervisor {
             } else { "No Ollama models were released.".into() };
             let restored_free = super::gpu_residency::sample().map(|gpu| gpu.free_bytes / 1_048_576);
             return RuntimeResponse::error(format!("GPU workload '{workload}' requires {} MiB free including the 1 GiB safety reserve; WDDM measured {} MiB free after idle-model release, and {} MiB after recovery. {recovery}.", required_free / 1_048_576, snapshot.free_bytes / 1_048_576, restored_free.map(|value| value.to_string()).unwrap_or_else(|_| "unavailable".into())));
+        }
+        // Only revoke pins once unloading and the WDDM reserve check have
+        // succeeded. The lock prevents a new inference admission during handoff.
+        if media_handoff {
+            let pins: Vec<String> = state.inference_leases.iter()
+                .filter(|(_, lease)| lease.session_lease).map(|(id, _)| id.clone()).collect();
+            for id in pins {
+                state.inference_leases.remove(&id);
+                state.suspended_session_leases.insert(id, Instant::now());
+            }
         }
         let lease_id = format!("gpu-{}-{}", std::process::id(), uuid_like());
         state.gpu_leases.insert(lease_id.clone(), GpuLease {
@@ -540,6 +562,9 @@ impl OllamaSupervisor {
         let (endpoint, model, expected_context, inference_kind) = {
             let Ok(mut state) = self.state.lock() else { return RuntimeResponse::error("Ollama supervisor state is unavailable.") };
             prune_expired_leases(&mut state);
+            if state.suspended_session_leases.contains_key(lease_id) {
+                return RuntimeResponse::error("Session residency pin suspended for media handoff.");
+            }
             let Some(lease) = state.inference_leases.get(lease_id) else {
                 return RuntimeResponse::error("Unknown or expired inference lease.");
             };
@@ -1264,6 +1289,10 @@ fn gpu_workload_conflicts(workload: &str, externally_delegated: bool,
     }
 }
 
+fn blocking_inference_count(media_handoff: bool, session_pins: impl Iterator<Item = bool>) -> usize {
+    session_pins.filter(|pin| !media_handoff || !pin).count()
+}
+
 fn model_blocked_by_gpu_leases<'a>(model: &str, leases: impl Iterator<Item = &'a GpuLease>) -> bool {
     leases.into_iter().any(|lease| {
         is_exclusive_gpu_workload(&lease.workload)
@@ -1274,7 +1303,7 @@ fn model_blocked_by_gpu_leases<'a>(model: &str, leases: impl Iterator<Item = &'a
 
 #[cfg(test)]
 mod gpu_workload_lease_tests {
-    use super::{gpu_lease_owner_terminated, gpu_workload_conflicts, model_blocked_by_gpu_leases, releases_idle_ollama_for_workload, GpuLease};
+    use super::{blocking_inference_count, gpu_lease_owner_terminated, gpu_workload_conflicts, model_blocked_by_gpu_leases, releases_idle_ollama_for_workload, GpuLease};
     use std::collections::HashMap;
 
     #[test]
@@ -1286,6 +1315,15 @@ mod gpu_workload_lease_tests {
         assert!(gpu_workload_conflicts("speech", false, &["ai".into()], 0));
         assert!(gpu_workload_conflicts("ai", false, &["speech".into()], 0));
         assert!(gpu_workload_conflicts("dungeon", false, &[], 1));
+    }
+
+    #[test]
+    fn media_handoff_ignores_only_idle_session_pins() {
+        assert_eq!(blocking_inference_count(true, [true, true].into_iter()), 0);
+        assert_eq!(blocking_inference_count(true, [true, false].into_iter()), 1);
+        assert_eq!(blocking_inference_count(false, [true, false].into_iter()), 2);
+        assert!(gpu_workload_conflicts("image", false, &["ai".into()], 0));
+        assert!(gpu_workload_conflicts("renderer", false, &["image".into()], 0));
     }
 
     #[test]
@@ -1326,6 +1364,7 @@ mod gpu_workload_lease_tests {
 }
 
 fn prune_expired_leases(state: &mut State) {
+    state.suspended_session_leases.retain(|_, suspended_at| suspended_at.elapsed() < Duration::from_secs(24 * 60 * 60));
     let expired: Vec<String> = state.inference_leases.iter()
         .filter(|(_, lease)| lease.last_renewed_at.elapsed() > Duration::from_secs(15 * 60))
         .map(|(id, _)| id.clone()).collect();

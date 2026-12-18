@@ -466,7 +466,7 @@ function markVaultSessionUnavailable(message, gate = false) {
   vaultHeartbeat = null;
   vaultSessionId = null;
   vaultIngestionModel = null;
-  const busy = /exclusive GPU workload lease|active GPU or model leases|already active in another tab|delegated to Dungeon/i.test(message || "");
+  const busy = /exclusive GPU workload lease|active GPU or model leases|denied exclusive .* admission|already active in another tab|delegated to Dungeon/i.test(message || "");
   vaultSessionLabel(busy ? "WORKSPACE BUSY" : "Session unavailable", "offline");
   const modelBadge = document.querySelector("#vault-query-model");
   if (modelBadge) modelBadge.textContent = "MODEL · NOT READY";

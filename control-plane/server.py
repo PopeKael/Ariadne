@@ -4358,7 +4358,10 @@ def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, obj
                 "message": f"The configured ComfyUI runtime is unavailable: {IMAGE_ENGINE_ROOT}",
                 "image": {**current, "state": "error", "lifecycle_state": "ERROR"},
             }
-        _set_media_gpu_owner("TRANSITION", "Rust Host is admitting the image workspace.", transition="IMAGE_ADMISSION")
+        with GPU_ARBITRATION_LOCK:
+            if GPU_OWNER != "NONE":
+                return {"ok": False, "message": f"GPU is owned or transitioning to {GPU_OWNER.lower()}.", "image": current}
+            _set_media_gpu_owner("TRANSITION", "Rust Host is admitting the image workspace.", transition="IMAGE_ADMISSION")
         lease_id = ""
         log_handle = None
         try:
@@ -4722,6 +4725,20 @@ def _start_wan2gp_backend() -> dict[str, object]:
     def start_renderer_backend() -> dict[str, object]:
         renderer = None
         for _ in range(40):
+            process = WAN2GP_PROCESS
+            if process is not None and process.poll() not in (None, 0):
+                detail = f"Linux video renderer exited with code {process.returncode}. See runtime/linux-renderer.log."
+                try:
+                    # WSL may write UTF-16 to the shared subprocess log.
+                    with WAN2GP_LOG.open("rb") as log:
+                        log.seek(0, os.SEEK_END)
+                        log.seek(max(0, log.tell() - 4096))
+                        tail = log.read().replace(b"\x00", b"").decode("utf-8", errors="replace")
+                    if "0x80070422" in tail:
+                        detail = "Windows reports WSL service is disabled or unavailable (0x80070422). Check WslService startup configuration."
+                except OSError:
+                    pass
+                return {"ok": False, "message": detail, "wan2gp": {"state": "error", "detail": detail}}
             try:
                 renderer = json_http(f"{VIDEO_RENDERER_URL}/api/status")
                 break
@@ -4792,6 +4809,7 @@ def _renderer_start_worker(operation_id: str) -> None:
     global RENDERER_GPU_LEASE_ID
     started = time.monotonic()
     gpu_lease_id = ""
+    backend_start_attempted = False
     try:
         if RENDERER_STOP_REQUESTED:
             raise RuntimeError("Renderer startup was cancelled.")
@@ -4813,6 +4831,7 @@ def _renderer_start_worker(operation_id: str) -> None:
             GPU_TRANSITION_STATE = "STARTING_WSL"
             GPU_TRANSITION_DETAIL = "Starting or adopting Ubuntu 24.04 for the renderer."
             RENDERER_LIFECYCLE_STATE = "STARTING_WSL"
+        backend_start_attempted = True
         result = _start_wan2gp_backend()
         if not result.get("ok"):
             raise RuntimeError(str(result.get("message") or "Renderer backend start failed."))
@@ -4852,10 +4871,11 @@ def _renderer_start_worker(operation_id: str) -> None:
     except Exception as exc:
         # A failed post-load reserve check (or startup health check) must not
         # leave an unleased renderer consuming GPU memory.
-        try:
-            _stop_wan2gp_backend()
-        except Exception:
-            pass
+        if backend_start_attempted:
+            try:
+                _stop_wan2gp_backend()
+            except Exception:
+                pass
         release_error = None
         if gpu_lease_id:
             try:
@@ -4891,6 +4911,8 @@ def start_wan2gp(*, allow_handoff_recovery: bool = False) -> dict[str, object]:
             return {"ok": True, "wan2gp": wan2gp_status()}
         if RENDERER_START_THREAD is not None and RENDERER_START_THREAD.is_alive():
             return {"ok": True, "wan2gp": wan2gp_status()}
+        if GPU_OWNER != "NONE":
+            return {"ok": False, "message": f"GPU is owned or transitioning to {GPU_OWNER.lower()}.", "wan2gp": current}
         operation_id = uuid.uuid4().hex
         GPU_OWNER = "TRANSITION"
         GPU_TRANSITION_STATE = "HOST_GPU_ADMISSION"
@@ -13007,9 +13029,24 @@ class AriadneHandler(BaseHTTPRequestHandler):
                         self.send_json({"ok": False, "message": "Ariadne session is not active."}, 404)
                     else:
                         if session.get("host_model_lease_id"):
+                            lease_id = str(session.get("host_model_lease_id") or "")
                             try:
-                                host_renew_model_lease(str(session.get("host_model_lease_id") or ""), OLLAMA_URL)
+                                host_renew_model_lease(lease_id, OLLAMA_URL)
                             except (OSError, RuntimeError, ValueError, TypeError, urllib.error.URLError, json.JSONDecodeError) as exc:
+                                # A Home session's warm residency pin may be
+                                # suspended by Host for an exclusive media
+                                # handoff. Turns acquire their own live leases.
+                                if (session.get("surface", "home") == "home"
+                                        and str(exc) == "Session residency pin suspended for media handoff."):
+                                    with SESSION_LOCK:
+                                        if session.get("host_model_lease_id") == lease_id:
+                                            session["host_model_lease_id"] = None
+                                    try:
+                                        host_release_model_lease(lease_id, OLLAMA_URL)
+                                    except Exception:
+                                        pass
+                                    self.send_json({"ok": True, "session": vault_session_status()})
+                                    return
                                 surface_name = "Knowledge Vault" if session.get("surface") == "knowledge-vault" else "Home"
                                 self.send_json({"ok": False, "message": f"Rust Host could not renew the {surface_name} model lease: {exc}"}, 503)
                                 return
