@@ -1,7 +1,8 @@
 (function () {
   "use strict";
 
-  const workload = document.body.classList.contains("image-page") ? "image" : null;
+  const workload = document.body.classList.contains("image-page") ? "image" :
+    document.body.classList.contains("video-page") ? "renderer" : null;
   if (!workload) return;
 
   const storageKey = `ariadne.media-workspace.${workload}`;

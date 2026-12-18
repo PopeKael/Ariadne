@@ -812,6 +812,7 @@ fn presentation_timing(state: &str) -> PresentationTiming {
         // state when no newer event has arrived, instead of holding for the
         // entire model operation.
         "reading" => PresentationTiming::BoundedCue(800),
+        "success" | "warning" | "error" => PresentationTiming::BoundedCue(4000),
         "cross_referencing" => PresentationTiming::MinimumDwell(1_000),
         "thinking" | "working" | "searching_vault" | "loading_model" | "waiting" => {
             PresentationTiming::MinimumDwell(850)
@@ -1493,6 +1494,15 @@ impl AvatarOverlay {
             return;
         }
 
+        // Terminal notifications replace stale work and settle back to idle.
+        // A newer state cancels the pending return through the normal generation guard.
+        if matches!(state, "success" | "warning" | "error") {
+            self.cancel_presentation("terminal-state");
+            self.apply_state(state);
+            self.start_presentation_dwell(state, message_hwnd, Some("idle".into()));
+            return;
+        }
+
         // Terminal states, speaking, and idle are presentation-priority events.
         // They clear stale transient work instead of waiting behind it.
         if presentation_timing(state) == PresentationTiming::Priority {
@@ -1529,6 +1539,9 @@ impl AvatarOverlay {
                         "avatar bounded cue ended: state={}, returning_to={}",
                         self.state, return_state
                     ));
+                    if return_state == "idle" {
+                        self.activity_status = None;
+                    }
                     self.apply_state(&return_state);
                     self.start_presentation_dwell(&return_state, message_hwnd, None);
                     return;
@@ -3244,8 +3257,8 @@ mod tests {
     #[test]
     fn priority_states_bypass_presentation_dwell() {
         assert_eq!(presentation_dwell_millis("speaking"), None);
-        assert_eq!(presentation_dwell_millis("warning"), None);
-        assert_eq!(presentation_dwell_millis("error"), None);
+        assert_eq!(presentation_timing("warning"), PresentationTiming::BoundedCue(4000));
+        assert_eq!(presentation_timing("error"), PresentationTiming::BoundedCue(4000));
         assert_eq!(presentation_dwell_millis("idle"), None);
     }
 

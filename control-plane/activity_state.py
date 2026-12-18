@@ -73,6 +73,7 @@ class ActivityStateStream:
         *,
         emit_avatar_state: Callable[[str, str], bool] | None = None,
         executor: Executor | None = None,
+        terminal_dwell_seconds: float = 4.0,
     ) -> None:
         self._emit_avatar_state = emit_avatar_state
         self._executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="activity-avatar")
@@ -83,12 +84,17 @@ class ActivityStateStream:
         self._sequence = 0
         self._last_avatar_state: str | None = None
         self._last_avatar_status: str | None = None
+        self._terminal_dwell_seconds = terminal_dwell_seconds
+        self._terminal_timer: threading.Timer | None = None
 
     def publish(self, chat_id: str, state: str, message: str = "") -> ActivitySnapshot:
         if state not in CANONICAL_ACTIVITY_STATES:
             raise ValueError(f"Unknown Home activity state: {state}")
         now = time.time()
         with self._lock:
+            if self._terminal_timer is not None:
+                self._terminal_timer.cancel()
+                self._terminal_timer = None
             self._sequence += 1
             snapshot = ActivitySnapshot(
                 chat_id=str(chat_id), state=state, label=ACTIVITY_LABELS[state],
@@ -96,6 +102,11 @@ class ActivityStateStream:
             )
             self._snapshots[str(chat_id)] = snapshot
             self._current_snapshot = snapshot
+            if state in {"complete", "error"}:
+                timer = threading.Timer(self._terminal_dwell_seconds, self._return_to_idle, args=(snapshot,))
+                timer.daemon = True
+                self._terminal_timer = timer
+                timer.start()
             avatar_state = AVATAR_STATE_FOR_ACTIVITY[state]
             status_text = str(message or ACTIVITY_LABELS[state]).strip()
             should_emit = bool(
@@ -110,6 +121,12 @@ class ActivityStateStream:
             # its own 800 ms minimum-dwell/coalescing policy.
             self._executor.submit(self._deliver_avatar_state, str(avatar_state), status_text)
         return snapshot
+
+    def _return_to_idle(self, terminal: ActivitySnapshot) -> None:
+        with self._lock:
+            # A newer turn must never be cleared by an older timer.
+            if self._current_snapshot is terminal:
+                self.publish(terminal.chat_id, "idle", "Idle")
 
     def snapshot(self, chat_id: str) -> ActivitySnapshot:
         with self._lock:
@@ -134,6 +151,10 @@ class ActivityStateStream:
             return
 
     def close(self) -> None:
+        with self._lock:
+            if self._terminal_timer is not None:
+                self._terminal_timer.cancel()
+                self._terminal_timer = None
         if self._owns_executor and hasattr(self._executor, "shutdown"):
             self._executor.shutdown(wait=False, cancel_futures=True)
 

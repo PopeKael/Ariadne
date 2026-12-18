@@ -87,6 +87,22 @@ struct ManagedRuntime {
     num_parallel: u32,
 }
 
+// One native ComfyUI process serves either media workload. Its job owns the
+// entire process tree, including any workers spawned by ComfyUI.
+struct ManagedMedia {
+    child: Child,
+    job: isize,
+    lease_id: String,
+    owner_pid: u32,
+}
+
+impl Drop for ManagedMedia {
+    fn drop(&mut self) {
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(self.job as *mut c_void)); }
+        let _ = self.child.wait();
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct ResidencyProfile {
     digest: String,
@@ -141,6 +157,7 @@ impl Drop for ManagedRuntime {
 #[derive(Default)]
 struct State {
     runtime: Option<ManagedRuntime>,
+    media: Option<ManagedMedia>,
     desired: Option<(String, String, Vec<String>)>,
     last_reconcile: Option<Instant>,
     reconcile_failures: u32,
@@ -160,6 +177,71 @@ pub struct OllamaSupervisor {
 }
 
 impl OllamaSupervisor {
+    fn media_process(&self, action: &str, lease_id: &str, owner_pid: Option<u32>) -> RuntimeResponse {
+        let Ok(mut state) = self.state.lock() else { return RuntimeResponse::error("Host state unavailable.") };
+        prune_dead_gpu_leases(&mut state);
+        let Some(lease) = state.gpu_leases.get(lease_id) else {
+            return RuntimeResponse::error("Native ComfyUI requires a live GPU lease.");
+        };
+        if !matches!(lease.workload.as_str(), "image" | "renderer") || owner_pid.is_none() || lease.owner_pid != owner_pid {
+            return RuntimeResponse::error("Native ComfyUI requires the owning media client.");
+        }
+        let owner_pid = owner_pid.unwrap();
+        if state.media.as_ref().is_some_and(|media| media.lease_id != lease_id || media.owner_pid != owner_pid) {
+            return RuntimeResponse::error("Another client owns native ComfyUI.");
+        }
+        if action == "stop" {
+            state.media = None; // Closing the job stops the complete process tree.
+            return RuntimeResponse { v: 1, ok: true, state: "stopped".into(), detail: "Native ComfyUI process tree stopped.".into(), pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
+        }
+        if let Some(media) = state.media.as_mut() {
+            if media.child.try_wait().ok().flatten().is_none() {
+                return RuntimeResponse { v: 1, ok: true, state: "running".into(), detail: "Native ComfyUI process is running.".into(), pid: Some(media.child.id()), version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
+            }
+            state.media = None;
+        }
+        if action == "status" {
+            return RuntimeResponse { v: 1, ok: true, state: "stopped".into(), detail: "Native ComfyUI has exited.".into(), pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
+        }
+        if action != "start" { return RuntimeResponse::error("Unsupported media operation."); }
+        let root = PathBuf::from(env::var_os("ARIADNE_IMAGE_ENGINE_ROOT").unwrap_or_else(|| r"C:\Users\Warren\ComfyUI-Installs\ComfyUI\ComfyUI".into()));
+        let python = env::var_os("ARIADNE_IMAGE_ENGINE_PYTHON").map(PathBuf::from)
+            .unwrap_or_else(|| root.join(".venv/Scripts/python.exe"));
+        let port = env::var("ARIADNE_IMAGE_ENGINE_PORT").unwrap_or_else(|_| "8188".into());
+        let Ok(port_number) = port.parse::<u16>() else { return RuntimeResponse::error("Invalid ComfyUI port.") };
+        if TcpStream::connect_timeout(&format!("127.0.0.1:{port_number}").parse().unwrap(), Duration::from_millis(250)).is_ok() {
+            return RuntimeResponse::error("ComfyUI port is occupied by an unmanaged process.");
+        }
+        let log_path = env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| root.clone())
+            .join("Ariadne/logs/native-comfy.log");
+        if let Err(error) = std::fs::create_dir_all(log_path.parent().unwrap()) {
+            return RuntimeResponse::error(format!("Cannot create native ComfyUI log: {error}"));
+        }
+        let log = match std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            Ok(log) => log, Err(error) => return RuntimeResponse::error(format!("Cannot open native ComfyUI log: {error}")),
+        };
+        let stderr = match log.try_clone() {
+            Ok(log) => log, Err(error) => return RuntimeResponse::error(error.to_string()),
+        };
+        let mut command = Command::new(python);
+        command.current_dir(root).args(["main.py", "--listen", "127.0.0.1", "--port", &port])
+            .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
+        #[cfg(windows)] { command.creation_flags(0x0800_0000); }
+        let mut child = match command.spawn() {
+            Ok(child) => child, Err(error) => return RuntimeResponse::error(format!("Cannot start native ComfyUI: {error}")),
+        };
+        let job = match super::create_core_job(&child) {
+            Ok(job) => job, Err(error) => {
+                let _ = child.kill(); let _ = child.wait();
+                return RuntimeResponse::error(format!("Cannot own native ComfyUI process tree: {error}"));
+            }
+        };
+        let pid = child.id();
+        state.media = Some(ManagedMedia { child, job: job.0 as isize, lease_id: lease_id.into(), owner_pid });
+        log_line(&format!("Started native ComfyUI PID {pid} under media lease {lease_id}."));
+        RuntimeResponse { v: 1, ok: true, state: "running".into(), detail: "Native ComfyUI process started.".into(), pid: Some(pid), version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None }
+    }
+
     pub fn start() -> Self {
         let supervisor = Self { state: Arc::new(Mutex::new(State::default())), stop: Arc::new(AtomicBool::new(false)) };
         let state = supervisor.state.clone();
@@ -509,6 +591,9 @@ impl OllamaSupervisor {
     fn release_gpu_lease(&self, lease_id: &str) -> RuntimeResponse {
         let Ok(mut state) = self.state.lock() else { return RuntimeResponse::error("Ollama supervisor state is unavailable.") };
         prune_dead_gpu_leases(&mut state);
+        if state.media.as_ref().is_some_and(|media| media.lease_id == lease_id) {
+            return RuntimeResponse::error("Stop the owned native ComfyUI process before releasing its GPU lease.");
+        }
         if let Some(lease) = state.gpu_leases.remove(lease_id) {
             log_line(&format!("Released Rust-host GPU workload lease '{}' for '{}' from client PID {:?}.", lease_id, lease.workload, lease.owner_pid));
             RuntimeResponse { v: 1, ok: true, state: "released".into(), detail: "Rust-host GPU workload lease released.".into(), pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None }
@@ -761,6 +846,7 @@ impl OllamaSupervisor {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         if let Ok(mut state) = self.state.lock() {
+            state.media = None;
             state.desired = None;
             if let Some(mut runtime) = state.runtime.take() {
                 let _ = runtime.child.kill();
@@ -870,6 +956,14 @@ fn serve_one(supervisor: &OllamaSupervisor) -> Result<(), String> {
             Ok(request) if request.v == 1 && request.kind == "release_gpu_lease" => supervisor.release_gpu_lease(
                 request.lease_id.as_deref().unwrap_or_default(),
             ),
+            Ok(request) if request.v == 1 && matches!(request.kind.as_str(), "start_media_process" | "stop_media_process" | "status_media_process") => {
+                let action = match request.kind.as_str() {
+                    "start_media_process" => "start",
+                    "stop_media_process" => "stop",
+                    _ => "status",
+                };
+                supervisor.media_process(action, request.lease_id.as_deref().unwrap_or_default(), request.owner_pid)
+            }
             Ok(request) if request.v == 1 && matches!(request.kind.as_str(), "register_camera_session" | "renew_camera_session" | "release_camera_session") => supervisor.camera_session(
                 &request.kind, request.session_id.as_deref().unwrap_or_default(), request.owner_pid,
             ),
@@ -1419,6 +1513,9 @@ fn prune_dead_gpu_leases(state: &mut State) {
         })
         .collect();
     for id in dead {
+        if state.media.as_ref().is_some_and(|media| media.lease_id == id) {
+            state.media = None;
+        }
         if let Some(lease) = state.gpu_leases.remove(&id) {
             log_line(&format!(
                 "Reclaimed orphaned Rust-host GPU workload lease '{}' for '{}' after owner PID {:?} exited.",

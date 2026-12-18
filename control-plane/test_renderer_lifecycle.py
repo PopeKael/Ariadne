@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT))
 import server  # noqa: E402
 
 
+@patch.object(server, "NATIVE_VIDEO_ENABLED", False)
 class RendererLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.host_acquire_patch = patch.object(server, "host_acquire_gpu_lease", return_value="renderer-test-lease")

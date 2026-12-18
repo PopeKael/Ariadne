@@ -10,7 +10,8 @@ import uuid
 
 
 class ImageJobs:
-    def __init__(self):
+    def __init__(self, media="image"):
+        self.media = media
         self.lock = threading.RLock()
         self.jobs = {}
         self.latest = None
@@ -31,7 +32,7 @@ class ImageJobs:
                 return {'ok': True, 'job': self.snapshot(request_id)}, 202
             current = self.snapshot()
             if current and current['state'] in {'queued', 'running'}:
-                return {'ok': False, 'message': 'An image is already rendering.', 'job': current}, 409
+                return {'ok': False, 'message': f'A {self.media} is already rendering.', 'job': current}, 409
             job = {'id': request_id, 'state': 'queued', 'stage': 'Waiting for GPU',
                    'started_at': time.time(), 'step': None, 'total_steps': None}
             self.jobs[request_id] = job
@@ -45,11 +46,11 @@ class ImageJobs:
                 job.update(values)
 
         def run():
-            update(state='running', stage='Checking image engine')
+            update(state='running', stage=f'Checking {self.media} engine')
             try:
                 result, status = generate(body, on_progress=update)
             except Exception as exc:
-                result, status = {'ok': False, 'message': f'Image generation failed: {exc}'}, 500
+                result, status = {'ok': False, 'message': f'{self.media.title()} generation failed: {exc}'}, 500
             update(state='completed' if result.get('ok') else 'error',
                    stage='Complete' if result.get('ok') else 'Failed',
                    result=result, http_status=status, finished_at=time.time())

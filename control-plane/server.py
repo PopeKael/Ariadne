@@ -91,6 +91,8 @@ from coding_agent import (
     run_qwen_code_task,
 )
 from avatar_events import clear_status, emit, emit_say, emit_state, host_status
+from native_media import HostMediaProcess
+import native_video
 from librarian_events import LibrarianEventStream
 from librarian_harness import (
     fallback_interpretation,
@@ -479,6 +481,7 @@ VIDEO_RENDERER_ROOT = "/root/lmv-comfyui"
 VIDEO_RENDERER_PYTHON = "/root/lmv-rocm-venv/bin/python"
 VIDEO_RENDERER_APP = "/home/warren/projects/local-music-video-renderer/app.py"
 VIDEO_RENDERER_URL = os.environ.get("ARIADNE_VIDEO_RENDERER_URL", "http://127.0.0.1:8766").rstrip("/")
+NATIVE_VIDEO_ENABLED = os.environ.get("ARIADNE_NATIVE_VIDEO", "0") == "1"
 WAN2GP_LOG = ROOT / "runtime" / "linux-renderer.log"
 IMAGE_ENGINE_ROOT = Path(os.environ.get("ARIADNE_IMAGE_ENGINE_ROOT", r"C:\Users\Warren\ComfyUI-Installs\ComfyUI\ComfyUI"))
 IMAGE_ENGINE_PYTHON = Path(os.environ.get("ARIADNE_IMAGE_ENGINE_PYTHON", str(IMAGE_ENGINE_ROOT / ".venv" / "Scripts" / "python.exe")))
@@ -541,7 +544,7 @@ PROFILE_LOCK = threading.RLock()
 ACTIVE_PROFILE = "RUN"
 INTERACTIVE_PROCESS: subprocess.Popen | None = None
 WAN2GP_PROCESS: subprocess.Popen | None = None
-IMAGE_ENGINE_PROCESS: subprocess.Popen | None = None
+IMAGE_ENGINE_PROCESS: HostMediaProcess | None = None
 IMAGE_GPU_LEASE_ID: str | None = None
 IMAGE_ENGINE_LOCK = threading.RLock()
 IMAGE_ENGINE_STOPPING = False
@@ -557,6 +560,7 @@ ORACLE_GENERATIONS: dict[str, dict[str, object]] = {}
 IMAGE_GENERATION_LOCK = threading.Lock()
 IMAGE_GENERATION_ACTIVE = False
 IMAGE_JOBS = ImageJobs()
+VIDEO_JOBS = ImageJobs("video")
 MUSIC_GENERATION_LOCK = threading.Lock()
 MUSIC_GENERATION_ACTIVE = False
 MUSIC_JOBS_LOCK = threading.RLock()
@@ -3462,7 +3466,7 @@ def lmstudio_status() -> dict[str, object]:
 
 def interactive_ai_status() -> dict[str, object]:
     wan2gp = wan2gp_status()
-    wan2gp["url"] = PUBLIC_ORIGIN + "/workspaces/video/"
+    wan2gp["url"] = "/video" if NATIVE_VIDEO_ENABLED else PUBLIC_ORIGIN + "/workspaces/video/"
     image = image_engine_status()
     process_running = INTERACTIVE_PROCESS is not None and INTERACTIVE_PROCESS.poll() is None
     wsl_running = any(item.get("name") == "Ubuntu-24.04" and item.get("state") == "Running" for item in parse_wsl(run_readonly(["wsl.exe", "--list", "--verbose"])))
@@ -3484,6 +3488,22 @@ def wan2gp_status(*, ignore_transition: bool = False) -> dict[str, object]:
             "detail": GPU_TRANSITION_DETAIL,
             "gpu": transition,
         }
+    if NATIVE_VIDEO_ENABLED:
+        process = WAN2GP_PROCESS
+        if process is not None and process.poll() is None:
+            try:
+                system = json_http(f"{IMAGE_ENGINE_URL}/system_stats")
+                job = VIDEO_JOBS.snapshot() or {}
+                busy = job.get("state") in {"queued", "running"}
+                return {"state": "online", "lifecycle_state": "BUSY" if busy else "READY", "detail": "Native Windows ComfyUI video backend ready.",
+                        "renderer": {"online": True, "device": system.get("devices"), "system": system}, "gpu": transition}
+            except (OSError, ValueError, TypeError, urllib.error.URLError):
+                return {"state": "starting", "lifecycle_state": "WAITING_FOR_HEALTH", "detail": "Native ComfyUI is starting.", "gpu": transition}
+        if process is not None:
+            return {"state": "error", "lifecycle_state": "ERROR", "detail": "Native ComfyUI exited. See the Host native-comfy log.", "gpu": transition}
+        if RENDERER_LIFECYCLE_STATE == "ERROR" and RENDERER_LIFECYCLE_ERROR:
+            return {"state": "error", "lifecycle_state": "ERROR", "detail": RENDERER_LIFECYCLE_ERROR, "gpu": transition}
+        return {"state": "offline", "lifecycle_state": "STOPPED", "detail": "Native Windows ComfyUI video is stopped.", "gpu": transition}
     try:
         renderer = json_http(f"{VIDEO_RENDERER_URL}/api/status")
         if renderer.get("online"):
@@ -4266,10 +4286,11 @@ def generate_music(body: dict[str, object], *, progress_job_id: str | None = Non
 def image_engine_status() -> dict[str, object]:
     global IMAGE_ENGINE_PROCESS
     process = IMAGE_ENGINE_PROCESS
+    if process is None and RENDERER_GPU_LEASE_ID:
+        return {"state": "offline", "lifecycle_state": "STOPPED", "detail": "ComfyUI is reserved for Video.",
+                "gpu": gpu_owner_status()}
     if process is not None and process.poll() is not None:
-        with IMAGE_ENGINE_LOCK:
-            if IMAGE_ENGINE_PROCESS is process:
-                IMAGE_ENGINE_PROCESS = None
+        # The lifecycle watcher owns lease release and clears the reference.
         process = None
     models = image_models_payload()
     try:
@@ -4363,18 +4384,9 @@ def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, obj
                 return {"ok": False, "message": f"GPU is owned or transitioning to {GPU_OWNER.lower()}.", "image": current}
             _set_media_gpu_owner("TRANSITION", "Rust Host is admitting the image workspace.", transition="IMAGE_ADMISSION")
         lease_id = ""
-        log_handle = None
         try:
             lease_id = host_acquire_gpu_lease("image", OLLAMA_URL)
-            IMAGE_ENGINE_LOG.parent.mkdir(parents=True, exist_ok=True)
-            log_handle = IMAGE_ENGINE_LOG.open("a", encoding="utf-8")
-            process = subprocess.Popen(
-                [str(IMAGE_ENGINE_PYTHON), "main.py", "--listen", "127.0.0.1", "--port", str(IMAGE_ENGINE_PORT)],
-                cwd=str(IMAGE_ENGINE_ROOT),
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            process = HostMediaProcess(lease_id, OLLAMA_URL)
             IMAGE_ENGINE_PROCESS = process
             IMAGE_GPU_LEASE_ID = lease_id
             IMAGE_STOP_PENDING = False
@@ -4382,8 +4394,6 @@ def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, obj
         except (OSError, RuntimeError, ValueError, TypeError, urllib.error.URLError, json.JSONDecodeError) as exc:
             IMAGE_ENGINE_PROCESS = None
             IMAGE_GPU_LEASE_ID = None
-            if log_handle is not None:
-                log_handle.close()
             if lease_id:
                 try:
                     host_release_gpu_lease(lease_id, OLLAMA_URL)
@@ -4394,16 +4404,13 @@ def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, obj
                 _set_media_gpu_owner("NONE", "Image workspace admission failed; GPU remains available.")
             announce_media_lifecycle("Image", "ERROR", f"Could not start the managed ComfyUI workspace: {exc}")
             return {"ok": False, "message": str(exc), "image": {**current, "state": "error", "lifecycle_state": "ERROR"}}
-        finally:
-            if log_handle is not None:
-                log_handle.close()
     threading.Thread(target=_watch_image_engine, args=(process, lease_id), daemon=True, name="ariadne-image-lifecycle").start()
     status = image_engine_status()
     announce_media_lifecycle("Image", str(status.get("lifecycle_state") or "STARTING_BACKEND"), str(status.get("detail") or "ComfyUI image process is starting."))
     return {"ok": True, "message": "ComfyUI is starting under a persistent Rust Host GPU lease.", "image": status}
 
 
-def _watch_image_engine(process: subprocess.Popen, lease_id: str) -> None:
+def _watch_image_engine(process: HostMediaProcess, lease_id: str) -> None:
     global IMAGE_ENGINE_PROCESS, IMAGE_GPU_LEASE_ID
     process.wait()
     with IMAGE_ENGINE_LOCK:
@@ -4719,8 +4726,51 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
             stop_image_engine()
 
 
+def generate_native_video(body, on_progress=None):
+    if not NATIVE_VIDEO_ENABLED or not RENDERER_GPU_LEASE_ID or wan2gp_status(ignore_transition=True).get("state") != "online":
+        return {"ok": False, "message": "Start the native Video process first."}, 409
+    lease = RENDERER_GPU_LEASE_ID
+    fields = body["fields"]
+    try:
+        width, height = int(fields.get("width", 640)), int(fields.get("height", 384))
+        frames, fps = int(fields.get("frames", 25)), int(fields.get("fps", 24))
+        seed = int(fields.get("seed", 42))
+        prompt = str(fields.get("prompt", "")).strip()
+        if not prompt or len(prompt) > 4000 or len(fields.get("negative", "")) > 2000:
+            raise ValueError("Enter a prompt of up to 4000 characters.")
+        if width not in (256, 384, 512, 640) or height not in (256, 384, 512, 640):
+            raise ValueError("Choose supported dimensions.")
+        if not 1 <= frames <= 81 or (frames - 1) % 4 or not 1 <= fps <= 30 or not 0 <= seed < 2**63:
+            raise ValueError("Frames must be 4n+1 up to 81, with a valid FPS and seed.")
+        image_name, image = body["image"]
+        suffix = Path(image_name).suffix.lower()
+        if suffix not in {".png", ".jpg", ".jpeg", ".webp"} or len(image) > 20 * 1024 * 1024:
+            raise ValueError("Choose a PNG, JPEG or WebP image under 20 MiB.")
+        audio = body.get("audio")
+        if audio and (Path(audio[0]).suffix.lower() not in {".wav", ".mp3", ".flac", ".m4a"} or len(audio[1]) > 100 * 1024 * 1024):
+            raise ValueError("Choose a supported audio file under 100 MiB.")
+        options = dict(prompt=prompt, negative=fields.get("negative", ""), width=width, height=height,
+                       frames=frames, fps=fps, seed=seed)
+        output = Path(configuration_snapshot()["storage"]["videos"])
+        target = native_video.render(IMAGE_ENGINE_URL, image, suffix, options, output,
+                                     progress=on_progress or (lambda **_: None), audio=audio,
+                                     alive=lambda: WAN2GP_PROCESS is not None and WAN2GP_PROCESS.poll() is None)
+        host_verify_gpu_lease_capacity(lease, 0, OLLAMA_URL)
+        return {"ok": True, "message": "Video candidate rendered.", "filename": target.name}, 200
+    except (ValueError, OSError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "message": str(exc)}, 500
+
+
 def _start_wan2gp_backend() -> dict[str, object]:
     global WAN2GP_PROCESS
+    if NATIVE_VIDEO_ENABLED:
+        if not RENDERER_GPU_LEASE_ID:
+            return {"ok": False, "message": "Native video requires a Host GPU lease."}
+        try:
+            WAN2GP_PROCESS = HostMediaProcess(RENDERER_GPU_LEASE_ID, OLLAMA_URL)
+        except RuntimeError as exc:
+            return {"ok": False, "message": str(exc)}
+        return {"ok": True, "wan2gp": {"state": "starting"}}
 
     def start_renderer_backend() -> dict[str, object]:
         renderer = None
@@ -4816,7 +4866,7 @@ def _renderer_start_worker(operation_id: str) -> None:
         with GPU_ARBITRATION_LOCK:
             GPU_TRANSITION_STATE = "HOST_GPU_ADMISSION"
             GPU_TRANSITION_DETAIL = "Requesting exclusive GPU ownership from Rust Host."
-            RENDERER_LIFECYCLE_STATE = "STARTING_WSL"
+            RENDERER_LIFECYCLE_STATE = "STARTING_BACKEND" if NATIVE_VIDEO_ENABLED else "STARTING_WSL"
         if RENDERER_STOP_REQUESTED:
             raise RuntimeError("Renderer startup was cancelled.")
         # Rust Host performs the exclusive-lease check against active model and
@@ -4828,9 +4878,9 @@ def _renderer_start_worker(operation_id: str) -> None:
         RENDERER_GPU_LEASE_ID = gpu_lease_id
 
         with GPU_ARBITRATION_LOCK:
-            GPU_TRANSITION_STATE = "STARTING_WSL"
-            GPU_TRANSITION_DETAIL = "Starting or adopting Ubuntu 24.04 for the renderer."
-            RENDERER_LIFECYCLE_STATE = "STARTING_WSL"
+            GPU_TRANSITION_STATE = "STARTING_BACKEND" if NATIVE_VIDEO_ENABLED else "STARTING_WSL"
+            GPU_TRANSITION_DETAIL = "Starting native ComfyUI for Video." if NATIVE_VIDEO_ENABLED else "Starting or adopting Ubuntu 24.04 for the renderer."
+            RENDERER_LIFECYCLE_STATE = GPU_TRANSITION_STATE
         backend_start_attempted = True
         result = _start_wan2gp_backend()
         if not result.get("ok"):
@@ -4863,6 +4913,9 @@ def _renderer_start_worker(operation_id: str) -> None:
                     RENDERER_LIFECYCLE_ERROR = None
                 log_renderer_lifecycle("start_complete", operation_id=operation_id, elapsed_seconds=round(time.monotonic() - started, 2), final=status)
                 announce_media_lifecycle("Video", str(status.get("lifecycle_state") or "READY"), str(status.get("detail") or "Video renderer is ready."))
+                if NATIVE_VIDEO_ENABLED and isinstance(WAN2GP_PROCESS, HostMediaProcess):
+                    threading.Thread(target=_watch_native_video, args=(WAN2GP_PROCESS,), daemon=True,
+                                     name="ariadne-native-video-lifecycle").start()
                 return
             if status.get("state") == "error":
                 raise RuntimeError(str(status.get("detail") or "Renderer health check failed."))
@@ -4895,6 +4948,15 @@ def _renderer_start_worker(operation_id: str) -> None:
         announce_media_lifecycle("Video", "ERROR", f"Video renderer startup failed: {exc}" + (f" Rust Host lease release also failed: {release_error}" if release_error else ""))
 
 
+def _watch_native_video(process: HostMediaProcess) -> None:
+    process.wait()
+    while WAN2GP_PROCESS is process:
+        if not renderer_is_busy():
+            stop_wan2gp()
+            return
+        time.sleep(1)
+
+
 def start_wan2gp(*, allow_handoff_recovery: bool = False) -> dict[str, object]:
     global GPU_OWNER, GPU_TRANSITION_STATE, GPU_TRANSITION_DETAIL, GPU_TRANSITION_OPERATION
     global GPU_TRANSITION_STARTED_AT, RENDERER_START_THREAD, RENDERER_OPERATION_ID
@@ -4921,16 +4983,21 @@ def start_wan2gp(*, allow_handoff_recovery: bool = False) -> dict[str, object]:
         GPU_TRANSITION_STARTED_AT = time.monotonic()
         RENDERER_OPERATION_ID = operation_id
         RENDERER_STOP_REQUESTED = False
-        RENDERER_LIFECYCLE_STATE = "STARTING_WSL"
+        RENDERER_LIFECYCLE_STATE = "STARTING_BACKEND" if NATIVE_VIDEO_ENABLED else "STARTING_WSL"
         RENDERER_LIFECYCLE_ERROR = None
         log_renderer_lifecycle("start_requested", operation_id=operation_id, prior=current)
         RENDERER_START_THREAD = threading.Thread(target=_renderer_start_worker, args=(operation_id,), daemon=True, name="ariadne-renderer-start")
         RENDERER_START_THREAD.start()
-        announce_media_lifecycle("Video", "STARTING_WSL", "Preparing the video renderer and shared GPU.")
+        announce_media_lifecycle("Video", RENDERER_LIFECYCLE_STATE, "Preparing the video renderer and shared GPU.")
         return {"ok": True, "operation_id": operation_id, "wan2gp": wan2gp_status()}
 
 def _stop_wan2gp_backend() -> dict[str, object]:
     global WAN2GP_PROCESS
+    if NATIVE_VIDEO_ENABLED:
+        if isinstance(WAN2GP_PROCESS, HostMediaProcess):
+            WAN2GP_PROCESS.terminate()
+        WAN2GP_PROCESS = None
+        return {"ok": True, "wan2gp": wan2gp_status(ignore_transition=True)}
     with PROFILE_LOCK:
         try:
             renderer = json_http(f"{VIDEO_RENDERER_URL}/api/status")
@@ -5024,9 +5091,13 @@ def _renderer_stop_worker(operation_id: str) -> None:
 def stop_wan2gp(*, wait: bool = False) -> dict[str, object]:
     global GPU_OWNER, GPU_TRANSITION_STATE, GPU_TRANSITION_DETAIL, GPU_TRANSITION_OPERATION
     global GPU_TRANSITION_STARTED_AT, RENDERER_STOP_THREAD, RENDERER_OPERATION_ID, RENDERER_STOP_REQUESTED
+    if NATIVE_VIDEO_ENABLED and (VIDEO_JOBS.snapshot() or {}).get("state") in {"queued", "running"}:
+        return {"ok": False, "message": "Video is rendering. Stop the process after the job completes."}
     current = wan2gp_status(ignore_transition=True)
     current_state = str(current.get("state") or "")
     with GPU_ARBITRATION_LOCK:
+        if NATIVE_VIDEO_ENABLED and (VIDEO_JOBS.snapshot() or {}).get("state") in {"queued", "running"}:
+            return {"ok": False, "message": "Video is rendering. Stop the process after the job completes."}
         stop_thread_active = RENDERER_STOP_THREAD is not None and RENDERER_STOP_THREAD.is_alive()
         start_thread_active = RENDERER_START_THREAD is not None and RENDERER_START_THREAD.is_alive()
         renderer_active = current_state in {"online", "starting"} or stop_thread_active or start_thread_active
@@ -5076,6 +5147,8 @@ def stop_interactive_session() -> None:
 
 
 def renderer_is_busy() -> bool:
+    if NATIVE_VIDEO_ENABLED:
+        return (VIDEO_JOBS.snapshot() or {}).get("state") in {"queued", "running"}
     try:
         renderer = json_http(f"{VIDEO_RENDERER_URL}/api/status")
     except (OSError, urllib.error.URLError, ValueError, TypeError, json.JSONDecodeError):
@@ -5522,6 +5595,9 @@ def shutdown_idle_workloads() -> None:
 
 
 def _terminate_process(process: object) -> None:
+    if isinstance(process, HostMediaProcess):
+        process.terminate()
+        return
     if not isinstance(process, subprocess.Popen) or process.poll() is not None:
         return
     try:
@@ -11343,7 +11419,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 return
         length = end - start + 1
         self.send_response(status)
-        self.send_header("Content-Type", "audio/mpeg" if path.suffix.casefold() == ".mp3" else "audio/wav")
+        self.send_header("Content-Type", "video/mp4" if path.suffix.casefold() == ".mp4" else "audio/mpeg" if path.suffix.casefold() == ".mp3" else "audio/wav")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
         if status == 206:
@@ -11477,6 +11553,28 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if not filename or not media:
             raise ValueError("Select a non-empty audio or video file.")
         return fields, filename, media
+
+    def read_video_form(self):
+        content_type = self.headers.get("Content-Type", "")
+        length = int(self.headers.get("Content-Length", "0"))
+        if not content_type.lower().startswith("multipart/form-data;") or not 0 < length <= 122 * 1024 * 1024:
+            raise ValueError("Expected a video form under 122 MiB.")
+        envelope = (f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n").encode("ascii") + self.rfile.read(length)
+        message = BytesParser(policy=email_policy.default).parsebytes(envelope)
+        if not message.is_multipart():
+            raise ValueError("Invalid video form.")
+        result = {"fields": {}}
+        for part in message.iter_parts():
+            key = part.get_param("name", header="content-disposition")
+            filename = part.get_filename()
+            data = part.get_payload(decode=True) or b""
+            if key in {"image", "audio"} and filename and data:
+                result[key] = (Path(filename).name, data)
+            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id"}:
+                result["fields"][key] = data.decode("utf-8")
+        if "image" not in result:
+            raise ValueError("A source image is required.")
+        return result
 
     def workspace_request(self) -> bool:
         for prefix, origin, timeout in (("/workspaces/video/", VIDEO_RENDERER_URL, 30),
@@ -11970,6 +12068,20 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if path == "/api/image/status":
             self.send_json(image_engine_status())
             return
+        if path == "/api/video/job":
+            self.send_json({"ok": True, "job": VIDEO_JOBS.snapshot()})
+            return
+        if path == "/api/video/output":
+            filename = parse_qs(parsed.query).get("filename", [""])[0]
+            if not re.fullmatch(r"ariadne-video-[a-f0-9-]+\.mp4", filename):
+                self.send_json({"ok": False, "message": "Invalid video filename."}, 400)
+                return
+            candidate = Path(configuration_snapshot()["storage"]["videos"]) / filename
+            if not candidate.is_file():
+                self.send_json({"ok": False, "message": "Video not found."}, 404)
+                return
+            self.send_audio_file(candidate)
+            return
         if path == "/api/speech/status":
             self.send_json(SPEECH_STUDIO.status())
             return
@@ -12161,6 +12273,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if path == "/image":
             self.send_asset("image.html", "text/html; charset=utf-8")
             return
+        if path == "/video" and NATIVE_VIDEO_ENABLED:
+            self.send_asset("video.html", "text/html; charset=utf-8")
+            return
         if path == "/music":
             self.send_asset("music.html", "text/html; charset=utf-8")
             return
@@ -12245,6 +12360,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if path == "/create.js":
             self.send_asset("create.js", "text/javascript; charset=utf-8")
             return
+        if path == "/video.js":
+            self.send_asset("video.js", "text/javascript; charset=utf-8")
+            return
         if path == "/image.js":
             self.send_asset("image.js", "text/javascript; charset=utf-8")
             return
@@ -12305,6 +12423,22 @@ class AriadneHandler(BaseHTTPRequestHandler):
             handle(self, path, ROOT / 'runtime' / 'news-service.sqlite3')
             return
         _schedule_session_expiry()
+        if path == "/api/video/generate" and NATIVE_VIDEO_ENABLED:
+            try:
+                body = self.read_video_form()
+                request_id = body["fields"].get("request_id", "")
+                if request_id and not re.fullmatch(r"[a-f0-9]{32}", request_id):
+                    raise ValueError("Invalid video request ID.")
+                with GPU_ARBITRATION_LOCK:
+                    if GPU_OWNER != "RENDERER" or not RENDERER_GPU_LEASE_ID:
+                        self.send_json({"ok": False, "message": "Start Video first."}, 409)
+                        return
+                    body["request_id"] = request_id or uuid.uuid4().hex
+                    result, status = VIDEO_JOBS.start(body, generate_native_video)
+                self.send_json(result, status)
+            except (ValueError, OSError, UnicodeError) as exc:
+                self.send_json({"ok": False, "message": str(exc)}, 400)
+            return
         if (path.startswith("/api/code-lab/") and path != "/api/code-lab/runner/status") or path in {"/api/home/chat/lab-run"}:
             self.send_json({"ok": False, "state": "retired", "message": "The legacy 14B Chat Lab workflow has been retired. Use the coding capability in Chat."}, 410)
             return

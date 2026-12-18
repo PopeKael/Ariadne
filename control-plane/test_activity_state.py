@@ -9,6 +9,20 @@ from activity_state import ActivityStateStream  # noqa: E402
 
 
 class ActivityStateTests(unittest.TestCase):
+    def test_terminal_state_returns_to_idle_without_clearing_a_newer_turn(self):
+        stream = ActivityStateStream(terminal_dwell_seconds=60)
+        try:
+            terminal = stream.publish("one", "error")
+            stream._return_to_idle(terminal)
+            self.assertEqual(stream.current_snapshot().state, "idle")
+            terminal = stream.publish("one", "complete")
+            stream.publish("two", "thinking")
+            stream._return_to_idle(terminal)
+            self.assertEqual(stream.current_snapshot().state, "thinking")
+            self.assertEqual(stream.current_snapshot().chat_id, "two")
+        finally:
+            stream.close()
+
     def test_one_stream_drives_status_snapshot_and_async_avatar_mapping(self):
         emitted = []
         executor = ThreadPoolExecutor(max_workers=1)
