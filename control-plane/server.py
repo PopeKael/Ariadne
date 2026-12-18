@@ -5738,6 +5738,30 @@ def _expire_sessions() -> None:
         _close_session(session_id)
 
 
+_SESSION_SWEEP_LOCK = threading.Lock()
+
+
+def _schedule_session_expiry() -> None:
+    """Keep checkpoint waits and lease release off the HTTP request path."""
+    now = time.monotonic()
+    with SESSION_LOCK:
+        due = any(now - float(session.get("last_seen", 0)) > SESSION_TTL_SECONDS
+                  and not session.get("processing")
+                  and not any(job.get("session_id") == session_id
+                              and job.get("state") in {"running", "releasing"} for job in JOBS.values())
+                  for session_id, session in SESSIONS.items())
+    if not due or not _SESSION_SWEEP_LOCK.acquire(blocking=False):
+        return
+
+    def sweep() -> None:
+        try:
+            _expire_sessions()
+        finally:
+            _SESSION_SWEEP_LOCK.release()
+
+    threading.Thread(target=sweep, name="ariadne-session-expiry", daemon=True).start()
+
+
 def _session(session_id: object) -> dict[str, object] | None:
     if not isinstance(session_id, str) or not session_id:
         return None
@@ -11584,7 +11608,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if path == "/api/home/news/seen":
             self.send_json({"ok": True, "today": home_today_payload({}, seen_only=True)})
             return
-        _expire_sessions()
+        _schedule_session_expiry()
         if path == "/api/home/tools":
             self.send_json(home_tools_payload())
             return
@@ -12089,6 +12113,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if path == "/page-shell.css":
             self.send_asset("page-shell.css", "text/css; charset=utf-8")
             return
+        if path == "/vault-workspace.js":
+            self.send_asset("vault-workspace.js", "text/javascript; charset=utf-8")
+            return
         if path == "/page-shell.js":
             self.send_asset("page-shell.js", "text/javascript; charset=utf-8")
             return
@@ -12160,7 +12187,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
             from news_discord_admin import handle
             handle(self, path, ROOT / 'runtime' / 'news-service.sqlite3')
             return
-        _expire_sessions()
+        _schedule_session_expiry()
         if (path.startswith("/api/code-lab/") and path != "/api/code-lab/runner/status") or path in {"/api/home/chat/lab-run"}:
             self.send_json({"ok": False, "state": "retired", "message": "The legacy 14B Chat Lab workflow has been retired. Use the coding capability in Chat."}, 410)
             return

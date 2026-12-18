@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const source = fs.readFileSync(__dirname + '/app.js', 'utf8');
+const source = fs.readFileSync(__dirname + '/vault-workspace.js', 'utf8');
 const body = source.slice(source.indexOf('function activateVaultSession('), source.indexOf('async function startVaultSession('));
 assert.doesNotMatch(source, /sessionStorage\.getItem/);
 assert.match(source, /monitorAttachedVaultJob\(session.job\)/);

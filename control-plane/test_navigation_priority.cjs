@@ -16,7 +16,7 @@ async function check() {
   const doc = {body: {childNodes: [], className: ''}, documentElement: {className: ''}, title: 'Tools'};
   const context = vm.createContext({
     AbortController, URL, performance, bar,
-    current: {key: '/configuration', root: root(), scope: {setActive() {}, pauseReads() {}, resumeReads() {}}, lifecycle: {}},
+    current: {key: '/configuration', root: root(), scope: {writing: true, setActive() {}, pauseReads() {}, resumeReads() {}}, lifecycle: {canLeave: () => true}},
     sequence: 0, index: 0, undoPop: false,
     routes: {'/plugins': {scripts: []}, '/workshop': {scripts: []}},
     pages: new Map([['/workshop', {doc, styles: []}]]), instances: new Map(),
@@ -59,17 +59,19 @@ async function checkReadLifecycle() {
   const read = scope.api.fetch('/api/configuration/health');
   const job = scope.api.fetch('/api/vault/jobs/123');
   const write = scope.api.fetch('/api/configuration', {method: 'POST'});
+  const launch = scope.api.fetch('/launch/lmstudio');
   scope.pauseReads();
   await assert.rejects(read, /aborted/);
   assert.equal(requests[1].options.signal.aborted, false);
   assert.equal(requests[2].options.signal, undefined);
+  assert.equal(requests[3].options.signal, undefined, "an explicit launch continues after navigation");
   await assert.rejects(scope.api.fetch('/api/home/adaptive'), /Workspace navigation/);
-  requests[1].resolve('job'); requests[2].resolve('saved');
-  assert.deepEqual(await Promise.all([job, write]), ['job', 'saved']);
+  requests[1].resolve('job'); requests[2].resolve('saved'); requests[3].resolve('launched');
+  assert.deepEqual(await Promise.all([job, write, launch]), ['job', 'saved', 'launched']);
   scope.resumeReads();
   const refreshed = scope.api.fetch('/api/configuration/health');
-  assert.equal(requests[3].options.signal.aborted, false);
-  requests[3].resolve('fresh'); assert.equal(await refreshed, 'fresh');
+  assert.equal(requests[4].options.signal.aborted, false);
+  requests[4].resolve('fresh'); assert.equal(await refreshed, 'fresh');
   scope.destroy();
   console.log('Navigation cancels view reads while preserving job monitoring and writes.');
 }

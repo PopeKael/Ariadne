@@ -174,7 +174,7 @@ class ConfigurationPageTests(unittest.TestCase):
         self.assertIn('if (!requestedPluginId)', javascript)
         self.assertIn('id="configuration-dialog"', html)
         vault_html = Path(__file__).with_name("knowledge-vault.html").read_text(encoding="utf-8")
-        vault_js = Path(__file__).with_name("app.js").read_text(encoding="utf-8")
+        vault_js = Path(__file__).with_name("vault-workspace.js").read_text(encoding="utf-8")
         self.assertIn('/knowledge-vault#filing-assistant', javascript)
         self.assertNotIn('id="cleanup-preview-run"', javascript)
         for control in ("cleanup-preview-run", "cleanup-apply-run", "cleanup-filing-report"):

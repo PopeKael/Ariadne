@@ -1,8 +1,8 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const source = fs.readFileSync(__dirname + "/app.js", "utf8");
-const filing = source.slice(source.indexOf("// Filing uses the same saved configuration"));
+const source = fs.readFileSync(__dirname + "/vault-workspace.js", "utf8");
+const filing = source.slice(source.indexOf("// Filing uses the same saved configuration"), source.indexOf("\n  setupVaultControls();"));
 const nodes = new Map(), events = new Map(), requests = [], beacons = [];
 function node(id) {
   if (!nodes.has(id)) nodes.set(id, {

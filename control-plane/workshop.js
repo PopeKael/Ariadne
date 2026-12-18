@@ -22,5 +22,5 @@ document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshOra
 launch.addEventListener("click",async()=>{launch.disabled=true;feedback.textContent="Requesting LM Studio launch…";try{const response=await fetch("/launch/lmstudio",{cache:"no-store"}),payload=await response.json();if(!response.ok)throw new Error(payload.detail||`HTTP ${response.status}`);feedback.className="card-feedback success";feedback.textContent=payload.detail||"Launch requested."}catch(error){feedback.className="card-feedback error";feedback.textContent=error.message}finally{launch.disabled=false}});
 models();refreshOracle();
 
-return {resume() { models(); refreshOracle(); }, canLeave: () => !oracleBusy && !launch.disabled};
+return {resume() { models(); refreshOracle(); }, keepAlive: () => oracleBusy || launch.disabled, canLeave: () => true};
 });

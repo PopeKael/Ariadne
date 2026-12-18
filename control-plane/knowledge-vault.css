@@ -35,7 +35,7 @@
 .vault-panel .badge.starting{color:var(--yellow);background:rgba(240,198,110,.13)}
 .vault-page-footer{padding-top:16px;color:var(--muted);font-size:11px}
 #vault-loading-gate{display:none}
-html.vault-gate-pending #vault-loading-gate{display:grid;place-items:center;padding:12px 20px}
+#vault-loading-gate:not([hidden]){display:grid;place-items:center;padding:12px 20px}
 .vault-gate-card{width:min(560px,100%);padding:34px 30px;border:1px solid #274365;border-radius:18px;background:rgba(7,16,32,.96);box-shadow:0 24px 90px rgba(0,0,0,.45);text-align:center}
 .vault-gate-spinner{display:block;width:42px;height:42px;margin:0 auto 22px;border:3px solid rgba(104,216,219,.22);border-top-color:var(--cyan);border-radius:50%;animation:vault-gate-spin .9s linear infinite}
 .vault-gate-card h1{margin:0;font-size:20px;line-height:1.35}
@@ -59,3 +59,48 @@ html.vault-gate-pending #vault-loading-gate{display:grid;place-items:center;padd
 .vault-gate-card button{margin-top:8px}
 .vault-log{margin-top:12px}
 .vault-log summary{cursor:pointer;color:var(--muted);font-size:12px}
+
+/* Filing controls share the Setup presentation, scoped to the Vault workspace. */
+.vault-extra{--config-muted:var(--muted);--config-teal:var(--cyan);--config-ink:var(--text);--config-green:#76dda4;--config-red:#ff8d92}
+.vault-extra [hidden]{display:none!important}
+.vault-extra .field-status{color:var(--config-muted);font-size:11px;min-height:17px}
+.vault-extra .field-status.ready,.vault-extra .field-status.success{color:var(--config-green)}
+.vault-extra .field-status.attention{color:var(--config-red)}
+.vault-extra .configuration-note{margin:17px 0 0;color:var(--config-muted);font-size:12px}
+.vault-extra .secondary-button{border:1px solid #3a6270;border-radius:8px;padding:9px 12px;color:var(--config-ink);text-decoration:none;background:rgba(19,48,59,.55);font-weight:700;font-size:13px}
+.vault-extra .secondary-button:hover{border-color:var(--config-teal);background:rgba(105,213,210,.12)}
+.vault-extra .active-vault-badge{color:var(--config-muted);font-size:11px;font-weight:800;letter-spacing:1px;border:1px solid #3b6572;border-radius:99px;padding:5px 8px;white-space:nowrap}
+.vault-extra .active-vault-badge.active{color:var(--config-green);border-color:rgba(118,221,164,.45);background:rgba(118,221,164,.08)}
+.vault-extra .active-vault-badge.attention{color:var(--config-red);border-color:rgba(255,141,146,.45)}
+.vault-extra .primary-button{border:0;border-radius:8px;padding:10px 15px;background:linear-gradient(135deg,#63cfcf,#4fa7b1);color:#061118;font:inherit;font-weight:800;cursor:pointer}
+.vault-extra .primary-button:hover{filter:brightness(1.08)}
+.vault-extra .cleanup-run-actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}
+.vault-extra .cleanup-run-actions button:disabled{opacity:.45;cursor:not-allowed}
+.vault-extra .cleanup-run-summary{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:9px;margin:16px 0 0}
+.vault-extra .cleanup-run-summary div{border:1px solid rgba(37,64,77,.9);border-radius:9px;background:rgba(4,17,25,.45);padding:10px}
+.vault-extra .cleanup-run-summary dt{color:var(--config-muted);font-size:11px}
+.vault-extra .cleanup-run-summary dd{margin:4px 0 0;font-size:17px;font-weight:800}
+.vault-extra .cleanup-filing-report-wrap{margin-top:16px;border-top:1px solid rgba(37,64,77,.75);padding-top:14px}
+.vault-extra .cleanup-report-heading{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:9px}
+.vault-extra .cleanup-report-heading h4{margin:0;font-size:14px}
+.vault-extra .cleanup-report-heading span{color:var(--config-muted);font-size:11px}
+.vault-extra .cleanup-filing-report{display:grid;gap:7px}
+.vault-extra .cleanup-report-record{border:1px solid rgba(37,64,77,.9);border-radius:8px;background:rgba(4,17,25,.45);padding:9px 10px;min-width:0}
+.vault-extra .cleanup-report-main{display:flex;align-items:center;gap:9px;min-width:0}
+.vault-extra .cleanup-report-status{flex:none;color:var(--config-teal);font-size:10px;font-weight:800;letter-spacing:1px}
+.vault-extra .cleanup-report-file{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.vault-extra .cleanup-report-route{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:8px;margin-top:4px;color:var(--config-muted);font:11px/1.35 Consolas,"Cascadia Code",monospace}
+.vault-extra .cleanup-report-route span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vault-extra .cleanup-report-route span:nth-child(2){color:var(--config-teal);text-align:center}
+.vault-extra .cleanup-report-reason{margin:5px 0 0;color:var(--config-muted);font-size:11px;overflow-wrap:anywhere}
+.vault-extra .cleanup-report-record.status-duplicate{border-color:rgba(225,184,121,.55)}
+.vault-extra .cleanup-report-record.status-failed{border-color:rgba(255,141,146,.6)}
+.vault-extra .cleanup-report-record.status-moved{border-color:rgba(118,221,164,.4)}
+.vault-extra .cleanup-run-output-wrap{margin-top:14px;border-top:1px solid rgba(37,64,77,.75);padding-top:11px;color:var(--config-muted);font-size:12px}
+.vault-extra .cleanup-run-output-wrap pre{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--config-muted);font:12px/1.45 Consolas,"Cascadia Code",monospace}
+.vault-extra .cleanup-report-heading h3{margin:0;font-size:14px}
+.vault-extra .cleanup-report-status{border:1px solid #31516e;border-radius:99px;padding:3px 7px}
+.vault-extra .status-failed .cleanup-report-status{color:#ff8d92}
+.vault-extra .status-moved .cleanup-report-status{color:#76dda4}
+.vault-extra .status-duplicate .cleanup-report-status{color:#e1b879}
+@media(max-width:700px){.vault-extra .cleanup-run-summary{grid-template-columns:1fr 1fr}}

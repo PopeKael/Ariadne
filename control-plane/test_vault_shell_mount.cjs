@@ -1,0 +1,31 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const source = fs.readFileSync(__dirname + "/vault-workspace.js", "utf8");
+let factory;
+const requests = [];
+const node = {
+  hidden: false, textContent: "", classList: {add() {}, remove() {}, toggle() {}},
+  querySelector() { return this; }, addEventListener() {}
+};
+const window = {
+  addEventListener() {}, dispatchEvent() {}, confirm: () => false
+};
+const context = vm.createContext({
+  window: {ariadneWorkspaceRuntime: {define(name, fn) { assert.equal(name, "vault"); factory = fn; }}},
+  CustomEvent: class {}, Blob, setTimeout, clearTimeout, setInterval, clearInterval,
+  Date, URL, console
+});
+vm.runInContext(source, context);
+const document = {querySelector: () => node, querySelectorAll: () => [], getElementById: () => node};
+const scope = {
+  document, window, navigator: {}, setTimeout, clearTimeout, setInterval, clearInterval,
+  fetch(url) { requests.push(url); return new Promise(() => {}); }
+};
+const lifecycle = factory(scope);
+assert.equal(lifecycle.keepAlive(), true);
+assert.equal(typeof lifecycle.resume, "function");
+assert.ok(requests.includes("/api/session/start"));
+assert.ok(requests.includes("/api/plugins/cleanup"));
+assert.ok(requests.includes("/api/vault/evidence"));
+console.log("Vault mounts immediately with session, filing and evidence requests stalled.");

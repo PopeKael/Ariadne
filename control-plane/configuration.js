@@ -72,6 +72,7 @@ function setInterestFormStatus(message, tone = "quiet") {
 }
 
 function showConfigurationDialog({title, message, tone = "info", confirmLabel = "OK", cancelLabel = "Cancel", requireConfirmation = false}) {
+  if (!scope.attached) return Promise.resolve(false);
   const dialog = document.querySelector("#configuration-dialog");
   if (!dialog) return Promise.resolve(false);
   const confirm = document.querySelector("#configuration-dialog-confirm");
@@ -1184,13 +1185,13 @@ function refresh(preserve = false) {
 refresh();
 return {
   resume() { if (!dirty) refresh(true); },
-  keepAlive: () => false,
+  keepAlive: () => scope.writing,
   blockUnload: () => false,
   canLeave() {
-
+    if (scope.writing) return window.confirm("A configuration change is being saved. Leave while it finishes?");
     return !dirty || window.confirm("Discard unsaved configuration changes?");
   },
-  discardOnLeave() { return dirty; },
+  discardOnLeave() { return dirty && !scope.writing; },
   suspend() {}
 };
 });

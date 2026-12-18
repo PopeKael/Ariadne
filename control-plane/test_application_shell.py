@@ -39,7 +39,7 @@ class ApplicationShellTests(unittest.TestCase):
         self.assertIn('location.assign(url.href)', shell)
         self.assertIn('window.ariadneWorkspaceRuntime.define("plugins"', plugin)
         self.assertIn('loadPlugins(signal)', plugin)
-        self.assertNotIn('"/knowledge-vault": {name:', shell)
+        self.assertIn('"/knowledge-vault": {name: "vault", scripts: ["/vault-workspace.js"]}', shell)
         self.assertIn('new AbortController()', shell)
         self.assertIn('instances.get(key)', shell)
 
@@ -50,7 +50,10 @@ class ApplicationShellTests(unittest.TestCase):
         self.assertIn("--ariadne-shell-height", css)
         self.assertIn(".vault-local-nav{position:sticky", vault_css)
         self.assertNotIn("visibility:hidden!important", vault_css)
-        self.assertIn("html.vault-gate-pending #vault-loading-gate", vault_css)
+        self.assertIn("#vault-loading-gate:not([hidden])", vault_css)
+        for selector in (".primary-button", ".secondary-button", ".active-vault-badge",
+                         ".cleanup-run-summary", ".cleanup-report-record", ".cleanup-report-status"):
+            self.assertIn(".vault-extra " + selector, vault_css)
 
     def test_shell_routes_and_assets_are_served(self):
         import server

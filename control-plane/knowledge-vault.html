@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="/page-shell.css">
 </head>
 <body class="ariadne-page vault-workspace-page">
-  <div id="vault-loading-gate" role="status" aria-live="polite" aria-atomic="true">
+  <div id="vault-loading-gate" role="status" aria-live="polite" aria-atomic="true" hidden>
     <div class="vault-gate-card">
       <span class="vault-gate-spinner" aria-hidden="true"></span>
       <h1 id="vault-gate-title">Please wait. We are loading the model.</h1>
@@ -75,7 +75,7 @@
         <p id="cleanup-run-status" class="field-status" role="status" aria-live="polite">Reading saved configuration…</p>
         <dl id="cleanup-run-summary" class="cleanup-run-summary" hidden></dl>
         <section id="cleanup-filing-report-wrap" class="cleanup-filing-report-wrap" hidden aria-labelledby="cleanup-filing-report-heading"><div class="cleanup-report-heading"><h3 id="cleanup-filing-report-heading">Filing report</h3><span id="cleanup-filing-report-count"></span></div><div id="cleanup-filing-report" class="cleanup-filing-report"></div></section>
-        <details id="cleanup-run-output-wrap" hidden><summary>Technical details</summary><pre id="cleanup-run-output"></pre></details>
+        <details id="cleanup-run-output-wrap" class="cleanup-run-output-wrap" hidden><summary>Technical details</summary><pre id="cleanup-run-output"></pre></details>
       </section>
       <section class="panel vault-extra" id="live-vault-evidence" aria-labelledby="vault-evidence-heading">
         <div class="section-head"><div><h2 id="vault-evidence-heading">Live Vault evidence</h2><p id="vault-source-note">Checking the active source…</p></div><span class="active-vault-badge" id="vault-active-badge">Checking</span></div>
@@ -86,6 +86,6 @@
     <footer class="vault-page-footer">Knowledge Vault ingestion plugin · Rust Host manages model and GPU ownership</footer>
   </div>
   <script src="/page-shell.js"></script>
-  <script src="/app.js"></script>
+  <script src="/vault-workspace.js"></script>
 </body>
 </html>

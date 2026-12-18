@@ -102,7 +102,9 @@
   const routes = {
     "/about": {name: "about", scripts: []},
     "/plugins": {name: "plugins", scripts: ["/plugin.js"]},
+    "/knowledge-vault": {name: "vault", scripts: ["/vault-workspace.js"]},
     "/configuration": {name: "configuration", scripts: ["/configuration-state.js", "/configuration.js"]},
+    "/setup": {name: "configuration", scripts: ["/configuration-state.js", "/configuration.js"]},
     "/workshop": {name: "workshop", scripts: ["/workshop.js"]},
     "/create": {name: "create", scripts: ["/create.js"]},
     "/model-lab": {name: "model-lab", scripts: ["/model-lab.js"]}
@@ -161,11 +163,12 @@
     async function scopedFetch(input, options = {}) {
       const method = String(options.method || "GET").toUpperCase();
       // Heartbeats maintain an existing session and must not lock navigation.
-      const write = method !== "GET" && method !== "HEAD" && input !== "/api/session/heartbeat";
+      const write = (method !== "GET" && method !== "HEAD" && input !== "/api/session/heartbeat")
+        || String(input).startsWith("/launch/");
       if (!write && input === "/api/model-control") return window.ariadneRuntime.modelControl();
       // Job monitoring must survive navigation. Other reads belong to this view
       // and can be cancelled as soon as the user selects another workspace.
-      const viewRead = (method === "GET" || method === "HEAD") && !String(input).startsWith("/api/vault/jobs/");
+      const viewRead = !write && (method === "GET" || method === "HEAD") && !String(input).startsWith("/api/vault/jobs/");
       if (viewRead && readsPaused) throw new DOMException("Workspace navigation", "AbortError");
       if (write) writes++;
       try {
@@ -178,6 +181,7 @@
       api: {document: scopedDocument, window: scopedWindow, fetch: scopedFetch, signal: controller.signal,
         get attached() { return root.isConnected; },
         get readsPaused() { return readsPaused; },
+        get writing() { return writes > 0; },
         setInterval: interval, setTimeout: timeout, clearInterval: clear, clearTimeout: clear, navigator,
         peek: key => reads.get(key), remember: (key, data) => { if (allowedReads.has(key)) reads.set(key, {data, at: Date.now()}); },
         invalidate: () => reads.clear()},
@@ -251,14 +255,6 @@
   function applyStyles(paths) {
     for (const [path, link] of styles) link.media = path === "/page-shell.css" || paths.includes(path) ? "all" : "not all";
   }
-  function canLeave() {
-    if (!current?.scope) return true;
-    if (current.scope.writing || current.lifecycle.canLeave?.() === false) {
-      trace("navigation-blocked");
-      return false;
-    }
-    return true;
-  }
   function updateNav() {
     const nav = bar.querySelector("nav");
     nav.querySelectorAll("a").forEach(link => {
@@ -273,12 +269,6 @@
     if (key === current?.key) return;
     const id = sequence, request = new AbortController(), started = performance.now();
     navigationRequest = request;
-    if (current?.scope?.writing) {
-      navigationRequest = null;
-      if (current.scope.readsPaused) { current.scope.resumeReads(); current.lifecycle.resume?.(); }
-      if (mode === "pop") { undoPop = true; history.go(index - targetIndex); }
-      return;
-    }
     const previous = current;
     previous?.scope?.pauseReads();
     bar.setAttribute("aria-busy", "true");
@@ -298,7 +288,7 @@
       for (const script of routes[url.pathname].scripts) await ensureScript(script);
       if (id !== sequence) return;
       // Recheck after asynchronous loading so edits or operations begun during it survive.
-      if (current?.scope?.writing || current?.lifecycle.canLeave?.({recheck: true}) === false) {
+      if (current?.lifecycle.canLeave?.({recheck: true}) === false) {
         trace("navigation-blocked", {key});
         if (mode === "pop") { undoPop = true; history.go(index - targetIndex); }
         return;
@@ -368,6 +358,8 @@
     if (bar.contains(link)) {
       cancelNavigation();
       if (url.pathname + url.search !== current?.key) current?.scope?.pauseReads();
+      // Workspace handlers must never intercept a global menu selection.
+      event.stopPropagation();
     }
     if (!current || url.hash || !routes[url.pathname] || !routes[location.pathname]) return;
     if (url.pathname + url.search === current.key) {
@@ -392,7 +384,7 @@
     void navigate(new URL(location.href), "pop", event.state.ariadneIndex);
   });
   window.addEventListener("beforeunload", event => {
-    if (current?.scope?.writing || current?.lifecycle.blockUnload?.()) {
+    if (current?.lifecycle.blockUnload?.()) {
       event.preventDefault(); event.returnValue = "";
     }
   });
