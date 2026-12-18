@@ -1,9 +1,9 @@
 (function () {
   "use strict";
-  const routes = [["Home","/",["/","/home"]],["Chat","/chat",["/chat"]],["Create","/create",["/create"]],["Vault","/knowledge-vault",["/knowledge-vault"],"vault-nav-link"],["Tools","/plugins",["/plugins","/rabbit-hole","/watchlist"]],["Workshop","/workshop",["/workshop"],"workshop-link"],["Model Lab","/model-lab",["/model-lab"],"model-lab-link"],["Setup","/configuration",["/configuration","/setup","/configuration/avatar"]],["System","/system-details",["/system-details","/details","/index.html"]],["About","/about",["/about"]]];
+  const routes = [["Home","/home",["/home"]],["Chat","/chat",["/chat"]],["Create","/create",["/create","/image","/music","/sequence","/speech"]],["Vault","/knowledge-vault",["/knowledge-vault"],"vault-nav-link"],["Tools","/plugins",["/plugins","/rabbit-hole","/watchlist","/camera-console","/news-service"]],["Workshop","/workshop",["/workshop"],"workshop-link"],["Model Lab","/model-lab",["/model-lab"],"model-lab-link"],["Setup","/configuration",["/configuration","/setup","/configuration/avatar"]],["System","/system-details",["/","/system-details","/details","/index.html"]],["About","/about",["/about"]]];
   function make(tag,className,text){const node=document.createElement(tag);if(className)node.className=className;if(text!==undefined)node.textContent=text;return node}
   function addRuntimeChip(root,label,value,id){const chip=make("span","ariadne-runtime-chip");chip.id=id;chip.append(make("span","chip-label",label),make("span","chip-value",value));root.append(chip);return chip}
-  const bar=make("header","ariadne-appbar"),inner=make("div","ariadne-appbar-inner"),brand=make("a","ariadne-appbrand");brand.href="/";brand.setAttribute("aria-label","Ariadne Home");
+  const bar=make("header","ariadne-appbar"),inner=make("div","ariadne-appbar-inner"),brand=make("a","ariadne-appbrand");brand.href="/home";brand.setAttribute("aria-label","Ariadne Home");
   const brandCopy=make("span","ariadne-appbrand-copy");brandCopy.append(make("strong","","Ariadne"),make("small","","Local production system"));brand.append(make("span","ariadne-appbrand-mark","◈"),brandCopy);
   const nav=make("nav","ariadne-primary-nav");nav.setAttribute("aria-label","Primary Ariadne navigation");const currentPath=window.location.pathname;
   routes.forEach(([label,href,matches,extraClass])=>{const link=make("a",extraClass||"",label);link.href=href;if(matches.includes(currentPath)){link.classList.add("active");link.setAttribute("aria-current","page")}nav.append(link)});
@@ -77,5 +77,115 @@
   });
   window.addEventListener("focus", refreshRuntime);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshRuntime(); void loadModelControl(); } });
+  function updateNavigation() {
+    nav.querySelectorAll("a").forEach((link, index) => {
+      const active = routes[index][2].includes(window.location.pathname);
+      link.classList.toggle("active", active);
+      if (active) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
+  }
+  // Only these two workspaces have a mountable lifecycle. All other routes
+  // retain ordinary navigation until their session and timer ownership is audited.
+  const pilotRoutes = new Set(["/about", "/plugins"]);
+  let navigationSequence = 0;
+  let navigationPending = false;
+  let workspaceCleanup = location.pathname === "/plugins"
+    ? () => window.ariadnePluginWorkspace?.unmount() : null;
+  const sharedStyles = new Set(["/page-shell.css"]);
+  function workspaceStyles(doc) {
+    return [...doc.querySelectorAll('head link[rel="stylesheet"]')]
+      .map(link => new URL(link.getAttribute("href"), location.origin).pathname)
+      .filter(path => !sharedStyles.has(path));
+  }
+  let currentStyles = workspaceStyles(document);
+  async function prepareStyles(paths) {
+    const added = [];
+    try {
+      for (const path of paths) {
+        if (currentStyles.includes(path)) continue;
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = path;
+        await new Promise((resolve, reject) => {
+          link.onload = resolve;
+          link.onerror = reject;
+          document.head.append(link);
+        }).catch(() => { link.remove(); throw new Error("Workspace styles unavailable"); });
+        added.push(link);
+      }
+      return added;
+    } catch (error) { added.forEach(link => link.remove()); throw error; }
+  }
+  async function loadPluginWorkspace() {
+    if (window.ariadnePluginWorkspace) return;
+    await new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "/plugin.js";
+      script.onload = resolve;
+      script.onerror = reject;
+      document.head.append(script);
+    });
+    if (!window.ariadnePluginWorkspace) throw new Error("Tools workspace unavailable");
+  }
+  async function navigateWorkspace(url, historyMode) {
+    const sequence = ++navigationSequence;
+    navigationPending = true;
+    let added = [];
+    try {
+      const response = await fetch(url.href, {cache: "no-store", headers: {"Accept": "text/html"}});
+      if (!response.ok) throw new Error("Workspace unavailable");
+      const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+      if (!doc.querySelector("main") || !doc.querySelector('script[src="/page-shell.js"]'))
+        throw new Error("Unsupported workspace");
+      if (url.pathname === "/plugins") await loadPluginWorkspace();
+      if (sequence !== navigationSequence) return;
+      const styles = workspaceStyles(doc);
+      added = await prepareStyles(styles);
+      if (sequence !== navigationSequence) { added.forEach(link => link.remove()); return; }
+      const content = [...doc.body.childNodes].filter(node =>
+        !(node.nodeType === 1 && node.tagName === "SCRIPT"));
+      if (typeof workspaceCleanup === "function") workspaceCleanup();
+      workspaceCleanup = null;
+      [...document.body.childNodes].filter(node => node !== bar).forEach(node => node.remove());
+      document.body.append(...content.map(node => document.importNode(node, true)));
+      document.body.className = doc.body.className + " has-ariadne-shell";
+      document.documentElement.className = doc.documentElement.className;
+      document.title = doc.title;
+      for (const link of document.querySelectorAll('head link[rel="stylesheet"]')) {
+        const path = new URL(link.href).pathname;
+        if (!sharedStyles.has(path) && !styles.includes(path)) link.remove();
+      }
+      currentStyles = styles;
+      if (historyMode === "push") history.pushState({ariadneWorkspace: true}, "", url);
+      updateNavigation();
+      if (url.pathname === "/plugins") workspaceCleanup = window.ariadnePluginWorkspace.mount();
+      const main = document.querySelector("main");
+      if (main) { main.tabIndex = -1; main.focus({preventScroll: true}); }
+      window.scrollTo(0, 0);
+    } catch (_error) {
+      added.forEach(link => link.remove());
+      if (sequence === navigationSequence) {
+        if (historyMode === "pop") location.reload();
+        else location.assign(url.href);
+      }
+    } finally { if (sequence === navigationSequence) navigationPending = false; }
+  }
+  document.addEventListener("click", event => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey ||
+        event.shiftKey || event.altKey) return;
+    const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
+    if (!link || link.target || link.hasAttribute("download")) return;
+    const url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || url.hash || url.search ||
+        !pilotRoutes.has(location.pathname) || !pilotRoutes.has(url.pathname) ||
+        url.pathname === location.pathname) return;
+    event.preventDefault();
+    void navigateWorkspace(url, "push");
+  });
+  window.addEventListener("popstate", () => {
+    if (pilotRoutes.has(location.pathname)) void navigateWorkspace(new URL(location.href), "pop");
+    else if (navigationPending) location.reload();
+  });
   loadModelControl();refreshRuntime();window.setInterval(refreshRuntime,5000);window.setInterval(loadModelControl,30000);
 })();

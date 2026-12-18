@@ -35,8 +35,9 @@
 .vault-panel .badge.starting{color:var(--yellow);background:rgba(240,198,110,.13)}
 .vault-page-footer{padding-top:16px;color:var(--muted);font-size:11px}
 html.vault-gate-pending body{overflow:hidden}
-html.vault-gate-pending body>:not(#vault-loading-gate){visibility:hidden!important}
-html.vault-gate-pending #vault-loading-gate{position:fixed;inset:0;z-index:100000;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at 50% 38%,#17264b 0,#050b18 54%,#030712 100%);visibility:visible}
+html.vault-gate-pending body>:not(#vault-loading-gate):not(.ariadne-appbar){visibility:hidden!important}
+html.vault-gate-pending .ariadne-appbar{z-index:100001}
+html.vault-gate-pending #vault-loading-gate{position:fixed;inset:var(--ariadne-shell-height,108px) 0 0;z-index:100000;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at 50% 38%,#17264b 0,#050b18 54%,#030712 100%);visibility:visible}
 .vault-gate-card{width:min(560px,100%);padding:34px 30px;border:1px solid #274365;border-radius:18px;background:rgba(7,16,32,.96);box-shadow:0 24px 90px rgba(0,0,0,.45);text-align:center}
 .vault-gate-spinner{display:block;width:42px;height:42px;margin:0 auto 22px;border:3px solid rgba(104,216,219,.22);border-top-color:var(--cyan);border-radius:50%;animation:vault-gate-spin .9s linear infinite}
 .vault-gate-card h1{margin:0;font-size:20px;line-height:1.35}

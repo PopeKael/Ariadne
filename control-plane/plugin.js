@@ -1,3 +1,7 @@
+(function () {
+"use strict";
+let controller = null;
+
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -84,21 +88,37 @@ function renderActivity(payload) {
   }));
 }
 
-async function loadPlugins() {
+async function loadPlugins(signal) {
   const status = document.querySelector("#plugin-status");
   try {
-    const response = await fetch("/api/plugins", {cache: "no-store"});
+    const response = await fetch("/api/plugins", {cache: "no-store", signal});
     if (!response.ok) throw new Error(`Registry returned HTTP ${response.status}`);
     const payload = await response.json();
+    if (signal.aborted) return;
     renderPlugins(payload);
     renderActivity(payload);
     const broken = (payload.plugins || []).filter(item => item.status === "invalid").length;
     status.textContent = broken ? `${broken} manifest needs attention; Ariadne remains available.` : "Registry loaded successfully.";
     if (payload.discovery_errors?.length) status.textContent += ` ${payload.discovery_errors.length} location warning(s).`;
   } catch (error) {
+    if (signal.aborted) return;
     document.querySelector("#plugin-list").replaceChildren(el("div", "plugin-empty plugin-error", `Plugin registry unavailable: ${error.message}`));
     status.textContent = "The capability inventory could not be loaded.";
   }
 }
 
-loadPlugins();
+function unmount() {
+  controller?.abort();
+  controller = null;
+}
+
+function mount() {
+  unmount();
+  controller = new AbortController();
+  void loadPlugins(controller.signal);
+  return unmount;
+}
+
+window.ariadnePluginWorkspace = {mount, unmount};
+if (document.querySelector("#plugin-list")) mount();
+})();

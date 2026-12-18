@@ -765,6 +765,8 @@ function applyConfigurationView(selectedPlugin) {
   const title = document.querySelector("#configuration-page-title");
   const description = document.querySelector("#configuration-page-description");
   const back = document.querySelector("#back-link");
+  const tools = document.querySelector("#return-to-tools");
+  if (tools) tools.hidden = !focused;
   if (focused) {
     if (title) title.textContent = focusCleanupWorkflow && selectedPlugin?.plugin_id === "cleanup" ? "Filing Assistant · Preview" : selectedPlugin ? `${selectedPlugin.name || selectedPlugin.plugin_id} Configuration` : "Plugin Configuration";
     if (description) description.textContent = focusCleanupWorkflow && selectedPlugin?.plugin_id === "cleanup" ? "Review the saved filing plan, then choose whether to preview or apply it." : selectedPlugin ? "Configure this installed plugin without waiting for live system diagnostics." : "The requested plugin settings are not available.";

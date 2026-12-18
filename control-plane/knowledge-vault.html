@@ -8,8 +8,9 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/knowledge-vault.css">
+  <link rel="stylesheet" href="/page-shell.css">
 </head>
-<body class="vault-workspace-page">
+<body class="ariadne-page vault-workspace-page">
   <div id="vault-loading-gate" role="status" aria-live="polite" aria-atomic="true">
     <div class="vault-gate-card">
       <span class="vault-gate-spinner" aria-hidden="true"></span>
@@ -26,7 +27,7 @@
         <h1>Knowledge Vault Management</h1>
         <p>Ingestion, maintenance, job monitoring and local model ownership. Ask knowledge questions in Ariadne Chat.</p>
       </div>
-      <a class="vault-page-link" href="/configuration?plugin=knowledge-vault">Plugin setup</a>
+      <div class="vault-header-actions"><a class="vault-page-link" href="/chat?vault_mode=always">Chat with Vault</a><a class="vault-page-link" href="/configuration?plugin=knowledge-vault">Plugin setup</a></div>
     </header>
     <main>
       <section class="panel vault-panel" id="knowledge-vault" aria-labelledby="vault-workspace-heading">
@@ -67,6 +68,7 @@
     </main>
     <footer class="vault-page-footer">Knowledge Vault ingestion plugin · Rust Host manages model and GPU ownership</footer>
   </div>
+  <script src="/page-shell.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

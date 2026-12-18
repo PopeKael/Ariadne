@@ -17,3 +17,31 @@ html.ariadne-page, body.ariadne-page {background-color:#030712;background-image:
 @media(min-width:1101px) and (max-width:1550px){.ariadne-page.has-ariadne-shell .home-shell{height:calc(100dvh - 100px);max-height:calc(1080px - 100px)}}
 
 .ariadne-primary-nav .vault-nav-link.vault-job-active{background:#24433d;color:#b4f4cc;border:1px solid #69d5a4;box-shadow:0 0 10px rgba(105,213,164,.18)}
+
+/* Keep the shell dimensions independent of workspace styles and viewport width. */
+:root{--ariadne-shell-height:108px}
+.ariadne-appbar{position:sticky;top:0;height:var(--ariadne-shell-height);min-height:var(--ariadne-shell-height);box-sizing:border-box}
+.ariadne-appbar-inner{width:min(100% - 42px,1720px);height:100%;min-height:0;display:grid;grid-template-columns:auto minmax(0,1fr);grid-template-rows:52px 54px;gap:0 18px;padding:0}
+.ariadne-command-area{grid-column:2;grid-row:1;justify-content:flex-end;margin:0}
+.ariadne-primary-nav{grid-column:1/-1;grid-row:2;overflow-x:auto;scrollbar-width:thin;align-self:stretch}
+@media(min-width:1101px){.ariadne-page.has-ariadne-shell .home-shell{height:calc(100dvh - var(--ariadne-shell-height));max-height:calc(1080px - var(--ariadne-shell-height))}}
+.vault-header-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.configuration-header #return-to-tools[hidden]{display:none}
+@media(max-width:760px){
+  .ariadne-appbar-inner{width:calc(100% - 24px)}
+  .ariadne-runtime-chip{display:flex;min-height:28px;padding:4px 6px;gap:4px}
+  .ariadne-runtime-chip .chip-label{display:none}
+  .ariadne-command-area{min-width:0;gap:4px}
+  .ariadne-model-trigger{width:auto;min-height:30px;max-width:125px;padding:4px 6px}
+  .ariadne-model-trigger-copy strong{max-width:90px}
+  .ariadne-model-panel{position:fixed;top:52px;right:12px}
+  .ariadne-appbrand-copy small{display:none}
+}
+@media(max-width:470px){
+  :root{--ariadne-shell-height:140px}
+  .ariadne-appbar-inner{grid-template-columns:1fr;grid-template-rows:40px 46px 52px}
+  .ariadne-command-area{grid-column:1;grid-row:2;justify-content:flex-start;width:100%}
+  .ariadne-primary-nav{grid-row:3}
+  .ariadne-model-wrap{width:auto}
+  .ariadne-model-panel{top:86px}
+}
