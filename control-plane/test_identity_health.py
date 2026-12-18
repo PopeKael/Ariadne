@@ -143,7 +143,7 @@ class IdentityHealthTests(unittest.TestCase):
             "embedding_failures": 0,
         }
         with patch.object(server, "_home_mcp", return_value=FakeMcp()), \
-             patch.object(server, "vault_counts", return_value=counts), \
+             patch.object(server, "vault_counts_snapshot", return_value=counts), \
              patch.object(server, "vault_control_available", return_value=True), \
              patch.object(server, "ollama_status", return_value={"state": "online", "detail": "online"}), \
              patch.object(server, "home_index_status", return_value={"state": "healthy", "detail": "indexed"}), \

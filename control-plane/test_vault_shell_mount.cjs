@@ -27,5 +27,5 @@ assert.equal(lifecycle.keepAlive(), true);
 assert.equal(typeof lifecycle.resume, "function");
 assert.ok(requests.includes("/api/session/start"));
 assert.ok(requests.includes("/api/plugins/cleanup"));
-assert.ok(requests.includes("/api/vault/evidence"));
-console.log("Vault mounts immediately with session, filing and evidence requests stalled.");
+assert.equal(requests.includes("/api/vault/evidence"), false);
+console.log("Vault mounts immediately without a separate evidence request.");

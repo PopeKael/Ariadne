@@ -138,7 +138,7 @@ from plugins.cleanup.cleanup import PLUGIN_CAPABILITY, effective_configuration, 
 from signal_service_client import SignalServiceClient
 from news_briefing_cache import NewsBriefingCache
 from source_article import promote_signal
-from vault_config import VAULT_ROOT, VAULT_ROOT_SOURCE, vault_counts
+from vault_config import VAULT_ROOT, VAULT_ROOT_SOURCE, vault_counts_snapshot
 STARTUP_TRACE.mark("config_load_end", scope="configuration and configured service imports")
 
 ROOT = Path(__file__).resolve().parent
@@ -7153,7 +7153,7 @@ def read_home_events(limit: int = 12, *, visible_only: bool = True) -> list[dict
 
 
 def home_index_status() -> dict[str, object]:
-    counts = vault_counts()
+    counts = vault_counts_snapshot()
     count = int(counts.get("embedding_chunks", 0))
     return {
         "state": "healthy" if count else "attention",
@@ -7417,9 +7417,13 @@ def vault_activity_status() -> dict[str, object]:
     index = VAULT_SYSTEM / "Data" / "embedding-index.json"
     index_updated = None
     try:
-        payload = json.loads(index.read_text(encoding="utf-8"))
-        if isinstance(payload, dict) and payload.get("updated_at"):
-            index_updated = str(payload["updated_at"])
+        # The writer places metadata before entries. Never decode the vector
+        # payload merely to read its timestamp.
+        with index.open("rb") as handle:
+            header = handle.read(4096).split(b'"entries"', 1)[0]
+        match = re.search(rb'"updated_at"\s*:\s*("(?:[^"\\]|\\.)*"|[0-9]+(?:\.[0-9]+)?)', header)
+        if match:
+            index_updated = str(json.loads(match.group(1)))
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         pass
     return {
@@ -7681,7 +7685,7 @@ def vault_evidence_payload(snapshot: dict[str, object] | None = None) -> dict[st
     vault = dict(_configuration_storage_payload(snapshot)["knowledge_vault"])
     vault.update({
         "active": str(VAULT_ROOT) == str(Path(str(snapshot["storage"]["knowledge_vault"]))),
-        "counts": vault_counts(VAULT_ROOT),
+        "counts": vault_counts_snapshot(VAULT_ROOT),
         **vault_activity_status(),
     })
     return {"ok": True, "vault": vault}
@@ -7739,7 +7743,7 @@ def home_health_payload() -> dict[str, object]:
     def add(name: str, state: str, detail: str) -> None:
         services.append({"name": name, "state": state, "detail": detail})
 
-    counts = vault_counts()
+    counts = vault_counts_snapshot()
     identity_kernel = home_identity_kernel_status()
     add("Ariadne backend", "healthy", "Home API is responding on loopback.")
     add(
@@ -11148,7 +11152,7 @@ def _build_status_payload() -> dict[str, object]:
         "vault": vault_session_status(),
         "vault_root": str(VAULT_ROOT),
         "vault_root_source": VAULT_ROOT_SOURCE,
-        "vault_counts": vault_counts(),
+        "vault_counts": vault_counts_snapshot(),
         "drives": [drive_status(letter) for letter in ("C", "D", "E", "F", "G")],
         "wsl": wsl,
         "native_runtime": {

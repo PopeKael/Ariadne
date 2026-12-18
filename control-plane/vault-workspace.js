@@ -681,29 +681,39 @@ async function confirmCleanupApply() {
     }
   }
   const put = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
+  function renderEvidence(snapshot) {
+    const counts = snapshot?.vault_counts;
+    if (!counts) return false;
+    if (counts.snapshot_state && counts.snapshot_state !== "ready") {
+      put("vault-evidence-status", "Refreshing index statistics · showing the last available evidence.");
+      if (!counts.embedding_updated_at) return false;
+    }
+    put("vault-source-note", `${counts.root || snapshot.vault_root || "Unknown"} · ${counts.source || snapshot.vault_root_source || "configured"}`);
+    put("vault-active-badge", counts.available ? "ACTIVE SOURCE" : "CHECK PATH");
+    document.getElementById("vault-active-badge").className = "active-vault-badge " + (counts.available ? "active" : "attention");
+    for (const [id, key] of [["catalogue-count","catalogue_records"],["embedding-documents","embedding_documents"],["embedding-chunks","embedding_chunks"]])
+      put(id, counts[key] == null ? "Unavailable" : Number(counts[key]).toLocaleString());
+    const time = counts.embedding_updated_at;
+    const date = typeof time === "number" && time > 1000000000 ? new Date(time * 1000) : new Date(time);
+    put("last-ingest", !time ? "Not recorded" : Number.isNaN(date.getTime()) ? String(time) : date.toLocaleString());
+    if (!counts.snapshot_state || counts.snapshot_state === "ready")
+      put("vault-evidence-status", `Runtime snapshot · ${new Date(snapshot.timestamp).toLocaleTimeString()}`);
+    return true;
+  }
   async function refreshEvidence() {
     const button = document.querySelector("#vault-evidence-refresh");
+    const runtime = window.ariadneRuntime;
+    if (!runtime) { put("vault-evidence-status", "Runtime status unavailable."); return; }
+    renderEvidence(runtime.snapshot);
     button.disabled = true;
-    put("vault-evidence-status", "Refreshing live evidence…");
-    try {
-      const data = await configurationJson("/api/vault/evidence");
-      const vault = data.vault || {}, counts = vault.counts || {};
-      put("vault-source-note", `${vault.path || data.runtime?.active_vault || "Unknown"} · ${vault.source || "configured"}`);
-      put("vault-active-badge", vault.active ? "ACTIVE SOURCE" : "CHECK PATH");
-      document.getElementById("vault-active-badge").className = "active-vault-badge " + (vault.active ? "active" : "attention");
-      for (const [id, key] of [["catalogue-count","catalogue_records"],["embedding-documents","embedding_documents"],["embedding-chunks","embedding_chunks"]])
-        put(id, counts[key] == null ? "Unavailable" : Number(counts[key]).toLocaleString());
-      const time = vault.last_known_ingest_rebuild;
-      const date = typeof time === "number" && time > 1000000000 ? new Date(time * 1000) : new Date(time);
-      put("last-ingest", !time ? "Not recorded" : Number.isNaN(date.getTime()) ? String(time) : date.toLocaleString());
-      put("vault-evidence-status", `Updated ${new Date().toLocaleTimeString()}`);
-    } catch (error) { put("vault-evidence-status", `Refresh failed · ${error.message}. Previous evidence retained.`); }
+    try { renderEvidence(await runtime.refresh()); }
+    catch (error) { put("vault-evidence-status", `Refresh failed · ${error.message}. Previous evidence retained.`); }
     finally { button.disabled = false; }
   }
   document.querySelector("#vault-evidence-refresh").addEventListener("click", refreshEvidence);
+  window.addEventListener("ariadne:runtime", event => renderEvidence(event.detail));
   window.addEventListener("ariadne:vault-results", refreshEvidence);
   window.addEventListener("ariadne:vault-refresh", refreshEvidence);
-  window.addEventListener("ariadne:vault-refresh", loadFilingConfig);
   void loadFilingConfig();
   void refreshEvidence();
 })();

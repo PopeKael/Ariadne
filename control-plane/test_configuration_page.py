@@ -21,7 +21,7 @@ class ConfigurationPageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             snapshot = self.snapshot(Path(temporary))
             counts = {"catalogue_records": 12, "embedding_documents": 10, "embedding_chunks": 20}
-            with patch.object(server, "vault_counts", return_value=counts), \
+            with patch.object(server, "vault_counts_snapshot", return_value=counts), \
                  patch.object(server, "vault_activity_status", return_value={"last_known_ingest_rebuild": "2026-12-18"}), \
                  patch.object(server, "ollama_catalog", side_effect=AssertionError("model discovery")), \
                  patch.object(server, "ollama_status", side_effect=AssertionError("model status")), \
@@ -72,7 +72,7 @@ class ConfigurationPageTests(unittest.TestCase):
             snapshot = self.snapshot(Path(temporary))
             records = [self.settings_record("disabled-plugin", enabled=False), self.settings_record("enabled-plugin")]
             with patch.object(server.PLUGIN_REGISTRY, "discover", return_value=records), \
-                patch.object(server, "vault_counts", side_effect=AssertionError("health ran during config load")), \
+                patch.object(server, "vault_counts_snapshot", side_effect=AssertionError("health ran during config load")), \
                 patch.object(server, "vault_activity_status", side_effect=AssertionError("health ran during config load")), \
                 patch.object(server, "ollama_catalog", side_effect=AssertionError("health ran during config load")), \
                 patch.object(server, "ollama_status", side_effect=AssertionError("health ran during config load")), \
