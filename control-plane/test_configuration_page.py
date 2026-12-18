@@ -359,6 +359,8 @@ class ConfigurationPageTests(unittest.TestCase):
         if not node:
             self.skipTest("Node.js runtime not found")
         js_path = Path(__file__).with_name("configuration.js")
+        # Exercise the workspace factory's implementation without mounting a browser.
+        source = js_path.read_text(encoding="utf-8").split("\n", 2)[2].rsplit("\nrefresh();\nreturn {", 1)[0]
         script = f"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -374,6 +376,7 @@ const makeNode = () => ({{
 const routesEl = makeNode();
 const modelLibraryEl = makeNode();
 const sandbox = {{
+  scope: {{peek: () => null, remember() {{}}, invalidate() {{}}}},
   window: {{ location: {{ search: '' }}, addEventListener() {{}}, AriadneCleanupState: {{}} }},
   document: {{
     activeElement: null,
@@ -387,8 +390,7 @@ const sandbox = {{
   fetch: async () => ({{ ok: true, json: async () => ({{ ok: true }}) }}),
   console,
 }};
-const source = fs.readFileSync({json.dumps(str(js_path))}, 'utf8')
-  .replace('load();\\nvoid loadAdaptiveManagement();', '');
+const source = {json.dumps(source)};
 vm.runInNewContext(source + `
 const providers = [
   {{ provider_id: 'ollama-coding', provider_type: 'ollama', model_id: 'qwen2.5-coder:14b', capabilities: ['coding', 'structured_output'], location: 'desktop', enabled: true, priority: 40 }},
@@ -436,7 +438,7 @@ sandbox.__testRun().then(({{ rendered, unencoded }}) => {{
   assert.doesNotMatch(unencoded, /not in discovered list/);
 }}).catch(err => {{ console.error(err); process.exit(1); }});
 """
-        proc = subprocess.run([str(node), "-e", script], capture_output=True, text=True, timeout=15, check=False)
+        proc = subprocess.run([str(node)], input=script, capture_output=True, text=True, timeout=15, check=False)
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
 

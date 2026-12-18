@@ -1,4 +1,6 @@
-(function(){"use strict";
+window.ariadneWorkspaceRuntime.define("workshop", function(scope) {
+const {document, window, fetch, setInterval, clearInterval, setTimeout, clearTimeout, navigator} = scope;
+"use strict";
 const lmstudio=document.querySelector("#lmstudio-state"),feedback=document.querySelector("#lmstudio-feedback"),launch=document.querySelector("#lmstudio-launch"),inventory=document.querySelector("#model-inventory");
 const oracleState=document.querySelector("#oracle-state"),oracleFeedback=document.querySelector("#oracle-feedback"),oracleActions=document.querySelector("#oracle-actions");
 let oraclePayload=null,oracleBusy=false,oraclePendingAction=null,oracleRefreshTimer=null;
@@ -19,4 +21,6 @@ async function oracleAction(action){if(oracleBusy)return;oracleBusy=true;oracleP
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshOracle()});window.addEventListener("focus",refreshOracle);
 launch.addEventListener("click",async()=>{launch.disabled=true;feedback.textContent="Requesting LM Studio launch…";try{const response=await fetch("/launch/lmstudio",{cache:"no-store"}),payload=await response.json();if(!response.ok)throw new Error(payload.detail||`HTTP ${response.status}`);feedback.className="card-feedback success";feedback.textContent=payload.detail||"Launch requested."}catch(error){feedback.className="card-feedback error";feedback.textContent=error.message}finally{launch.disabled=false}});
 models();refreshOracle();
-})();
+
+return {resume() { models(); refreshOracle(); }, canLeave: () => !oracleBusy && !launch.disabled};
+});

@@ -1,4 +1,6 @@
-(function () {
+window.ariadneWorkspaceRuntime.define("model-lab", function(scope) {
+const {document, window, fetch, setInterval, clearInterval, setTimeout, clearTimeout, navigator} = scope;
+
   "use strict";
   const $ = (selector) => document.querySelector(selector);
   const modelSelect = $("#lab-model-select");
@@ -331,4 +333,6 @@
   $("#lab-export-response").addEventListener("click", () => { if (latestRun) download(modelLabExportName(latestRun, "Answer"), answerMarkdown(latestRun)); });
   $("#lab-export-run").addEventListener("click", () => { if (latestRun) download(modelLabExportName(latestRun, "Full Run"), completeRunMarkdown(latestRun)); });
   load();
-})();
+
+return {blockUnload: () => running, canLeave: () => !running, resume() { void pollStatus(); }};
+});

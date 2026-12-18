@@ -30,14 +30,18 @@ class ApplicationShellTests(unittest.TestCase):
     def test_pilot_is_bounded_and_has_history_and_cleanup(self):
         shell = (ROOT / "page-shell.js").read_text(encoding="utf-8")
         plugin = (ROOT / "plugin.js").read_text(encoding="utf-8")
-        self.assertIn('new Set(["/about", "/plugins"])', shell)
+        for route in ('"/about"', '"/plugins"', '"/configuration"', '"/workshop"', '"/create"', '"/model-lab"'):
+            self.assertIn(route + ': {name:', shell)
         self.assertIn('history.pushState', shell)
         self.assertIn('addEventListener("popstate"', shell)
-        self.assertIn('workspaceCleanup()', shell)
+        self.assertIn('current.lifecycle.suspend?.()', shell)
+        self.assertIn('current.scope?.destroy()', shell)
         self.assertIn('location.assign(url.href)', shell)
-        self.assertIn('controller?.abort()', plugin)
-        self.assertIn('if (signal.aborted) return', plugin)
-        self.assertNotIn('/knowledge-vault"]', shell.split('const pilotRoutes')[1].split(';')[0])
+        self.assertIn('window.ariadneWorkspaceRuntime.define("plugins"', plugin)
+        self.assertIn('loadPlugins(signal)', plugin)
+        self.assertNotIn('"/knowledge-vault": {name:', shell)
+        self.assertIn('new AbortController()', shell)
+        self.assertIn('instances.get(key)', shell)
 
     def test_shell_dimensions_and_gate_leave_navigation_available(self):
         css = (ROOT / "page-shell.css").read_text(encoding="utf-8")

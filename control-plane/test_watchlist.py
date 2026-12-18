@@ -269,7 +269,7 @@ class WatchlistHTTPTests(unittest.TestCase):
         root = Path(__file__).resolve().parent
         shell = (root / "page-shell.js").read_text(encoding="utf-8")
         self.assertNotIn('["Watchlist","/watchlist"', shell)
-        self.assertIn('["Tools","/plugins",["/plugins","/rabbit-hole","/watchlist"]]', shell)
+        self.assertIn('["Tools","/plugins",["/plugins","/rabbit-hole","/watchlist",', shell)
         for name, route in [("watchlist", "/watchlist"), ("rabbit-hole", "/rabbit-hole")]:
             manifest = validate_manifest(json.loads((root / "plugins" / name / "plugin.json").read_text(encoding="utf-8")))
             self.assertEqual(manifest["ui"]["route"], route)

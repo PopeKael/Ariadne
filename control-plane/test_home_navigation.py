@@ -70,10 +70,11 @@ class HomeNavigationTests(unittest.TestCase):
         self.assertIn("return postJson(url, {...payload, session_id: state.sessionId});", function)
 
     def test_home_and_canonical_chat_default_to_all_sources_and_send_current_selection(self):
-        for page in ("home.html", "chat.html"):
-            markup = Path(__file__).with_name(page).read_text(encoding="utf-8")
-            self.assertIn('<option value="all">All Sources</option>', markup)
-            self.assertIn('<option value="local">Local only</option>', markup)
+        home = Path(__file__).with_name("home.html").read_text(encoding="utf-8")
+        self.assertIn('href="/chat"', home)
+        markup = Path(__file__).with_name("chat.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="all">All Sources</option>', markup)
+        self.assertIn('<option value="local">Local only</option>', markup)
         shell = Path(__file__).with_name("page-shell.js").read_text(encoding="utf-8")
         self.assertIn('["Chat","/chat",["/chat"]]', shell)
         self.assertIn('vault_mode: document.querySelector("#knowledge-mode").value || "all"', self.source)

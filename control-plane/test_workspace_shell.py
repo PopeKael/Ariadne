@@ -49,7 +49,8 @@ class WorkspaceShellTests(unittest.TestCase):
         self.assertIn("Music Engine", create)
         self.assertIn("Suno", create)
         self.assertIn("Video", create)
-        self.assertIn("Transcription", create)
+        self.assertIn("Speech Studio", create)
+        self.assertIn('href="/speech"', create)
         self.assertNotIn("Create with the machine you own.", create)
         self.assertIn("Launch the Ariadne image workspace", create)
         self.assertIn("Start process", create)
@@ -99,6 +100,7 @@ class WorkspaceShellTests(unittest.TestCase):
         self.assertIn("LM Studio", workshop)
         self.assertIn("Tools &amp; Plugins", plugins)
 
+    @patch.object(server, "LOCAL_HTTP_ONLY", True)
     def test_workspace_routes_and_assets_are_served(self):
         httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.AriadneHandler)
         try:

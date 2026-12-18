@@ -45,3 +45,45 @@ html.ariadne-page, body.ariadne-page {background-color:#030712;background-image:
   .ariadne-model-wrap{width:auto}
   .ariadne-model-panel{top:86px}
 }
+
+/* Responsive single-row header. Flex wraps only when the content no longer fits. */
+:root{--ariadne-shell-height:64px}
+.ariadne-appbar{position:sticky;top:0;height:auto;min-height:64px}
+.ariadne-appbar-inner{width:min(100% - 32px,1900px);height:auto;min-height:63px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;padding:4px 0}
+.ariadne-appbrand{flex:0 0 auto;order:0}
+.ariadne-primary-nav{order:1;flex:0 0 auto;grid-column:auto;grid-row:auto;width:auto;align-self:center;overflow:visible;gap:2px;padding:0}
+.ariadne-primary-nav a{padding:8px 7px}
+.ariadne-command-area{order:2;flex:0 0 auto;grid-column:auto;grid-row:auto;width:auto;margin:0 0 0 auto;justify-content:flex-end;gap:5px}
+.ariadne-runtime-chip,.ariadne-model-trigger{min-height:32px;padding:5px 7px}
+.ariadne-runtime-chip .chip-label{display:inline}
+.ariadne-model-wrap{width:auto}
+.ariadne-model-trigger{width:auto;max-width:205px}
+.ariadne-model-trigger-copy strong{max-width:145px}
+.ariadne-model-panel{position:absolute;top:calc(100% + 10px);right:0}
+@media(max-width:1100px){
+ .ariadne-primary-nav{flex:1 1 auto;overflow-x:auto;max-width:100%}
+ .ariadne-command-area{flex:0 1 auto;max-width:100%}
+}
+@media(max-width:600px){
+ .ariadne-appbar-inner{width:calc(100% - 20px)}
+ .ariadne-primary-nav{order:2;flex:1 1 100%;overflow-x:auto}
+ .ariadne-command-area{order:1;flex-wrap:wrap;justify-content:flex-start;margin-left:auto}
+ .ariadne-runtime-chip .chip-label{display:none}
+ .ariadne-model-panel{position:fixed;top:64px;right:10px}
+}
+
+
+@media(max-width:1500px) and (min-width:601px){
+ .ariadne-appbrand-copy small{display:none}
+ .ariadne-primary-nav a{padding:8px 5px;font-size:11px}
+ .ariadne-runtime-chip .chip-label{display:none}
+ .ariadne-runtime-chip,.ariadne-model-trigger{padding:5px 6px;gap:4px}
+ .ariadne-command-area{gap:4px}
+}
+
+@media(max-width:1500px) and (min-width:601px){
+ .ariadne-runtime-chip .chip-label{display:inline;font-size:0;letter-spacing:0}
+ #ariadne-profile-chip .chip-label::after{content:"ENV";font-size:8px}
+ #ariadne-gpu-chip .chip-label::after{content:"GPU";font-size:8px}
+ #ariadne-service-chip .chip-label::after{content:"SVC";font-size:8px}
+}

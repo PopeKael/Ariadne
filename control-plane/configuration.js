@@ -1,3 +1,5 @@
+window.ariadneWorkspaceRuntime.define("configuration", function(scope) {
+const {document, window, fetch, setInterval, clearInterval, setTimeout, clearTimeout, navigator} = scope;
 const STORAGE_KEYS = ["knowledge_vault", "documents", "images", "music", "speech", "videos", "screenshots", "intake_root"];
 const configurationParams = new URLSearchParams(window.location.search);
 const requestedPluginId = configurationParams.get("plugin")?.trim().toLowerCase() || "";
@@ -38,6 +40,8 @@ async function configurationJson(url, options) {
     error.payload = data;
     throw error;
   }
+  if (!options?.method) scope.remember(url, data);
+  else if (options.method !== "GET") scope.invalidate();
   return data;
 }
 
@@ -176,7 +180,7 @@ function renderRuntime(payload) {
     badge.textContent = vault.active ? "ACTIVE SOURCE" : "CHECK PATH";
     badge.className = `active-vault-badge ${vault.active ? "active" : "attention"}`;
   }
-  setText("runtime-load-status", "Live status loaded.");
+  setText("runtime-load-status", "Live status · checked " + new Date().toLocaleTimeString());
 }
 
 function renderRuntimeUnavailable() {
@@ -361,16 +365,31 @@ function filterModelLibrary(query) {
   });
 }
 
+let catalogueAt = 0;
 async function loadInferenceModelCatalogue() {
+  if (Date.now() - catalogueAt < 30000) return;
+  catalogueAt = Date.now();
+  const cached = scope.peek("/api/inference/models");
+  if (cached) {
+    inferenceModelCatalog = cached.data.providers || {};
+    inferenceTaskContexts = cached.data.task_contexts || {};
+    if (!dirty) {
+      renderInferenceRoutes();
+      renderInferenceProviders(inferenceProviders, inferenceRoutes);
+    }
+  }
   try {
     const payload = await configurationJson("/api/inference/models");
     inferenceModelCatalog = payload.providers || {};
     inferenceTaskContexts = payload.task_contexts || {};
     if (!Object.keys(inferenceTaskContexts).length) await loadLiveTaskContextFallback();
   } catch {
+    catalogueAt = 0;
+    if (Object.keys(inferenceModelCatalog).length) return;
     inferenceModelCatalog = {};
     inferenceTaskContexts = {};
   }
+  if (dirty) return;
   renderInferenceRoutes();
   renderInferenceProviders(inferenceProviders, inferenceRoutes);
 }
@@ -997,26 +1016,54 @@ document.addEventListener("click", event => {
   if (target.matches("#cleanup-apply-run")) { confirmCleanupApply(); return; }
 });
 
+let healthPending = null;
+let healthAt = 0;
 async function loadConfigurationHealth() {
   if (requestedPluginId) return;
-  try {
-    renderRuntime(await configurationJson("/api/configuration/health"));
-  } catch (error) {
-    renderRuntimeUnavailable();
+  if (healthPending) return healthPending;
+  if (Date.now() - healthAt < 30000) return;
+  const previous = scope.peek("/api/configuration/health");
+  if (previous) {
+    renderRuntime(previous.data);
+    setText("runtime-load-status", "Previous status · checked " + new Date(previous.at).toLocaleTimeString() + " · refreshing…");
   }
+  healthPending = (async () => {
+    try {
+      const payload = await configurationJson("/api/configuration/health");
+      healthAt = Date.now();
+      renderRuntime(payload);
+    } catch (error) {
+      if (previous) setText("runtime-load-status", "Refresh failed · showing previous live status.");
+      else renderRuntimeUnavailable();
+    } finally { healthPending = null; }
+  })();
+  return healthPending;
 }
 
-async function load() {
+async function load(preserve = false) {
   try {
+    const cached = scope.peek("/api/configuration");
+    if (cached && !dirty && !cleanupRunActive()) {
+      if (!preserve) {
+        render(cached.data);
+        void loadConfigurationHealth();
+      }
+      setStatus("Showing saved configuration · refreshing…");
+    }
     const payload = await configurationJson("/api/configuration");
-    const selectedPlugin = render(payload);
-    setStatus(requestedPluginId && !selectedPlugin ? "The requested plugin settings are unavailable." : "Configuration loaded. Live status is loading separately.");
+    if (dirty || cleanupRunActive()) {
+      setStatus("Configuration refreshed. Your current edits were kept.");
+      return;
+    }
+    const selectedPlugin = cached && JSON.stringify(cached.data) === JSON.stringify(payload)
+      ? null : render(payload);
+    setStatus(requestedPluginId && !cached && !selectedPlugin ? "The requested plugin settings are unavailable." : "Configuration loaded. Live status is loading separately.");
     if (focusCleanupWorkflow && selectedPlugin?.plugin_id === "cleanup") {
       window.requestAnimationFrame(() => document.querySelector("#cleanup-run-panel")?.scrollIntoView({block: "center"}));
     }
     void loadConfigurationHealth();
   } catch (error) {
-    setStatus(`Could not read configuration: ${error.message}`, "error");
+    setStatus(scope.peek("/api/configuration") ? "Refresh failed · showing saved configuration: " + error.message : "Could not read configuration: " + error.message, "error");
   }
 }
 
@@ -1263,14 +1310,32 @@ document.querySelector("#configuration-form")?.addEventListener("submit", save);
 document.querySelector("#avatar-toggle")?.addEventListener("click", toggleAvatar);
 document.querySelector("#back-link")?.addEventListener("click", event => { if (dirty && !window.confirm("Discard unsaved configuration changes?")) event.preventDefault(); });
 window.addEventListener("beforeunload", event => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
-window.addEventListener("pagehide", () => {
+function releaseCleanupSession() {
   if (cleanupRunPollTimer) clearTimeout(cleanupRunPollTimer);
   if (cleanupHeartbeat) clearInterval(cleanupHeartbeat);
   if (!cleanupSessionId) return;
   const body = JSON.stringify({session_id: cleanupSessionId});
   try { navigator.sendBeacon("/api/session/close", new Blob([body], {type: "application/json"})); } catch (error) { /* page is closing */ }
   cleanupSessionId = null;
+}
+window.addEventListener("pagehide", releaseCleanupSession);
+function refresh(preserve = false) {
+  void load(preserve);
+  if (!requestedPluginId) {
+    const adaptive = scope.peek("/api/home/adaptive");
+    if (!preserve || !adaptive || Date.now() - adaptive.at > 30000) void loadAdaptiveManagement();
+    if (preserve) void loadInferenceModelCatalogue();
+  }
+}
+refresh();
+return {
+  resume() { if (!dirty) refresh(true); },
+  blockUnload: () => cleanupRunActive(),
+  canLeave() {
+    if (cleanupRunActive()) return false;
+    return !dirty || window.confirm("Discard unsaved configuration changes?");
+  },
+  discardOnLeave() { return dirty; },
+  suspend: releaseCleanupSession
+};
 });
-
-load();
-void loadAdaptiveManagement();

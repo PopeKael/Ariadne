@@ -1,4 +1,6 @@
-(function () {
+window.ariadneWorkspaceRuntime.define("create", function(scope) {
+const {document, window, fetch, setInterval, clearInterval, setTimeout, clearTimeout, navigator} = scope;
+
   "use strict";
 
   const imageState = document.querySelector("#image-state");
@@ -264,4 +266,6 @@
   window.setInterval(loadImageStatus, 5000);
   window.setInterval(loadMusicStatus, 15000);
   window.setInterval(loadSpeechStatus, 4000);
-})();
+
+return {resume() { configuration(); loadImageStatus(); loadMusicStatus(); loadSpeechStatus(); }};
+});

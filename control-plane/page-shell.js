@@ -16,22 +16,35 @@
   function setChip(chip,value,state){chip.querySelector(".chip-value").textContent=value;chip.classList.remove("attention","offline");if(state)chip.classList.add(state)}
   function bytes(value){const amount=Number(value||0);return amount?`${(amount/1024**3).toFixed(1)} GB`:"size unknown"}
   function describeModel(item){const context=Math.round(Number(item.effective_context_tokens||32768)/1024);const size=bytes(item.size);const vram=item.size_vram?`${bytes(item.size_vram)} VRAM`:(item.resident?"VRAM in use":"not resident");const roles=Array.isArray(item.roles)&&item.roles.length?item.roles.join("/"):item.role||"Chat";return `${item.canonical_name||item.name} · ${roles} · ${context}K · ${size} · ${vram}`}
-  async function loadModelControl(){try{const response=await fetch("/api/model-control",{cache:"no-store"}),payload=await response.json();if(!response.ok)throw new Error(payload.message||`HTTP ${response.status}`);const active=payload.active_model||"No model selected";triggerCopy.querySelector("strong").textContent=active;current.textContent=`${active} · ${Math.round(Number(payload.active_context_tokens||32768)/1024)}K context · ${payload.location||"desktop"}`;provider.textContent=`Provider: ${payload.provider_id||"unconfigured"}`;const loaded=Array.isArray(payload.loaded)?payload.loaded:[];residency.textContent=loaded.length?`Resident: ${loaded.join(", ")}`:"Resident: none";const selectedBefore=select.value;select.replaceChildren();(payload.models||[]).forEach(item=>select.add(new Option(describeModel(item),item.canonical_name||item.name)));select.value=selectedBefore&&[...select.options].some(option=>option.value===selectedBefore)?selectedBefore:active;const selected=(payload.models||[]).find(item=>(item.canonical_name||item.name)===select.value);if(selected){const roles=Array.isArray(selected.roles)&&selected.roles.length?selected.roles.join("/"):selected.role||"Chat";provider.textContent=`Role: ${roles} · effective context ${Math.round(Number(selected.effective_context_tokens||32768)/1024)}K · ${bytes(selected.size)} installed · ${selected.size_vram?`${bytes(selected.size_vram)} VRAM`:(selected.resident?"VRAM in use":"not resident")}`}apply.disabled=!select.options.length;select.disabled=!select.options.length;if(status.textContent==="Loading model...")status.textContent="Select a model, then apply.";const homeModel=document.querySelector("#model-name");if(homeModel)homeModel.textContent=active}catch(error){triggerCopy.querySelector("strong").textContent="Model control unavailable";status.textContent=error.message;status.className="ariadne-model-status error";apply.disabled=true}}
+  let modelData = null, modelAt = 0, modelPending = null;
+  function invalidateModelControl() { modelAt = 0; }
+  async function modelControl() {
+    if (modelData && Date.now() - modelAt < 15000)
+      return new Response(JSON.stringify(modelData), {headers: {"Content-Type": "application/json"}});
+    if (!modelPending) {
+      modelPending = (async () => {
+        const response = await fetch("/api/model-control", {cache: "no-store"});
+        if (!response.ok) throw new Error("Model control unavailable");
+        modelData = await response.json();
+        modelAt = Date.now();
+        return modelData;
+      })().finally(() => { modelPending = null; });
+    }
+    return new Response(JSON.stringify(await modelPending), {headers: {"Content-Type": "application/json"}});
+  }
+  async function loadModelControl(){try{const response=await window.ariadneRuntime.modelControl(),payload=await response.json();if(!response.ok)throw new Error(payload.message||`HTTP ${response.status}`);const active=payload.active_model||"No model selected";triggerCopy.querySelector("strong").textContent=active;current.textContent=`${active} · ${Math.round(Number(payload.active_context_tokens||32768)/1024)}K context · ${payload.location||"desktop"}`;provider.textContent=`Provider: ${payload.provider_id||"unconfigured"}`;const loaded=Array.isArray(payload.loaded)?payload.loaded:[];residency.textContent=loaded.length?`Resident: ${loaded.join(", ")}`:"Resident: none";const selectedBefore=select.value;select.replaceChildren();(payload.models||[]).forEach(item=>select.add(new Option(describeModel(item),item.canonical_name||item.name)));select.value=selectedBefore&&[...select.options].some(option=>option.value===selectedBefore)?selectedBefore:active;const selected=(payload.models||[]).find(item=>(item.canonical_name||item.name)===select.value);if(selected){const roles=Array.isArray(selected.roles)&&selected.roles.length?selected.roles.join("/"):selected.role||"Chat";provider.textContent=`Role: ${roles} · effective context ${Math.round(Number(selected.effective_context_tokens||32768)/1024)}K · ${bytes(selected.size)} installed · ${selected.size_vram?`${bytes(selected.size_vram)} VRAM`:(selected.resident?"VRAM in use":"not resident")}`}apply.disabled=!select.options.length;select.disabled=!select.options.length;if(status.textContent==="Loading model...")status.textContent="Select a model, then apply.";const homeModel=document.querySelector("#model-name");if(homeModel)homeModel.textContent=active}catch(error){triggerCopy.querySelector("strong").textContent=modelData ? (modelData.active_model || "No model selected") + " · stale" : "Model control unavailable";status.textContent=error.message;status.className="ariadne-model-status error";apply.disabled=true}}
   select.addEventListener("change",()=>{const chosen=select.options[select.selectedIndex];if(chosen)provider.textContent=chosen.textContent});
   let runtimePending = null;
   function publishRuntime(payload) {
     const age = Date.now() - Date.parse(payload.timestamp);
     const stale = !Number.isFinite(age) || age > 30000;
-    const snapshot = stale ? {...payload, telemetry_stale: true,
-      memory: {available: false, detail: "Reading is stale; refreshing…"},
-      gpu: {available: false, detail: "Reading is stale; refreshing…"},
-      model_memory: {available: false, detail: "Reading is stale; refreshing…"}} : payload;
+    const snapshot = stale ? {...payload, telemetry_stale: true} : payload;
     window.ariadneRuntime.snapshot = snapshot;
     const deployment = snapshot.deployment?.display || snapshot.profile || "Unknown";
     setChip(profileChip, deployment, snapshot.deployment?.transition_state === "ready" ? "" : "attention");
     const owner = snapshot.gpu_owner?.current_gpu_owner || "NONE";
     const free = snapshot.gpu?.available ? `${snapshot.gpu.free_gb} GB free` : stale ? "Refreshing…" : "telemetry pending";
-    setChip(gpuChip, `${owner} · ${free}`, stale || snapshot.gpu_owner?.transition_state !== "IDLE" ? "attention" : "");
+    setChip(gpuChip, `${owner} · ${free}${stale ? " · stale" : ""}`, stale || snapshot.gpu_owner?.transition_state !== "IDLE" ? "attention" : "");
     gpuChip.title = snapshot.gpu?.available ? `Total GPU memory · ${snapshot.gpu.used_gb} / ${snapshot.gpu.total_gb} GB used · updated ${new Date(snapshot.timestamp).toLocaleTimeString()}` : snapshot.gpu?.detail || "";
     const nativeState = String(snapshot.native_runtime?.state || "unknown").toLowerCase();
     setChip(serviceChip, nativeState === "ready" ? "Native online" : nativeState === "unknown" ? "Checking" : "Attention", nativeState === "ready" ? "" : nativeState === "unknown" ? "attention" : "offline");
@@ -47,19 +60,27 @@
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return publishRuntime(await response.json());
       } catch (error) {
-        window.ariadneRuntime.snapshot = null;
-        setChip(gpuChip, "Unavailable", "offline");
-        setChip(serviceChip, "Unavailable", "offline");
+        if (window.ariadneRuntime.snapshot) window.ariadneRuntime.snapshot = {...window.ariadneRuntime.snapshot, connection_stale: true};
+        if (window.ariadneRuntime.snapshot) {
+          for (const chip of [profileChip, gpuChip, serviceChip]) {
+            const value = chip.querySelector(".chip-value").textContent.replace(/ · stale$/, "");
+            setChip(chip, value + " · stale", "attention");
+            chip.title = "Status refresh failed; showing the last known reading.";
+          }
+        } else {
+          setChip(gpuChip, "Unavailable", "offline");
+          setChip(serviceChip, "Refresh failed", "offline");
+        }
         window.dispatchEvent(new CustomEvent("ariadne:runtime-error", {detail: error}));
         throw error;
       }
     })().finally(() => { runtimePending = null; });
     return runtimePending;
   }
-  window.ariadneRuntime = {snapshot: null, refresh: loadRuntime};
+  window.ariadneRuntime = {snapshot: null, refresh: loadRuntime, modelControl};
   function refreshRuntime() { void loadRuntime().catch(() => {}); }
   modelTrigger.addEventListener("click",()=>{panel.hidden=!panel.hidden;modelTrigger.setAttribute("aria-expanded",String(!panel.hidden))});document.addEventListener("click",event=>{if(!modelWrap.contains(event.target)){panel.hidden=true;modelTrigger.setAttribute("aria-expanded","false")}});
-  apply.addEventListener("click",async()=>{const model=select.value;if(!model)return;apply.disabled=true;status.className="ariadne-model-status";status.textContent=`Ariadne is loading ${model}…`;try{const response=await fetch("/api/model-control/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model})}),payload=await response.json();if(!response.ok||!payload.ok)throw new Error(payload.message||`HTTP ${response.status}`);status.className="ariadne-model-status success";status.textContent=payload.message;await Promise.all([loadModelControl(),loadRuntime()])}catch(error){status.className="ariadne-model-status error";status.textContent=error.message}finally{apply.disabled=!select.options.length}});
+  apply.addEventListener("click",async()=>{const model=select.value;if(!model)return;apply.disabled=true;status.className="ariadne-model-status";status.textContent=`Ariadne is loading ${model}…`;try{const response=await fetch("/api/model-control/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model})}),payload=await response.json();if(!response.ok||!payload.ok)throw new Error(payload.message||`HTTP ${response.status}`);status.className="ariadne-model-status success";status.textContent=payload.message;invalidateModelControl();await Promise.all([loadModelControl(),loadRuntime()])}catch(error){status.className="ariadne-model-status error";status.textContent=error.message}finally{apply.disabled=!select.options.length}});
   const vaultLink = nav.querySelector(".vault-nav-link");
   window.addEventListener("ariadne:runtime", event => {
     const job = event.detail?.vault?.activity;
@@ -71,121 +92,259 @@
     vaultLink.title = job ? `Knowledge Vault: ${state}${job.segments ? ` — segment ${job.segment || 0}/${job.segments}` : ""}` : "Open Knowledge Vault";
   });
   window.addEventListener("ariadne:runtime-error", () => {
-    vaultLink.textContent = "Vault";
-    vaultLink.classList.remove("vault-job-active");
-    vaultLink.title = "Knowledge Vault status unavailable; open monitor";
+    vaultLink.title = "Status refresh failed; showing last known state";
   });
   window.addEventListener("focus", refreshRuntime);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshRuntime(); void loadModelControl(); } });
-  function updateNavigation() {
-    nav.querySelectorAll("a").forEach((link, index) => {
-      const active = routes[index][2].includes(window.location.pathname);
-      link.classList.toggle("active", active);
-      if (active) link.setAttribute("aria-current", "page");
-      else link.removeAttribute("aria-current");
-    });
+(function () {
+  "use strict";
+  const routes = {
+    "/about": {name: "about", scripts: []},
+    "/plugins": {name: "plugins", scripts: ["/plugin.js"]},
+    "/configuration": {name: "configuration", scripts: ["/configuration-state.js", "/configuration.js"]},
+    "/workshop": {name: "workshop", scripts: ["/workshop.js"]},
+    "/create": {name: "create", scripts: ["/create.js"]},
+    "/model-lab": {name: "model-lab", scripts: ["/model-lab.js"]}
+  };
+  const factories = new Map(), instances = new Map(), pages = new Map(), styles = new Map();
+  const reads = new Map(), scripts = new Map();
+  const allowedReads = new Set(["/api/configuration", "/api/configuration/health", "/api/inference/models", "/api/home/adaptive"]);
+  const bar = document.querySelector(".ariadne-appbar");
+  let current = null, sequence = 0, index = history.state?.ariadneIndex || 0, undoPop = false;
+  const trace = (event, detail = {}) => window.dispatchEvent(new CustomEvent("ariadne:workspace-trace", {detail: {event, at: performance.now(), ...detail}}));
+  function makeScope(root) {
+    const controller = new AbortController(), timers = new Set();
+    let active = true, writes = 0;
+    const scopedDocument = new Proxy(document, {get(target, prop) {
+      if (prop === "querySelector" || prop === "querySelectorAll") return root[prop].bind(root);
+      if (prop === "getElementById") return id => root.querySelector("#" + CSS.escape(id));
+      if (prop === "addEventListener") return (type, fn, opts = {}) => {
+        const node = type === "visibilitychange" ? document : root;
+        node.addEventListener(type, event => { if (active) fn(event); }, {...opts, signal: controller.signal});
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    }});
+    const interval = (fn, delay, ...args) => {
+      const id = window.setInterval(() => { if (active) fn(...args); }, delay);
+      timers.add(id); return id;
+    };
+    const timeout = (fn, delay, ...args) => {
+      const id = window.setTimeout(() => { timers.delete(id); if (active) fn(...args); }, delay);
+      timers.add(id); return id;
+    };
+    const clear = id => { timers.delete(id); window.clearTimeout(id); window.clearInterval(id); };
+    const scopedWindow = new Proxy(window, {get(target, prop) {
+      if (prop === "addEventListener") return (type, fn, opts = {}) => {
+        window.addEventListener(type, event => { if (active) fn(event); }, {...opts, signal: controller.signal});
+        if (type === "ariadne:runtime" && window.ariadneRuntime?.snapshot) {
+          queueMicrotask(() => { if (active) fn(new CustomEvent(type, {detail: window.ariadneRuntime.snapshot})); });
+        }
+      };
+      if (prop === "setInterval") return interval;
+      if (prop === "setTimeout") return timeout;
+      if (prop === "clearInterval" || prop === "clearTimeout") return clear;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    }});
+    async function scopedFetch(input, options = {}) {
+      const method = String(options.method || "GET").toUpperCase(), write = method !== "GET" && method !== "HEAD";
+      if (!write && input === "/api/model-control") return window.ariadneRuntime.modelControl();
+      if (write) writes++;
+      try {
+        const signal = write ? options.signal : options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+        return await window.fetch(input, {...options, signal});
+      } finally { if (write) writes--; }
+    }
+    return {
+      api: {document: scopedDocument, window: scopedWindow, fetch: scopedFetch, signal: controller.signal,
+        setInterval: interval, setTimeout: timeout, clearInterval: clear, clearTimeout: clear, navigator,
+        peek: key => reads.get(key), remember: (key, data) => { if (allowedReads.has(key)) reads.set(key, {data, at: Date.now()}); },
+        invalidate: () => reads.clear()},
+      get writing() { return writes > 0; },
+      setActive(value) { active = value; },
+      destroy() { active = false; controller.abort(); timers.forEach(clear); }
+    };
   }
-  // Only these two workspaces have a mountable lifecycle. All other routes
-  // retain ordinary navigation until their session and timer ownership is audited.
-  const pilotRoutes = new Set(["/about", "/plugins"]);
-  let navigationSequence = 0;
-  let navigationPending = false;
-  let workspaceCleanup = location.pathname === "/plugins"
-    ? () => window.ariadnePluginWorkspace?.unmount() : null;
-  const sharedStyles = new Set(["/page-shell.css"]);
-  function workspaceStyles(doc) {
-    return [...doc.querySelectorAll('head link[rel="stylesheet"]')]
-      .map(link => new URL(link.getAttribute("href"), location.origin).pathname)
-      .filter(path => !sharedStyles.has(path));
+  function mount(key, root) {
+    const name = routes[new URL(key, location.origin).pathname]?.name;
+    const scope = makeScope(root);
+    const lifecycle = factories.get(name)?.(scope.api) || {};
+    return {root, scope, lifecycle, key};
   }
-  let currentStyles = workspaceStyles(document);
-  async function prepareStyles(paths) {
-    const added = [];
-    try {
-      for (const path of paths) {
-        if (currentStyles.includes(path)) continue;
-        const link = document.createElement("link");
-        link.rel = "stylesheet";
-        link.href = path;
-        await new Promise((resolve, reject) => {
-          link.onload = resolve;
-          link.onerror = reject;
-          document.head.append(link);
-        }).catch(() => { link.remove(); throw new Error("Workspace styles unavailable"); });
-        added.push(link);
-      }
-      return added;
-    } catch (error) { added.forEach(link => link.remove()); throw error; }
+  function activateInitial() {
+    if (!routes[location.pathname]) return;
+    const initialDoc = document.cloneNode(true);
+    initialDoc.querySelector(".ariadne-appbar")?.remove();
+    const initialKey = location.pathname + location.search;
+    pages.set(initialKey, {doc: initialDoc, styles: stylePaths(initialDoc)});
+    const root = document.createElement("div");
+    root.className = "ariadne-workspace-root";
+    for (const node of [...document.body.childNodes]) {
+      if (node !== bar && !(node.nodeType === 1 && node.tagName === "SCRIPT")) root.append(node);
+    }
+    document.body.append(root);
+    current = {key: location.pathname + location.search, root, scope: null, lifecycle: {}};
+    history.replaceState({...history.state, ariadneIndex: index}, "", location.href);
   }
-  async function loadPluginWorkspace() {
-    if (window.ariadnePluginWorkspace) return;
-    await new Promise((resolve, reject) => {
+  function define(name, factory) {
+    factories.set(name, factory);
+    if (current && routes[location.pathname]?.name === name && !current.scope) {
+      Object.assign(current, mount(current.key, current.root));
+      instances.set(current.key, current);
+    }
+  }
+  function ensureScript(path) {
+    if (document.querySelector('script[src="' + path + '"]')) return Promise.resolve();
+    if (scripts.has(path)) return scripts.get(path);
+    const promise = new Promise((resolve, reject) => {
       const script = document.createElement("script");
-      script.src = "/plugin.js";
+      script.src = path;
       script.onload = resolve;
-      script.onerror = reject;
+      script.onerror = () => { script.remove(); scripts.delete(path); reject(new Error("Workspace script unavailable")); };
       document.head.append(script);
     });
-    if (!window.ariadnePluginWorkspace) throw new Error("Tools workspace unavailable");
+    scripts.set(path, promise);
+    return promise;
   }
-  async function navigateWorkspace(url, historyMode) {
-    const sequence = ++navigationSequence;
-    navigationPending = true;
-    let added = [];
+  function stylePaths(doc) {
+    return [...doc.querySelectorAll('head link[rel="stylesheet"]')].map(link => new URL(link.getAttribute("href"), location.origin).pathname);
+  }
+  function registerStyles() {
+    document.querySelectorAll('head link[rel="stylesheet"]').forEach(link => styles.set(new URL(link.href).pathname, link));
+  }
+  async function prepareStyles(paths) {
+    await Promise.all(paths.map(path => {
+      if (styles.has(path)) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const link = document.createElement("link");
+        link.rel = "stylesheet"; link.href = path; link.media = "not all";
+        link.onload = () => { styles.set(path, link); resolve(); };
+        link.onerror = () => { link.remove(); reject(new Error("Workspace stylesheet unavailable")); };
+        document.head.append(link);
+      });
+    }));
+  }
+  function applyStyles(paths) {
+    for (const [path, link] of styles) link.media = path === "/page-shell.css" || paths.includes(path) ? "all" : "not all";
+  }
+  function canLeave() {
+    if (!current?.scope) return true;
+    if (current.scope.writing || current.lifecycle.canLeave?.() === false) {
+      trace("navigation-blocked");
+      return false;
+    }
+    return true;
+  }
+  function updateNav() {
+    const nav = bar.querySelector("nav");
+    const matches = {Home:["/home"], Chat:["/chat"], Create:["/create","/image","/music","/sequence","/speech"],
+      Vault:["/knowledge-vault"], Tools:["/plugins","/rabbit-hole","/watchlist","/camera-console","/news-service"],
+      Workshop:["/workshop"], "Model Lab":["/model-lab"], Setup:["/configuration","/setup","/configuration/avatar"],
+      System:["/","/system-details","/details","/index.html"], About:["/about"]};
+    nav.querySelectorAll("a").forEach(link => {
+      const active = matches[link.textContent.replace(/:.*$/, "")]?.includes(location.pathname);
+      link.classList.toggle("active", !!active);
+      if (active) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
+    });
+  }
+  async function navigate(url, mode, targetIndex) {
+    const id = ++sequence, started = performance.now(), key = url.pathname + url.search;
+    if (key === current?.key) return;
+    if (current?.scope?.writing) {
+      if (mode === "pop") { undoPop = true; history.go(index - targetIndex); }
+      return;
+    }
+    trace("navigation-start", {key});
     try {
-      const response = await fetch(url.href, {cache: "no-store", headers: {"Accept": "text/html"}});
-      if (!response.ok) throw new Error("Workspace unavailable");
-      const doc = new DOMParser().parseFromString(await response.text(), "text/html");
-      if (!doc.querySelector("main") || !doc.querySelector('script[src="/page-shell.js"]'))
-        throw new Error("Unsupported workspace");
-      if (url.pathname === "/plugins") await loadPluginWorkspace();
-      if (sequence !== navigationSequence) return;
-      const styles = workspaceStyles(doc);
-      added = await prepareStyles(styles);
-      if (sequence !== navigationSequence) { added.forEach(link => link.remove()); return; }
-      const content = [...doc.body.childNodes].filter(node =>
-        !(node.nodeType === 1 && node.tagName === "SCRIPT"));
-      if (typeof workspaceCleanup === "function") workspaceCleanup();
-      workspaceCleanup = null;
-      [...document.body.childNodes].filter(node => node !== bar).forEach(node => node.remove());
-      document.body.append(...content.map(node => document.importNode(node, true)));
-      document.body.className = doc.body.className + " has-ariadne-shell";
-      document.documentElement.className = doc.documentElement.className;
-      document.title = doc.title;
-      for (const link of document.querySelectorAll('head link[rel="stylesheet"]')) {
-        const path = new URL(link.href).pathname;
-        if (!sharedStyles.has(path) && !styles.includes(path)) link.remove();
+      const wasCached = instances.has(key);
+      let page = pages.get(key);
+      if (!page) {
+        const response = await fetch(url.href, {headers: {Accept: "text/html"}});
+        if (!response.ok || new URL(response.url).origin !== location.origin) throw new Error("Workspace unavailable");
+        const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+        if (!doc.querySelector('script[src="/page-shell.js"]') || !doc.querySelector("main")) throw new Error("Unsupported workspace");
+        page = {doc, styles: stylePaths(doc)};
+        pages.set(key, page);
       }
-      currentStyles = styles;
-      if (historyMode === "push") history.pushState({ariadneWorkspace: true}, "", url);
-      updateNavigation();
-      if (url.pathname === "/plugins") workspaceCleanup = window.ariadnePluginWorkspace.mount();
-      const main = document.querySelector("main");
-      if (main) { main.tabIndex = -1; main.focus({preventScroll: true}); }
+      await prepareStyles(page.styles);
+      for (const script of routes[url.pathname].scripts) await ensureScript(script);
+      if (id !== sequence) return;
+      // Recheck after asynchronous loading so edits or operations begun during it survive.
+      if (current?.scope?.writing || current?.lifecycle.canLeave?.({recheck: true}) === false) {
+        trace("navigation-blocked", {key});
+        if (mode === "pop") { undoPop = true; history.go(index - targetIndex); }
+        return;
+      }
+      if (current) {
+        current.lifecycle.suspend?.();
+        current.scope?.setActive(false);
+        current.root.remove();
+        if (current.lifecycle.discardOnLeave?.()) {
+          current.scope?.destroy(); instances.delete(current.key);
+        } else instances.set(current.key, current);
+      }
+      let next = instances.get(key);
+      if (!next) {
+        const root = document.createElement("div");
+        root.className = "ariadne-workspace-root";
+        for (const node of [...page.doc.body.childNodes]) {
+          if (!(node.nodeType === 1 && node.tagName === "SCRIPT")) root.append(document.importNode(node, true));
+        }
+        next = {key, root, scope: null, lifecycle: {}};
+      }
+      document.body.append(next.root);
+      document.body.className = page.doc.body.className + " has-ariadne-shell";
+      document.documentElement.className = page.doc.documentElement.className;
+      document.title = page.doc.title;
+      applyStyles(page.styles);
+      if (mode === "push") {
+        index++;
+        history.pushState({ariadneIndex: index}, "", url);
+      } else index = targetIndex;
+      if (!next.scope) Object.assign(next, mount(key, next.root));
+      else { next.scope.setActive(true); next.lifecycle.resume?.(); }
+      current = next; instances.set(key, next);
+      updateNav();
+      next.root.querySelector("main")?.focus({preventScroll: true});
       window.scrollTo(0, 0);
-    } catch (_error) {
-      added.forEach(link => link.remove());
-      if (sequence === navigationSequence) {
-        if (historyMode === "pop") location.reload();
-        else location.assign(url.href);
-      }
-    } finally { if (sequence === navigationSequence) navigationPending = false; }
+      trace("navigation-complete", {key, duration: performance.now() - started, cached: wasCached});
+    } catch (error) {
+      trace("navigation-error", {key, message: error.message});
+      if (id === sequence) { if (mode === "pop") location.reload(); else location.assign(url.href); }
+    }
   }
+  window.ariadneWorkspaceRuntime = {define};
+  registerStyles();
+  activateInitial();
+  const resize = () => document.documentElement.style.setProperty("--ariadne-shell-height", bar.getBoundingClientRect().height + "px");
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(resize).observe(bar);
+  resize();
   document.addEventListener("click", event => {
-    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey ||
-        event.shiftKey || event.altKey) return;
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
     if (!link || link.target || link.hasAttribute("download")) return;
     const url = new URL(link.href, location.href);
-    if (url.origin !== location.origin || url.hash || url.search ||
-        !pilotRoutes.has(location.pathname) || !pilotRoutes.has(url.pathname) ||
-        url.pathname === location.pathname) return;
+    if (!current || url.origin !== location.origin || url.hash || !routes[url.pathname] || !routes[location.pathname]) return;
+    if (url.pathname + url.search === current.key) return;
     event.preventDefault();
-    void navigateWorkspace(url, "push");
+    void navigate(url, "push", index + 1);
   });
-  window.addEventListener("popstate", () => {
-    if (pilotRoutes.has(location.pathname)) void navigateWorkspace(new URL(location.href), "pop");
-    else if (navigationPending) location.reload();
+  window.addEventListener("popstate", event => {
+    if (undoPop) { undoPop = false; return; }
+    if (!current || !routes[location.pathname] || !Number.isInteger(event.state?.ariadneIndex)) { location.reload(); return; }
+    void navigate(new URL(location.href), "pop", event.state.ariadneIndex);
   });
+  window.addEventListener("beforeunload", event => {
+    if (current?.scope?.writing || current?.lifecycle.blockUnload?.()) {
+      event.preventDefault(); event.returnValue = "";
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    for (const instance of instances.values()) instance.lifecycle.suspend?.();
+  });
+})();
+
+
   loadModelControl();refreshRuntime();window.setInterval(refreshRuntime,5000);window.setInterval(loadModelControl,30000);
 })();

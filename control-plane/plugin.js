@@ -1,6 +1,6 @@
-(function () {
+window.ariadneWorkspaceRuntime.define("plugins", function(scope) {
 "use strict";
-let controller = null;
+const {document, signal} = scope;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -107,18 +107,7 @@ async function loadPlugins(signal) {
   }
 }
 
-function unmount() {
-  controller?.abort();
-  controller = null;
-}
 
-function mount() {
-  unmount();
-  controller = new AbortController();
-  void loadPlugins(controller.signal);
-  return unmount;
-}
-
-window.ariadnePluginWorkspace = {mount, unmount};
-if (document.querySelector("#plugin-list")) mount();
-})();
+void loadPlugins(signal);
+return {resume() { void loadPlugins(signal); }};
+});

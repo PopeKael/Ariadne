@@ -28,8 +28,10 @@ const context = {
   },
   fetch: () => new Promise(() => {}),
 };
-vm.runInNewContext(source.slice(0, source.indexOf('  window.addEventListener')) +
-  '\nglobalThis.loadMusicStatus = loadMusicStatus;\n})();', context);
+// Run the workspace factory's status functions with the test DOM and transport.
+const workspaceBody = source.split('\n').slice(2).join('\n');
+vm.runInNewContext(workspaceBody.slice(0, workspaceBody.indexOf('  window.addEventListener')) +
+  '\nglobalThis.loadMusicStatus = loadMusicStatus;', context);
 
 (async () => {
   context.fetch = async () => { throw new Error('network unavailable'); };
