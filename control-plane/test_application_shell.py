@@ -48,7 +48,9 @@ class ApplicationShellTests(unittest.TestCase):
         vault_css = (ROOT / "knowledge-vault.css").read_text(encoding="utf-8")
         self.assertIn("position:sticky", css)
         self.assertIn("--ariadne-shell-height", css)
-        self.assertIn(":not(.ariadne-appbar)", vault_css)
+        self.assertIn(".vault-local-nav{position:sticky", vault_css)
+        self.assertNotIn("visibility:hidden!important", vault_css)
+        self.assertIn("html.vault-gate-pending #vault-loading-gate", vault_css)
 
     def test_shell_routes_and_assets_are_served(self):
         import server

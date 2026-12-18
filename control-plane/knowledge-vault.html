@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Knowledge Vault Management · Ariadne</title>
-  <script>if (location.pathname === "/knowledge-vault") document.documentElement.classList.add("vault-gate-pending");</script>
+
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/knowledge-vault.css">
@@ -29,6 +29,9 @@
       </div>
       <div class="vault-header-actions"><a class="vault-page-link" href="/chat?vault_mode=always">Chat with Vault</a><a class="vault-page-link" href="/configuration?plugin=knowledge-vault">Plugin setup</a></div>
     </header>
+    <nav class="vault-local-nav" aria-label="Knowledge Vault sections">
+      <a href="#knowledge-vault">Ingestion</a><a id="vault-results-link" href="#vault-completion" hidden>Latest results</a><a href="#filing-assistant">Filing Assistant</a><a href="#live-vault-evidence">Live evidence</a><a href="/chat?vault_mode=always">Chat with Vault</a><a href="/plugins">Tools &amp; Plugins</a>
+    </nav>
     <main>
       <section class="panel vault-panel" id="knowledge-vault" aria-labelledby="vault-workspace-heading">
         <div class="section-head">
@@ -51,7 +54,7 @@
             <button data-vault-control="stop">Stop</button>
             <span id="vault-job-control-note">Pause or Stop saves the current segment before taking effect.</span>
           </div>
-          <pre id="vault-job-output" aria-live="polite"></pre>
+          <details class="vault-log"><summary>Diagnostic log</summary><pre id="vault-job-output" aria-live="polite"></pre></details>
         </div>
         <div class="vault-management-head"><h3>Knowledge Vault ingestion plugin</h3><p>Local GPT-OSS 20B is fixed at an 8,192-token total context budget, including instructions, source input, reasoning, and generated output. <a href="/configuration?plugin=knowledge-vault">Configure plugin runtime</a></p></div>
         <div class="vault-grid">
@@ -64,6 +67,20 @@
           <article class="vault-card warning-card"><div><h3>Calibrate Embedding Profile</h3><p>Explicitly calibrate an unknown full GPU profile through Rust Host, then rebuild the local embedding index. The 1 GiB reserve remains enforced.</p></div><button data-vault-action="embedding_calibrate" data-confirm="Release idle models, calibrate the configured embedding model through Rust Host, and rebuild the local index? This uses GPU memory and keeps the 1 GiB reserve.">Calibrate and rebuild</button></article>
           <article class="vault-card warning-card"><div><h3>Full Vault Rebuild</h3><p>Run the maintained v2 rebuild over every canonical Markdown file through the extraction model, oldest dated source first. Rebuild chronology, lineage, relationships and search indexes. Progress is shown here; checkpoints let it resume. Source Markdown is preserved.</p></div><button data-vault-action="full_rebuild" data-confirm="Start the full Knowledge Vault rebuild? This can run overnight. It will not edit source Markdown.">Full rebuild</button></article>
         </div>
+      </section>
+      <section class="panel vault-extra" id="filing-assistant" aria-labelledby="cleanup-run-heading">
+        <div class="section-head"><div><h2 id="cleanup-run-heading">Filing Assistant</h2><p>Preview or apply the saved filing configuration.</p></div><span id="cleanup-run-state" class="active-vault-badge">Idle</span></div>
+        <p class="configuration-note">Preview makes no filesystem changes. Apply moves matching files, skips collisions and never overwrites.</p>
+        <div class="cleanup-run-actions"><button id="cleanup-preview-run" class="secondary-button" type="button" disabled>Preview Filing</button><button id="cleanup-apply-run" class="primary-button" type="button" disabled>Run Filing Assistant</button><a class="vault-page-link" href="/configuration?plugin=cleanup">Configure Filing Assistant</a></div>
+        <p id="cleanup-run-status" class="field-status" role="status" aria-live="polite">Reading saved configuration…</p>
+        <dl id="cleanup-run-summary" class="cleanup-run-summary" hidden></dl>
+        <section id="cleanup-filing-report-wrap" class="cleanup-filing-report-wrap" hidden aria-labelledby="cleanup-filing-report-heading"><div class="cleanup-report-heading"><h3 id="cleanup-filing-report-heading">Filing report</h3><span id="cleanup-filing-report-count"></span></div><div id="cleanup-filing-report" class="cleanup-filing-report"></div></section>
+        <details id="cleanup-run-output-wrap" hidden><summary>Technical details</summary><pre id="cleanup-run-output"></pre></details>
+      </section>
+      <section class="panel vault-extra" id="live-vault-evidence" aria-labelledby="vault-evidence-heading">
+        <div class="section-head"><div><h2 id="vault-evidence-heading">Live Vault evidence</h2><p id="vault-source-note">Checking the active source…</p></div><span class="active-vault-badge" id="vault-active-badge">Checking</span></div>
+        <div class="metric-grid"><div><span>Catalogue records</span><strong id="catalogue-count">—</strong></div><div><span>Embedding documents</span><strong id="embedding-documents">—</strong></div><div><span>Embedding chunks</span><strong id="embedding-chunks">—</strong></div><div><span>Last ingest / rebuild</span><strong id="last-ingest">—</strong></div></div>
+        <button id="vault-evidence-refresh" class="secondary-button" type="button">Refresh evidence</button><p id="vault-evidence-status" role="status"></p>
       </section>
     </main>
     <footer class="vault-page-footer">Knowledge Vault ingestion plugin · Rust Host manages model and GPU ownership</footer>

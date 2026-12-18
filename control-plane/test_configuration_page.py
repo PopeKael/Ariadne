@@ -17,6 +17,19 @@ from plugin_registry import PluginRecord
 
 
 class ConfigurationPageTests(unittest.TestCase):
+    def test_vault_evidence_does_not_discover_or_load_models(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            snapshot = self.snapshot(Path(temporary))
+            counts = {"catalogue_records": 12, "embedding_documents": 10, "embedding_chunks": 20}
+            with patch.object(server, "vault_counts", return_value=counts), \
+                 patch.object(server, "vault_activity_status", return_value={"last_known_ingest_rebuild": "2026-12-18"}), \
+                 patch.object(server, "ollama_catalog", side_effect=AssertionError("model discovery")), \
+                 patch.object(server, "ollama_status", side_effect=AssertionError("model status")), \
+                 patch.object(server, "model_memory_snapshot", side_effect=AssertionError("GPU discovery")):
+                evidence = server.vault_evidence_payload(snapshot)
+            self.assertEqual(evidence["vault"]["counts"], counts)
+            self.assertEqual(evidence["vault"]["last_known_ingest_rebuild"], "2026-12-18")
+
     def snapshot(self, root: Path, plugins: dict[str, object] | None = None) -> dict[str, object]:
         vault = root / "Vault"
         (vault / "00_System").mkdir(parents=True)
@@ -160,15 +173,20 @@ class ConfigurationPageTests(unittest.TestCase):
         self.assertIn("/api/plugins/knowledge-vault/configuration", javascript)
         self.assertIn('if (!requestedPluginId)', javascript)
         self.assertIn('id="configuration-dialog"', html)
-        self.assertIn('id="cleanup-preview-run"', javascript)
-        self.assertIn('id="cleanup-apply-run"', javascript)
-        self.assertIn('id="cleanup-filing-report"', javascript)
-        self.assertIn("Technical details", javascript)
-        self.assertIn("Array.isArray(payload.results)", javascript)
+        vault_html = Path(__file__).with_name("knowledge-vault.html").read_text(encoding="utf-8")
+        vault_js = Path(__file__).with_name("app.js").read_text(encoding="utf-8")
+        self.assertIn('/knowledge-vault#filing-assistant', javascript)
+        self.assertNotIn('id="cleanup-preview-run"', javascript)
+        for control in ("cleanup-preview-run", "cleanup-apply-run", "cleanup-filing-report"):
+            self.assertIn(f'id="{control}"', vault_html)
+        self.assertIn("Technical details", vault_html)
+        self.assertIn("Array.isArray(payload.results)", vault_js)
         self.assertNotIn("What if", javascript)
-        self.assertIn("Save configuration before running.", javascript)
-        self.assertIn("/api/plugins/cleanup/run", javascript)
-        self.assertIn('trigger: "manual"', javascript)
+        self.assertIn("/api/plugins/cleanup/run", vault_js)
+        self.assertIn('trigger: "manual"', vault_js)
+        self.assertIn('window.confirm("Run Filing Assistant?', vault_js)
+        self.assertIn('id="live-vault-evidence"', vault_html)
+        self.assertNotIn('id="core-knowledge"', html)
         self.assertIn("showConfigurationDialog", javascript)
         self.assertIn("pluginSettingsRoute", Path(__file__).with_name("plugin.js").read_text(encoding="utf-8"))
         self.assertIn('class="field-label">Interest name', html)

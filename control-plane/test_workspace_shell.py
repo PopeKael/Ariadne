@@ -42,8 +42,11 @@ class WorkspaceShellTests(unittest.TestCase):
         model_lab = (ROOT / "model-lab.html").read_text(encoding="utf-8")
         model_lab_js = (ROOT / "model-lab.js").read_text(encoding="utf-8")
         plugins = (ROOT / "plugins.html").read_text(encoding="utf-8")
-        for label in ("Home", "Create", "Tools", "Workshop", "Model Lab", "Setup", "System"):
+        for label in ("Home", "Create", "Tools", "Workshop", "Model Lab", "System"):
             self.assertIn(f'"{label}"', shell)
+        self.assertNotIn('["Setup","/configuration"', shell)
+        self.assertIn('href="/configuration">Open Setup', (ROOT / "index.html").read_text(encoding="utf-8"))
+        self.assertIn('"/configuration/avatar"', shell)
         self.assertIn("Image", create)
         self.assertIn("Music", create)
         self.assertIn("Music Engine", create)

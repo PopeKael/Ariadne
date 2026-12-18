@@ -6734,7 +6734,23 @@ def start_rabbit_hole_action(session_id: str, record: object, *, trigger: str = 
     return job_id
 
 
+_CLEANUP_LAUNCH_LOCK = threading.Lock()
+
+
 def run_plugin_action(session_id: str, plugin_id: str, action: str, *, trigger: str = "manual", confirmed: bool = False) -> str:
+    # A user may leave the Vault while filing continues in the background.
+    # Serialize launches across sessions so reopening cannot run a second organiser.
+    if plugin_id.casefold() == "cleanup":
+        with _CLEANUP_LAUNCH_LOCK:
+            with SESSION_LOCK:
+                if any(job.get("plugin_id") == "cleanup" and job.get("state") in {"starting", "running", "releasing"}
+                       for job in JOBS.values()):
+                    raise PluginExecutionError("Filing Assistant is already running in another session.")
+            return _run_plugin_action(session_id, plugin_id, action, trigger=trigger, confirmed=confirmed)
+    return _run_plugin_action(session_id, plugin_id, action, trigger=trigger, confirmed=confirmed)
+
+
+def _run_plugin_action(session_id: str, plugin_id: str, action: str, *, trigger: str = "manual", confirmed: bool = False) -> str:
     """Run one manifest action through Core's shared asynchronous job boundary."""
     if trigger not in {"manual", "scheduled"}:
         raise PluginExecutionError(f"Unsupported plugin action trigger: {trigger}")
@@ -7635,17 +7651,23 @@ def inference_model_catalogue() -> dict[str, object]:
     return {"ok": True, "providers": catalogues, "task_contexts": task_contexts}
 
 
+def vault_evidence_payload(snapshot: dict[str, object] | None = None) -> dict[str, object]:
+    """Read Vault evidence without contacting inference or GPU services."""
+    snapshot = snapshot or configuration_snapshot()
+    vault = dict(_configuration_storage_payload(snapshot)["knowledge_vault"])
+    vault.update({
+        "active": str(VAULT_ROOT) == str(Path(str(snapshot["storage"]["knowledge_vault"]))),
+        "counts": vault_counts(VAULT_ROOT),
+        **vault_activity_status(),
+    })
+    return {"ok": True, "vault": vault}
+
+
 def configuration_health_payload(snapshot: dict[str, object] | None = None) -> dict[str, object]:
     """Operational diagnostics kept separate from persisted settings loading."""
     snapshot = snapshot or configuration_snapshot()
-    storage = _configuration_storage_payload(snapshot)
-    counts = vault_counts(VAULT_ROOT)
-    vault = dict(storage["knowledge_vault"])
-    vault.update({
-        "active": str(VAULT_ROOT) == str(Path(str(snapshot["storage"]["knowledge_vault"]))),
-        "counts": counts,
-        **vault_activity_status(),
-    })
+    vault = vault_evidence_payload(snapshot)["vault"]
+    counts = vault["counts"]
     catalog = ollama_catalog()
     ollama = ollama_status()
     model_memory = model_memory_snapshot()
@@ -11690,6 +11712,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/oracle/models":
             self.send_json(oracle_model_catalogue())
+            return
+        if path == "/api/vault/evidence":
+            self.send_json(vault_evidence_payload())
             return
         if path == "/api/configuration/health":
             self.send_json(configuration_health_payload())

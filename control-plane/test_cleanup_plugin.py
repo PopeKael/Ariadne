@@ -15,6 +15,17 @@ from plugins.cleanup.cleanup import build_command, default_configuration, normal
 
 
 class CleanupPluginTests(unittest.TestCase):
+    def test_filing_cannot_launch_twice_after_navigation(self):
+        import server
+        active = {"existing": {"plugin_id": "cleanup", "state": "running", "session_id": "old"}}
+        with patch.object(server, "JOBS", active), patch.object(server, "_run_plugin_action") as launch:
+            with self.assertRaisesRegex(server.PluginExecutionError, "already running"):
+                server.run_plugin_action("new", "cleanup", "apply", confirmed=True)
+            launch.assert_not_called()
+            active["existing"]["state"] = "complete"
+            launch.return_value = "new-job"
+            self.assertEqual(server.run_plugin_action("new", "cleanup", "preview"), "new-job")
+
     def storage(self, root: Path) -> dict[str, str]:
         vault = root / "Vault"
         (vault / "00_System").mkdir(parents=True, exist_ok=True)

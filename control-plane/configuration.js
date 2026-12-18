@@ -7,10 +7,6 @@ const focusCleanupWorkflow = requestedPluginId === "cleanup" && configurationPar
 let dirty = false;
 let currentAvatar = null;
 let cleanupConfig = {sources: [], filing_classes: [], exclusions: []};
-let cleanupSessionId = null;
-let cleanupHeartbeat = null;
-let cleanupRun = null;
-let cleanupRunPollTimer = null;
 let inferenceProviders = [];
 let inferenceModelCatalog = {};
 let inferenceRoutes = {};
@@ -722,7 +718,7 @@ function classMarkup(item, index) {
 }
 
 function cleanupMarkup() {
-  return `<section class="configuration-card plugin-configuration-card" data-plugin-id="cleanup"><div class="card-heading"><div><span class="eyebrow">CLEANUP PLUGIN</span><h2>Filing Assistant</h2><p>Look in selected folders, identify files by deterministic classes, and file them without reading their contents.</p></div><span id="cleanup-plugin-badge" class="active-vault-badge">Checking</span></div><div class="plugin-meta-line"><strong id="cleanup-plugin-name">Cleanup</strong><span id="cleanup-plugin-version">v—</span><span id="cleanup-plugin-status">Reading plugin status…</span></div><label class="assistant-toggle inline-check"><input id="cleanup-enabled" type="checkbox"> Enable the Filing Assistant</label><div class="assistant-section"><div class="assistant-section-head"><div><span class="eyebrow">WHERE SHOULD I LOOK?</span><h3>Folders to check</h3></div><button id="add-cleanup-source" class="secondary-button" type="button">+ Add another folder</button></div><div id="cleanup-sources" class="cleanup-sources"></div></div><div class="assistant-section"><div class="assistant-section-head"><div><span class="eyebrow">WHERE SHOULD I FILE IT?</span><h3>Filing classes</h3></div><button id="add-cleanup-class" class="secondary-button" type="button">+ Add filing class</button></div><div id="cleanup-classes" class="cleanup-classes"></div><p class="configuration-note">Unmatched files: leave in original location. Cleanup does not process file contents or start Vault ingestion.</p></div><details class="assistant-section behavior-section"><summary><span><span class="eyebrow">BEHAVIOUR</span><strong>Advanced filing behaviour</strong></span><span>Confirmation, recursion, collisions</span></summary><div class="behavior-grid"><label class="inline-check"><input id="cleanup-recurse" type="checkbox"> Include subdirectories</label><label class="inline-check"><input id="cleanup-confirmation" type="checkbox"> Require confirmation before Apply</label><label class="path-field"><span class="field-label">Collision policy</span><select id="cleanup-collision-policy"><option value="skip">Skip other conflicts; timestamp Image conflicts</option></select></label></div></details><section id="cleanup-run-panel" class="assistant-section cleanup-run-panel" aria-labelledby="cleanup-run-heading"><div class="assistant-section-head"><div><span class="eyebrow">OPERATIONAL WORKFLOW</span><h3 id="cleanup-run-heading">Run Filing Assistant</h3></div><span id="cleanup-run-state" class="active-vault-badge">Idle</span></div><p class="configuration-note">Preview makes no filesystem changes. Apply moves top-level files, timestamps non-Screenshot Image conflicts, skips other collisions, and never overwrites.</p><div class="cleanup-run-actions"><button id="cleanup-preview-run" class="secondary-button" type="button">Preview Filing</button><button id="cleanup-apply-run" class="primary-button" type="button">Run Filing Assistant</button></div><p id="cleanup-run-status" class="field-status" role="status" aria-live="polite">Ready to run using the saved configuration.</p><dl id="cleanup-run-summary" class="cleanup-run-summary" hidden></dl><section id="cleanup-filing-report-wrap" class="cleanup-filing-report-wrap" hidden aria-labelledby="cleanup-filing-report-heading"><div class="cleanup-report-heading"><h4 id="cleanup-filing-report-heading">Filing report</h4><span id="cleanup-filing-report-count"></span></div><div id="cleanup-filing-report" class="cleanup-filing-report"></div></section><details id="cleanup-run-output-wrap" class="cleanup-run-output-wrap" hidden><summary>Technical details</summary><pre id="cleanup-run-output"></pre></details></section><p id="cleanup-plugin-error" class="field-status attention"></p></section>`;
+  return `<section class="configuration-card plugin-configuration-card" data-plugin-id="cleanup"><div class="card-heading"><div><span class="eyebrow">CLEANUP PLUGIN</span><h2>Filing Assistant</h2><p>Look in selected folders, identify files by deterministic classes, and file them without reading their contents.</p></div><span id="cleanup-plugin-badge" class="active-vault-badge">Checking</span></div><div class="plugin-meta-line"><strong id="cleanup-plugin-name">Cleanup</strong><span id="cleanup-plugin-version">v—</span><span id="cleanup-plugin-status">Reading plugin status…</span></div><label class="assistant-toggle inline-check"><input id="cleanup-enabled" type="checkbox"> Enable the Filing Assistant</label><div class="assistant-section"><div class="assistant-section-head"><div><span class="eyebrow">WHERE SHOULD I LOOK?</span><h3>Folders to check</h3></div><button id="add-cleanup-source" class="secondary-button" type="button">+ Add another folder</button></div><div id="cleanup-sources" class="cleanup-sources"></div></div><div class="assistant-section"><div class="assistant-section-head"><div><span class="eyebrow">WHERE SHOULD I FILE IT?</span><h3>Filing classes</h3></div><button id="add-cleanup-class" class="secondary-button" type="button">+ Add filing class</button></div><div id="cleanup-classes" class="cleanup-classes"></div><p class="configuration-note">Unmatched files: leave in original location. Cleanup does not process file contents or start Vault ingestion.</p></div><details class="assistant-section behavior-section"><summary><span><span class="eyebrow">BEHAVIOUR</span><strong>Advanced filing behaviour</strong></span><span>Confirmation, recursion, collisions</span></summary><div class="behavior-grid"><label class="inline-check"><input id="cleanup-recurse" type="checkbox"> Include subdirectories</label><label class="inline-check"><input id="cleanup-confirmation" type="checkbox"> Require confirmation before Apply</label><label class="path-field"><span class="field-label">Collision policy</span><select id="cleanup-collision-policy"><option value="skip">Skip other conflicts; timestamp Image conflicts</option></select></label></div></details><p class="configuration-note"><a class="view-back" href="/knowledge-vault#filing-assistant">Open Filing Assistant in Knowledge Vault</a> · Run previews and apply the saved configuration there.</p><p id="cleanup-plugin-error" class="field-status attention"></p></section>`;
 }
 
 function renderCleanup(plugin) {
@@ -753,7 +749,7 @@ function renderCleanup(plugin) {
   if (classes) classes.innerHTML = (config.filing_classes || []).map(classMarkup).join("");
   const error = document.querySelector("#cleanup-plugin-error");
   if (error) error.textContent = plugin.configuration_error || plugin.error || "";
-  updateCleanupRunControls();
+
 }
 
 function genericPluginMarkup(plugin) {
@@ -776,11 +772,9 @@ function pluginRecords(payload) {
 function applyConfigurationView(selectedPlugin) {
   const focused = Boolean(requestedPluginId);
   const core = document.querySelector("#core-configuration");
-  const knowledge = document.querySelector("#core-knowledge");
   const adaptive = document.querySelector("#adaptive-settings");
   const vaultRuntime = document.querySelector("#vault-runtime-settings");
   if (core) core.hidden = focused;
-  if (knowledge) knowledge.hidden = focused;
   if (adaptive) adaptive.hidden = focused;
   if (vaultRuntime) vaultRuntime.hidden = focused && selectedPlugin?.plugin_id !== "knowledge-vault";
   const title = document.querySelector("#configuration-page-title");
@@ -857,151 +851,13 @@ function formPlugins() {
   return {cleanup: {enabled: document.querySelector("#cleanup-enabled").checked, sources: cleanupConfig.sources, filing_classes: cleanupConfig.filing_classes, recurse: document.querySelector("#cleanup-recurse").checked, confirmation_required: document.querySelector("#cleanup-confirmation").checked, collision_policy: document.querySelector("#cleanup-collision-policy").value, unmatched_policy: "leave_in_place", exclusions: cleanupConfig.exclusions || []}};
 }
 
-function cleanupRunActive() {
-  return ["starting", "running"].includes(cleanupRun?.state);
-}
-
-function compactCleanupPath(value) {
-  const path = String(value ?? "");
-  const parts = path.split(/[\\/]+/).filter(Boolean);
-  return parts.length > 3 ? `...\\${parts.slice(-2).join("\\")}` : path;
-}
-
-function cleanupReportRecordMarkup(record) {
-  const status = String(record?.status || "skipped").toLowerCase();
-  const label = ({planned: "PLAN", moved: "MOVED", duplicate: "DUPLICATE", failed: "FAILED", skipped: "SKIPPED"})[status] || status.toUpperCase();
-  const file = String(record?.file || record?.name || "Unnamed file");
-  const source = String(record?.source || "");
-  const destination = String(record?.destination || "");
-  const reason = status === "duplicate" ? "Existing destination file left untouched." : String(record?.reason || "");
-  return `<article class="cleanup-report-record status-${htmlEscape(status)}"><div class="cleanup-report-main"><span class="cleanup-report-status">${label}</span><strong class="cleanup-report-file" title="${htmlEscape(file)}">${htmlEscape(file)}</strong></div><div class="cleanup-report-route"><span title="${htmlEscape(source)}">${htmlEscape(compactCleanupPath(source))}</span><span aria-hidden="true">→</span><span title="${htmlEscape(destination)}">${htmlEscape(compactCleanupPath(destination))}</span></div>${reason ? `<p class="cleanup-report-reason">${htmlEscape(reason)}</p>` : ""}</article>`;
-}
-
-function cleanupFinishedMessage(payload) {
-  const summary = payload.summary || {};
-  const count = key => Number(summary[key] || 0).toLocaleString();
-  if (payload.action === "preview") {
-    return `Preview finished: ${count("planned")} planned, ${count("skipped_collisions")} other collisions would be skipped, ${count("failed")} failed.`;
-  }
-  return `Run finished: ${count("moved")} moved, ${count("skipped_collisions")} other collisions skipped, ${count("failed")} failed, ${count("unmatched_left_alone")} unmatched left in place.`;
-}
-
-function renderCleanupRun(payload = cleanupRun || {}) {
-  cleanupRun = payload;
-  const state = payload.state || "idle";
-  const badge = document.querySelector("#cleanup-run-state");
-  const status = document.querySelector("#cleanup-run-status");
-  const outputWrap = document.querySelector("#cleanup-run-output-wrap");
-  const output = document.querySelector("#cleanup-run-output");
-  const summaryRoot = document.querySelector("#cleanup-run-summary");
-  const reportWrap = document.querySelector("#cleanup-filing-report-wrap");
-  const reportRoot = document.querySelector("#cleanup-filing-report");
-  const reportCount = document.querySelector("#cleanup-filing-report-count");
-  const summary = payload.summary || {};
-  const requiresReview = Number(summary.skipped_collisions || 0) > 0 || Number(summary.failed || 0) > 0 || (payload.action === "apply" && Number(summary.unmatched_left_alone || 0) > 0);
-  if (badge) {
-    badge.textContent = state === "idle" ? "Idle" : state === "complete" ? (requiresReview ? "Finished · review results" : "Finished") : state;
-    badge.className = `active-vault-badge ${state === "complete" ? (requiresReview ? "attention" : "active") : ["error", "cancelled"].includes(state) ? "attention" : ""}`;
-  }
-  if (status) {
-    const actionName = payload.action === "apply" ? "organisation" : "preview";
-    status.textContent = state === "complete" ? cleanupFinishedMessage(payload) : payload.message || (state === "starting" ? `Starting ${actionName}…` : state === "running" ? `Running ${actionName}…` : state === "idle" ? "Ready to run using the saved configuration." : `The ${actionName} failed.`);
-    status.className = `field-status ${["error", "cancelled"].includes(state) || (state === "complete" && requiresReview) ? "attention" : state === "complete" ? "ready" : ""}`;
-  }
-  if (output) output.textContent = payload.output || "";
-  if (outputWrap) {
-    outputWrap.hidden = !payload.output;
-    outputWrap.open = state === "error" && Boolean(payload.output);
-  }
-  if (summaryRoot) {
-    const summary = payload.summary || {};
-    const labels = [["planned", "Planned"], ["moved", "Moved"], ["skipped_collisions", "Skipped collisions"], ["failed", "Failed"], ["unmatched_left_alone", "Unmatched left alone"], ["sources_checked", "Sources checked"]];
-    summaryRoot.innerHTML = labels.filter(([key]) => summary[key] !== undefined).map(([key, label]) => `<div><dt>${label}</dt><dd>${Number(summary[key]).toLocaleString()}</dd></div>`).join("");
-    summaryRoot.hidden = !summaryRoot.children.length;
-  }
-  if (reportRoot && reportWrap) {
-    const records = Array.isArray(payload.results) ? payload.results.filter(record => record && typeof record === "object") : [];
-    reportRoot.innerHTML = records.map(cleanupReportRecordMarkup).join("");
-    reportWrap.hidden = records.length === 0;
-    if (reportCount) reportCount.textContent = records.length ? `${records.length.toLocaleString()} file decision${records.length === 1 ? "" : "s"}` : "";
-  }
-  updateCleanupRunControls();
-}
-
-function updateCleanupRunControls() {
-  const preview = document.querySelector("#cleanup-preview-run");
-  const apply = document.querySelector("#cleanup-apply-run");
-  if (!preview && !apply) return;
-  const blocked = dirty || cleanupRunActive() || cleanupConfig.enabled === false;
-  if (preview) preview.disabled = blocked;
-  if (apply) apply.disabled = blocked;
-  const status = document.querySelector("#cleanup-run-status");
-  if (status && !cleanupRunActive()) status.textContent = dirty ? "Save configuration before running." : (cleanupRun?.state === "idle" || !cleanupRun ? "Ready to run using the saved configuration." : status.textContent);
-}
-
-async function ensureCleanupSession() {
-  if (cleanupSessionId) return cleanupSessionId;
-  const session = await configurationJson("/api/session/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({})});
-  cleanupSessionId = session.session_id;
-  const seconds = Math.max(3, Number(session.heartbeat_seconds || 5));
-  cleanupHeartbeat = setInterval(async () => {
-    if (!cleanupSessionId) return;
-    try {
-      await configurationJson("/api/session/heartbeat", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({session_id: cleanupSessionId})});
-    } catch (error) {
-      cleanupSessionId = null;
-      if (cleanupHeartbeat) clearInterval(cleanupHeartbeat);
-      cleanupHeartbeat = null;
-      if (cleanupRunActive()) renderCleanupRun({...(cleanupRun || {}), state: "error", message: "The Ariadne session expired while the operation was running."});
-    }
-  }, seconds * 1000);
-  return cleanupSessionId;
-}
-
-async function pollCleanupRun(jobId) {
-  while (cleanupRunActive()) {
-    const payload = await configurationJson(`/api/vault/jobs/${encodeURIComponent(jobId)}?session_id=${encodeURIComponent(cleanupSessionId)}`);
-    renderCleanupRun(payload);
-    if (!["starting", "running"].includes(payload.state)) {
-      if (!scope.attached) releaseCleanupSession();
-      return payload;
-    }
-    await new Promise(resolve => { cleanupRunPollTimer = setTimeout(resolve, 700); });
-  }
-  return cleanupRun;
-}
-
-async function launchCleanupAction(action, confirmed = false) {
-  if (dirty || cleanupRunActive() || cleanupConfig.enabled === false) return;
-  renderCleanupRun({state: "starting", action, message: action === "preview" ? "Starting preview…" : "Starting organisation…"});
-  try {
-    const sessionId = await ensureCleanupSession();
-    const started = await configurationJson("/api/plugins/cleanup/run", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({session_id: sessionId, action, trigger: "manual", confirm: confirmed})});
-    renderCleanupRun({state: "running", action, job_id: started.job_id, message: action === "preview" ? "Previewing Cleanup organisation…" : "Organising Downloads…"});
-    await pollCleanupRun(started.job_id);
-  } catch (error) {
-    renderCleanupRun({state: "error", action, message: error.message, output: error.payload?.output || ""});
-    setStatus(`Filing Assistant could not run: ${error.message}`, "error");
-  }
-}
-
-async function confirmCleanupApply() {
-  if (dirty || cleanupRunActive()) return;
-  syncCleanupState();
-  if (cleanupConfig.confirmation_required !== false) {
-    const approved = await showConfigurationDialog({title: "Run Filing Assistant?", message: "Apply will move matching top-level Downloads files using the saved configuration. Existing destination files will be skipped; nothing will be overwritten.", tone: "warning", confirmLabel: "Run Filing Assistant", requireConfirmation: true});
-    if (!approved) return;
-  }
-  launchCleanupAction("apply", true);
-}
-
 async function browseCleanupFolder(button, input) {
   button.disabled = true;
   try {
     const payload = await configurationJson("/api/configuration/folder-picker", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({})});
     if (payload.folder) input.value = payload.folder;
     dirty = true;
-    updateCleanupRunControls();
+
   } catch (error) {
     setStatus(`Could not open folder picker: ${error.message}`, "error");
   } finally {
@@ -1011,14 +867,14 @@ async function browseCleanupFolder(button, input) {
 
 document.addEventListener("click", event => {
   const target = event.target;
-  if (target.matches("#add-cleanup-source")) { syncCleanupState(); cleanupConfig = CleanupState.add(cleanupConfig, "sources", {path: "", enabled: true}); rerenderCleanupState(); dirty = true; updateCleanupRunControls(); return; }
-  if (target.matches("#add-cleanup-class")) { syncCleanupState(); cleanupConfig = CleanupState.add(cleanupConfig, "filing_classes", {name: "", extensions: [], destination: "", enabled: true, patterns: []}); rerenderCleanupState(); dirty = true; updateCleanupRunControls(); return; }
-  if (target.matches("[data-remove-source]")) { syncCleanupState(); const row = target.closest("[data-source-index]"); cleanupConfig = CleanupState.remove(cleanupConfig, "sources", Number(row.dataset.sourceIndex)); rerenderCleanupState(); dirty = true; updateCleanupRunControls(); return; }
-  if (target.matches("[data-remove-class]")) { syncCleanupState(); const row = target.closest("[data-class-index]"); cleanupConfig = CleanupState.remove(cleanupConfig, "filing_classes", Number(row.dataset.classIndex)); rerenderCleanupState(); dirty = true; updateCleanupRunControls(); return; }
+  if (target.matches("#add-cleanup-source")) { syncCleanupState(); cleanupConfig = CleanupState.add(cleanupConfig, "sources", {path: "", enabled: true}); rerenderCleanupState(); dirty = true;  return; }
+  if (target.matches("#add-cleanup-class")) { syncCleanupState(); cleanupConfig = CleanupState.add(cleanupConfig, "filing_classes", {name: "", extensions: [], destination: "", enabled: true, patterns: []}); rerenderCleanupState(); dirty = true;  return; }
+  if (target.matches("[data-remove-source]")) { syncCleanupState(); const row = target.closest("[data-source-index]"); cleanupConfig = CleanupState.remove(cleanupConfig, "sources", Number(row.dataset.sourceIndex)); rerenderCleanupState(); dirty = true;  return; }
+  if (target.matches("[data-remove-class]")) { syncCleanupState(); const row = target.closest("[data-class-index]"); cleanupConfig = CleanupState.remove(cleanupConfig, "filing_classes", Number(row.dataset.classIndex)); rerenderCleanupState(); dirty = true;  return; }
   if (target.matches("[data-browse-source]")) { browseCleanupFolder(target, target.closest("[data-source-index]").querySelector("[data-source-path]")); return; }
   if (target.matches("[data-browse-class]")) browseCleanupFolder(target, target.closest("[data-class-index]").querySelector("[data-class-destination]"));
-  if (target.matches("#cleanup-preview-run")) { launchCleanupAction("preview"); return; }
-  if (target.matches("#cleanup-apply-run")) { confirmCleanupApply(); return; }
+
+
 });
 
 let healthPending = null;
@@ -1049,7 +905,7 @@ async function loadConfigurationHealth() {
 async function load(preserve = false) {
   try {
     const cached = scope.peek("/api/configuration");
-    if (cached && !dirty && !cleanupRunActive()) {
+    if (cached && !dirty) {
       if (!preserve) {
         render(cached.data);
         void loadConfigurationHealth();
@@ -1057,7 +913,7 @@ async function load(preserve = false) {
       setStatus("Showing saved configuration · refreshing…");
     }
     const payload = await configurationJson("/api/configuration");
-    if (dirty || cleanupRunActive()) {
+    if (dirty) {
       setStatus("Configuration refreshed. Your current edits were kept.");
       return;
     }
@@ -1065,7 +921,7 @@ async function load(preserve = false) {
       ? null : render(payload);
     setStatus(requestedPluginId && !cached && !selectedPlugin ? "The requested plugin settings are unavailable." : "Configuration loaded. Live status is loading separately.");
     if (focusCleanupWorkflow && selectedPlugin?.plugin_id === "cleanup") {
-      window.requestAnimationFrame(() => document.querySelector("#cleanup-run-panel")?.scrollIntoView({block: "center"}));
+      window.requestAnimationFrame(() => document.querySelector("[data-plugin-id=cleanup]")?.scrollIntoView({block: "start"}));
     }
     void loadConfigurationHealth();
   } catch (error) {
@@ -1312,24 +1168,11 @@ async function toggleAvatar() {
   }
 }
 
-document.querySelector("#configuration-form")?.addEventListener("input", () => { dirty = true; updateCleanupRunControls(); });
+document.querySelector("#configuration-form")?.addEventListener("input", () => { dirty = true;  });
 document.querySelector("#configuration-form")?.addEventListener("submit", save);
 document.querySelector("#avatar-toggle")?.addEventListener("click", toggleAvatar);
 document.querySelector("#back-link")?.addEventListener("click", event => { if (dirty && !window.confirm("Discard unsaved configuration changes?")) event.preventDefault(); });
 window.addEventListener("beforeunload", event => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
-function releaseCleanupSession() {
-  // A running job owns its session. Closing it would cancel the worker.
-  // Keep polling while parked, or let the server expire it after completion
-  // if the entire document is leaving.
-  if (cleanupRunActive()) return;
-  if (cleanupRunPollTimer) clearTimeout(cleanupRunPollTimer);
-  if (cleanupHeartbeat) clearInterval(cleanupHeartbeat);
-  if (!cleanupSessionId) return;
-  const body = JSON.stringify({session_id: cleanupSessionId});
-  try { navigator.sendBeacon("/api/session/close", new Blob([body], {type: "application/json"})); } catch (error) { /* page is closing */ }
-  cleanupSessionId = null;
-}
-window.addEventListener("pagehide", releaseCleanupSession);
 function refresh(preserve = false) {
   void load(preserve);
   if (!requestedPluginId) {
@@ -1341,13 +1184,13 @@ function refresh(preserve = false) {
 refresh();
 return {
   resume() { if (!dirty) refresh(true); },
-  keepAlive: cleanupRunActive,
+  keepAlive: () => false,
   blockUnload: () => false,
   canLeave() {
-    if (cleanupRunActive()) return true;
+
     return !dirty || window.confirm("Discard unsaved configuration changes?");
   },
-  discardOnLeave() { return dirty && !cleanupRunActive(); },
-  suspend: releaseCleanupSession
+  discardOnLeave() { return dirty; },
+  suspend() {}
 };
 });
