@@ -2,8 +2,26 @@
 import os
 import subprocess
 import time
+import urllib.request
 
 from ollama_runtime import _request_host_model
+
+
+def release_comfy_models(endpoint, verify, timeout=45):
+    """Unload completed work, then require the Host to verify the safety reserve."""
+    request = urllib.request.Request(endpoint + '/free', data=b'{"unload_models":true,"free_memory":true}',
+                                     headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        response.read()
+    deadline = time.monotonic() + timeout
+    time.sleep(2)  # ComfyUI processes the unload flag on its worker thread.
+    while True:
+        try:
+            return verify()
+        except (OSError, RuntimeError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
 
 
 class HostMediaProcess:

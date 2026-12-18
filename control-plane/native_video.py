@@ -37,7 +37,7 @@ def ti2v_workflow(image, prompt, negative, width, height, frames, fps, seed, pre
         '10': node('VAEDecode', samples=['9', 0], vae=['3', 0]),
         '11': node('CreateVideo', images=['10', 0], fps=float(fps)),
         '12': node('SaveVideo', video=['11', 0], filename_prefix=prefix,
-                   format='mp4', codec={'codec': 'h264', 'encoding': {'encoding': 'auto'}}),
+                   format='mp4', codec='auto'),
     }
 
 
@@ -54,7 +54,8 @@ def upload_image(base, payload, suffix):
     return result["name"]
 
 
-def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw: None, audio=None, alive=lambda: True):
+def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw: None, audio=None, alive=lambda: True,
+           before_save=lambda: None):
     image = upload_image(base, image_bytes, suffix)
     prefix = "ariadne-video/" + uuid.uuid4().hex
     graph = ti2v_workflow(image, options["prompt"], options.get("negative", ""), options["width"],
@@ -79,7 +80,10 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
             continue
         status = history.get("status") or {}
         if status.get("status_str") == "error":
-            raise RuntimeError(f"ComfyUI video failed: {status.get('messages', [])[-1:]}")
+            messages = status.get('messages') or []
+            detail = messages[-1][1] if messages and len(messages[-1]) > 1 else {}
+            raise RuntimeError(f"ComfyUI video failed at {detail.get('node_type', 'unknown node')}: "
+                               f"{str(detail.get('exception_message') or 'Unknown error')[:500]}")
         for output in (history.get("outputs") or {}).values():
             for items in output.values():
                 if not isinstance(items, list):
@@ -87,6 +91,7 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                 for item in items:
                     if not isinstance(item, dict) or not str(item.get("filename", "")).lower().endswith(".mp4"):
                         continue
+                    before_save()
                     query = urllib.parse.urlencode({key: item.get(key, "") for key in ("filename", "subfolder", "type")})
                     output_dir = Path(output_dir)
                     output_dir.mkdir(parents=True, exist_ok=True)

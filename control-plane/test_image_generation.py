@@ -104,6 +104,7 @@ class ImageGenerationTests(unittest.TestCase):
                 patch.object(server, "IMAGE_GPU_LEASE_ID", "image-test-lease"),
                 patch.object(server, "IMAGE_ENGINE_PROCESS") as process,
                 patch.object(server, "host_verify_gpu_lease_capacity") as verify_capacity,
+                patch.object(server, "release_comfy_models", side_effect=lambda endpoint, verify: verify()),
             ):
                 process.poll.return_value = None
                 result, status = server.generate_image({"project_id": project["project_id"], "prompt": "A rainy Bangkok alley", "model": "sdxl-base-1.0", "seed": 42})

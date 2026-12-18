@@ -186,6 +186,7 @@ impl OllamaSupervisor {
         if !matches!(lease.workload.as_str(), "image" | "renderer") || owner_pid.is_none() || lease.owner_pid != owner_pid {
             return RuntimeResponse::error("Native ComfyUI requires the owning media client.");
         }
+        let video = lease.workload == "renderer";
         let owner_pid = owner_pid.unwrap();
         if state.media.as_ref().is_some_and(|media| media.lease_id != lease_id || media.owner_pid != owner_pid) {
             return RuntimeResponse::error("Another client owns native ComfyUI.");
@@ -224,7 +225,17 @@ impl OllamaSupervisor {
             Ok(log) => log, Err(error) => return RuntimeResponse::error(error.to_string()),
         };
         let mut command = Command::new(python);
-        command.current_dir(root).args(["main.py", "--listen", "127.0.0.1", "--port", &port])
+        if video {
+            let exe = match env::current_exe() {
+                Ok(exe) => exe, Err(error) => return RuntimeResponse::error(error.to_string()),
+            };
+            let entry = super::find_project_root(&exe).join("control-plane/native_comfy_entry.py");
+            if !entry.is_file() { return RuntimeResponse::error("Native video loader is missing."); }
+            command.arg(entry).arg("--disable-pinned-memory");
+        } else {
+            command.arg("main.py");
+        }
+        command.current_dir(root).args(["--listen", "127.0.0.1", "--port", &port])
             .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
         #[cfg(windows)] { command.creation_flags(0x0800_0000); }
         let mut child = match command.spawn() {

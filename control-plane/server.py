@@ -91,7 +91,7 @@ from coding_agent import (
     run_qwen_code_task,
 )
 from avatar_events import clear_status, emit, emit_say, emit_state, host_status
-from native_media import HostMediaProcess
+from native_media import HostMediaProcess, release_comfy_models
 import native_video
 from librarian_events import LibrarianEventStream
 from librarian_harness import (
@@ -4687,7 +4687,7 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
             # The checkpoint is loaded by ComfyUI on workflow execution, after
             # the initial Host admission snapshot. Check the actual WDDM reserve
             # before accepting or publishing the generated image.
-            host_verify_gpu_lease_capacity(image_gpu_lease_id, 0, OLLAMA_URL)
+            release_comfy_models(IMAGE_ENGINE_URL, lambda: host_verify_gpu_lease_capacity(image_gpu_lease_id, 0, OLLAMA_URL))
             try:
                 if on_progress:
                     on_progress(stage="Saving PNG and provenance", step=None, total_steps=None)
@@ -4754,8 +4754,8 @@ def generate_native_video(body, on_progress=None):
         output = Path(configuration_snapshot()["storage"]["videos"])
         target = native_video.render(IMAGE_ENGINE_URL, image, suffix, options, output,
                                      progress=on_progress or (lambda **_: None), audio=audio,
-                                     alive=lambda: WAN2GP_PROCESS is not None and WAN2GP_PROCESS.poll() is None)
-        host_verify_gpu_lease_capacity(lease, 0, OLLAMA_URL)
+                                     alive=lambda: WAN2GP_PROCESS is not None and WAN2GP_PROCESS.poll() is None,
+                                     before_save=lambda: release_comfy_models(IMAGE_ENGINE_URL, lambda: host_verify_gpu_lease_capacity(lease, 0, OLLAMA_URL)))
         return {"ok": True, "message": "Video candidate rendered.", "filename": target.name}, 200
     except (ValueError, OSError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
         return {"ok": False, "message": str(exc)}, 500
