@@ -334,5 +334,5 @@ const {document, window, fetch, setInterval, clearInterval, setTimeout, clearTim
   $("#lab-export-run").addEventListener("click", () => { if (latestRun) download(modelLabExportName(latestRun, "Full Run"), completeRunMarkdown(latestRun)); });
   load();
 
-return {blockUnload: () => running, canLeave: () => !running, resume() { void pollStatus(); }};
+return {blockUnload: () => running, keepAlive: () => running, canLeave: () => true, resume() { void pollStatus(); }};
 });

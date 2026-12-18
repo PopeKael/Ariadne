@@ -111,6 +111,13 @@
   const allowedReads = new Set(["/api/configuration", "/api/configuration/health", "/api/inference/models", "/api/home/adaptive"]);
   const bar = document.querySelector(".ariadne-appbar");
   let current = null, sequence = 0, index = history.state?.ariadneIndex || 0, undoPop = false;
+  let navigationRequest = null;
+  function cancelNavigation() {
+    sequence++;
+    navigationRequest?.abort();
+    navigationRequest = null;
+    bar.removeAttribute("aria-busy");
+  }
   const trace = (event, detail = {}) => window.dispatchEvent(new CustomEvent("ariadne:workspace-trace", {detail: {event, at: performance.now(), ...detail}}));
   function makeScope(root) {
     const controller = new AbortController(), timers = new Set();
@@ -136,7 +143,9 @@
     const clear = id => { timers.delete(id); window.clearTimeout(id); window.clearInterval(id); };
     const scopedWindow = new Proxy(window, {get(target, prop) {
       if (prop === "addEventListener") return (type, fn, opts = {}) => {
-        window.addEventListener(type, event => { if (active) fn(event); }, {...opts, signal: controller.signal});
+        window.addEventListener(type, event => {
+          if (active && (type !== "beforeunload" || root.isConnected)) fn(event);
+        }, {...opts, signal: controller.signal});
         if (type === "ariadne:runtime" && window.ariadneRuntime?.snapshot) {
           queueMicrotask(() => { if (active) fn(new CustomEvent(type, {detail: window.ariadneRuntime.snapshot})); });
         }
@@ -148,7 +157,9 @@
       return typeof value === "function" ? value.bind(target) : value;
     }});
     async function scopedFetch(input, options = {}) {
-      const method = String(options.method || "GET").toUpperCase(), write = method !== "GET" && method !== "HEAD";
+      const method = String(options.method || "GET").toUpperCase();
+      // Heartbeats maintain an existing session and must not lock navigation.
+      const write = method !== "GET" && method !== "HEAD" && input !== "/api/session/heartbeat";
       if (!write && input === "/api/model-control") return window.ariadneRuntime.modelControl();
       if (write) writes++;
       try {
@@ -158,6 +169,7 @@
     }
     return {
       api: {document: scopedDocument, window: scopedWindow, fetch: scopedFetch, signal: controller.signal,
+        get attached() { return root.isConnected; },
         setInterval: interval, setTimeout: timeout, clearInterval: clear, clearTimeout: clear, navigator,
         peek: key => reads.get(key), remember: (key, data) => { if (allowedReads.has(key)) reads.set(key, {data, at: Date.now()}); },
         invalidate: () => reads.clear()},
@@ -249,18 +261,22 @@
     });
   }
   async function navigate(url, mode, targetIndex) {
-    const id = ++sequence, started = performance.now(), key = url.pathname + url.search;
+    cancelNavigation();
+    const key = url.pathname + url.search;
     if (key === current?.key) return;
+    const id = sequence, request = new AbortController(), started = performance.now();
+    navigationRequest = request;
     if (current?.scope?.writing) {
       if (mode === "pop") { undoPop = true; history.go(index - targetIndex); }
       return;
     }
+    bar.setAttribute("aria-busy", "true");
     trace("navigation-start", {key});
     try {
       const wasCached = instances.has(key);
       let page = pages.get(key);
       if (!page) {
-        const response = await fetch(url.href, {headers: {Accept: "text/html"}});
+        const response = await fetch(url.href, {headers: {Accept: "text/html"}, signal: request.signal});
         if (!response.ok || new URL(response.url).origin !== location.origin) throw new Error("Workspace unavailable");
         const doc = new DOMParser().parseFromString(await response.text(), "text/html");
         if (!doc.querySelector('script[src="/page-shell.js"]') || !doc.querySelector("main")) throw new Error("Unsupported workspace");
@@ -278,7 +294,7 @@
       }
       if (current) {
         current.lifecycle.suspend?.();
-        current.scope?.setActive(false);
+        current.scope?.setActive(Boolean(current.lifecycle.keepAlive?.()));
         current.root.remove();
         if (current.lifecycle.discardOnLeave?.()) {
           current.scope?.destroy(); instances.delete(current.key);
@@ -310,8 +326,14 @@
       window.scrollTo(0, 0);
       trace("navigation-complete", {key, duration: performance.now() - started, cached: wasCached});
     } catch (error) {
+      if (request.signal.aborted || id !== sequence) return;
       trace("navigation-error", {key, message: error.message});
       if (id === sequence) { if (mode === "pop") location.reload(); else location.assign(url.href); }
+    } finally {
+      if (id === sequence) {
+        navigationRequest = null;
+        bar.removeAttribute("aria-busy");
+      }
     }
   }
   window.ariadneWorkspaceRuntime = {define};
@@ -320,15 +342,24 @@
   const resize = () => document.documentElement.style.setProperty("--ariadne-shell-height", bar.getBoundingClientRect().height + "px");
   if (typeof ResizeObserver !== "undefined") new ResizeObserver(resize).observe(bar);
   resize();
-  document.addEventListener("click", event => {
+  function handleNavigationClick(event) {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
     if (!link || link.target || link.hasAttribute("download")) return;
     const url = new URL(link.href, location.href);
-    if (!current || url.origin !== location.origin || url.hash || !routes[url.pathname] || !routes[location.pathname]) return;
-    if (url.pathname + url.search === current.key) return;
+    if (url.origin !== location.origin) return;
+    // Every global navigation supersedes pending workspace preparation, including
+    // links which use ordinary document navigation.
+    if (bar.contains(link)) cancelNavigation();
+    if (!current || url.hash || !routes[url.pathname] || !routes[location.pathname]) return;
+    if (url.pathname + url.search === current.key) { event.preventDefault(); return; }
     event.preventDefault();
     void navigate(url, "push", index + 1);
+  }
+  // Global links are handled at the shell before workspace event handlers.
+  bar.addEventListener("click", handleNavigationClick, true);
+  document.addEventListener("click", event => {
+    if (!bar.contains(event.target)) handleNavigationClick(event);
   });
   window.addEventListener("popstate", event => {
     if (undoPop) { undoPop = false; return; }

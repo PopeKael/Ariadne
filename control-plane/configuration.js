@@ -960,7 +960,10 @@ async function pollCleanupRun(jobId) {
   while (cleanupRunActive()) {
     const payload = await configurationJson(`/api/vault/jobs/${encodeURIComponent(jobId)}?session_id=${encodeURIComponent(cleanupSessionId)}`);
     renderCleanupRun(payload);
-    if (!["starting", "running"].includes(payload.state)) return payload;
+    if (!["starting", "running"].includes(payload.state)) {
+      if (!scope.attached) releaseCleanupSession();
+      return payload;
+    }
     await new Promise(resolve => { cleanupRunPollTimer = setTimeout(resolve, 700); });
   }
   return cleanupRun;
@@ -1311,6 +1314,10 @@ document.querySelector("#avatar-toggle")?.addEventListener("click", toggleAvatar
 document.querySelector("#back-link")?.addEventListener("click", event => { if (dirty && !window.confirm("Discard unsaved configuration changes?")) event.preventDefault(); });
 window.addEventListener("beforeunload", event => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
 function releaseCleanupSession() {
+  // A running job owns its session. Closing it would cancel the worker.
+  // Keep polling while parked, or let the server expire it after completion
+  // if the entire document is leaving.
+  if (cleanupRunActive()) return;
   if (cleanupRunPollTimer) clearTimeout(cleanupRunPollTimer);
   if (cleanupHeartbeat) clearInterval(cleanupHeartbeat);
   if (!cleanupSessionId) return;
@@ -1330,12 +1337,13 @@ function refresh(preserve = false) {
 refresh();
 return {
   resume() { if (!dirty) refresh(true); },
-  blockUnload: () => cleanupRunActive(),
+  keepAlive: cleanupRunActive,
+  blockUnload: () => false,
   canLeave() {
-    if (cleanupRunActive()) return false;
+    if (cleanupRunActive()) return true;
     return !dirty || window.confirm("Discard unsaved configuration changes?");
   },
-  discardOnLeave() { return dirty; },
+  discardOnLeave() { return dirty && !cleanupRunActive(); },
   suspend: releaseCleanupSession
 };
 });

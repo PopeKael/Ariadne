@@ -296,6 +296,14 @@ fn resolve_python(project_root: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
+fn startup_readiness_timed_out(ever_ready: bool, reported: bool, elapsed: Duration) -> bool {
+    !ever_ready && !reported && elapsed >= Duration::from_secs(30)
+}
+
+fn readiness_failure_confirmed(elapsed: Duration) -> bool {
+    elapsed >= Duration::from_secs(30)
+}
+
 fn health_check() -> bool {
     let address = ("127.0.0.1", 8765)
         .to_socket_addrs()
@@ -438,6 +446,8 @@ fn spawn_core(
         "Python core assigned to lifecycle job: pid={}, job={:?}",
         child.id(), job
     ));
+    // Publish launch before either monitor can publish readiness or exit.
+    ui.push(UiEvent::CoreLaunched(command_text));
     let child = Arc::new(Mutex::new(child));
     let wait_events = ui.clone();
     let wait_child = child.clone();
@@ -463,15 +473,15 @@ fn spawn_core(
     let readiness_stop_thread = readiness_stop.clone();
     thread::spawn(move || {
         let mut available = false;
-        let mut first_check = true;
+        let mut startup_failure_reported = false;
         let mut startup_ready_recorded = false;
-        let mut failed_checks = 0u8;
+        let mut unavailable_since: Option<Instant> = None;
         loop {
             if readiness_stop_thread.load(Ordering::Relaxed) {
                 break;
             }
             if health_check() {
-                failed_checks = 0;
+                unavailable_since = None;
                 if !available {
                     log_line("core available");
                     if !startup_ready_recorded {
@@ -479,33 +489,32 @@ fn spawn_core(
                         startup_ready_recorded = true;
                     }
                     available = true;
+                    readiness_ui.push(UiEvent::CoreAvailable);
                 }
-                // Re-announce readiness so a delayed/stale IPC state event
-                // cannot leave the avatar offline after the core recovered.
-                readiness_ui.push(UiEvent::CoreAvailable);
-                first_check = false;
+                // Routine health checks must not overwrite real model-loading
+                // or other activity cues on the companion.
                 thread::sleep(Duration::from_secs(5));
                 continue;
             }
-            failed_checks = failed_checks.saturating_add(1);
-            if available && failed_checks >= 3 {
+            let failed_since = *unavailable_since.get_or_insert_with(Instant::now);
+            if available && readiness_failure_confirmed(failed_since.elapsed()) {
                 log_line("core became unavailable");
                 readiness_ui.push(UiEvent::CoreUnavailable(
                     "Ariadne core health check is no longer responding.".into(),
                 ));
                 available = false;
-                failed_checks = 0;
-            } else if !available && first_check {
-                log_line("core unavailable during startup; readiness monitor will continue");
+            } else if startup_readiness_timed_out(
+                startup_ready_recorded, startup_failure_reported, core_started.elapsed()
+            ) {
+                log_line("core startup readiness timed out; readiness monitor will continue");
                 readiness_ui.push(UiEvent::CoreUnavailable(
-                    "Python launched but /api/status is not ready yet.".into(),
+                    "Python launched but the core readiness endpoint did not respond within 30 seconds.".into(),
                 ));
-                first_check = false;
+                startup_failure_reported = true;
             }
             thread::sleep(Duration::from_secs(1));
         }
     });
-    ui.push(UiEvent::CoreLaunched(command_text));
     Some(ProcessState {
         child,
         job,
@@ -3088,6 +3097,16 @@ mod tests {
     };
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn startup_readiness_does_not_report_offline_while_starting() {
+        assert!(!super::startup_readiness_timed_out(false, false, Duration::from_secs(1)));
+        assert!(super::startup_readiness_timed_out(false, false, Duration::from_secs(30)));
+        assert!(!super::startup_readiness_timed_out(true, false, Duration::from_secs(60)));
+        assert!(!super::startup_readiness_timed_out(false, true, Duration::from_secs(60)));
+        assert!(!super::readiness_failure_confirmed(Duration::from_secs(5)));
+        assert!(super::readiness_failure_confirmed(Duration::from_secs(30)));
+    }
 
     #[test]
     fn runner_identifiers_reject_paths_urls_and_arguments() {
