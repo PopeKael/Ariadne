@@ -385,6 +385,7 @@ async function loadInferenceModelCatalogue() {
     if (!Object.keys(inferenceTaskContexts).length) await loadLiveTaskContextFallback();
   } catch {
     catalogueAt = 0;
+    if (scope.readsPaused) return;
     if (Object.keys(inferenceModelCatalog).length) return;
     inferenceModelCatalog = {};
     inferenceTaskContexts = {};
@@ -632,6 +633,7 @@ async function loadAdaptiveManagement({silent = true} = {}) {
     return payload;
   } catch (error) {
     if (!silent) throw error;
+    if (scope.readsPaused) return null;
     if (document.querySelector("#interest-list .loading-row")) renderAdaptiveManagement({});
     return null;
   }
@@ -1036,6 +1038,7 @@ async function loadConfigurationHealth() {
       healthAt = Date.now();
       renderRuntime(payload);
     } catch (error) {
+      if (scope.readsPaused) return;
       if (previous) setText("runtime-load-status", "Refresh failed · showing previous live status.");
       else renderRuntimeUnavailable();
     } finally { healthPending = null; }
@@ -1066,6 +1069,7 @@ async function load(preserve = false) {
     }
     void loadConfigurationHealth();
   } catch (error) {
+    if (scope.readsPaused) return;
     setStatus(scope.peek("/api/configuration") ? "Refresh failed · showing saved configuration: " + error.message : "Could not read configuration: " + error.message, "error");
   }
 }

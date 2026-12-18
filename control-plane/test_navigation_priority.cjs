@@ -16,7 +16,7 @@ async function check() {
   const doc = {body: {childNodes: [], className: ''}, documentElement: {className: ''}, title: 'Tools'};
   const context = vm.createContext({
     AbortController, URL, performance, bar,
-    current: {key: '/configuration', root: root(), scope: {setActive() {}}, lifecycle: {}},
+    current: {key: '/configuration', root: root(), scope: {setActive() {}, pauseReads() {}, resumeReads() {}}, lifecycle: {}},
     sequence: 0, index: 0, undoPop: false,
     routes: {'/plugins': {scripts: []}, '/workshop': {scripts: []}},
     pages: new Map([['/workshop', {doc, styles: []}]]), instances: new Map(),
@@ -25,7 +25,7 @@ async function check() {
     history: {pushState(_state, _title, url) { visited.push(url.pathname); }, go() {}},
     window: {scrollTo() {}}, trace() {}, stylePaths: () => [], prepareStyles: async () => {},
     ensureScript: async () => {}, applyStyles() {}, updateNav() {},
-    mount: (key, root) => ({key, root, scope: {setActive() {}}, lifecycle: {}}),
+    mount: (key, root) => ({key, root, scope: {setActive() {}, pauseReads() {}, resumeReads() {}}, lifecycle: {}}),
     fetch: (_url, {signal}) => new Promise((_resolve, reject) => {
       pendingSignal = signal;
       signal.addEventListener('abort', () => reject(new Error('aborted')), {once: true});
@@ -41,3 +41,36 @@ async function check() {
   console.log('Latest navigation wins over an outstanding workspace request.');
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });
+
+async function checkReadLifecycle() {
+  const body = source.slice(source.indexOf('  function makeScope('), source.indexOf('  function mount('));
+  const requests = [];
+  const context = vm.createContext({
+    AbortController, AbortSignal, DOMException, document: {}, navigator: {},
+    window: {fetch(url, options) {
+      return new Promise((resolve, reject) => {
+        requests.push({url, options, resolve});
+        options.signal?.addEventListener('abort', () => reject(new Error('aborted')), {once: true});
+      });
+    }}
+  });
+  vm.runInContext(body + '\nglobalThis.makeScope = makeScope;', context);
+  const scope = context.makeScope({isConnected: true});
+  const read = scope.api.fetch('/api/configuration/health');
+  const job = scope.api.fetch('/api/vault/jobs/123');
+  const write = scope.api.fetch('/api/configuration', {method: 'POST'});
+  scope.pauseReads();
+  await assert.rejects(read, /aborted/);
+  assert.equal(requests[1].options.signal.aborted, false);
+  assert.equal(requests[2].options.signal, undefined);
+  await assert.rejects(scope.api.fetch('/api/home/adaptive'), /Workspace navigation/);
+  requests[1].resolve('job'); requests[2].resolve('saved');
+  assert.deepEqual(await Promise.all([job, write]), ['job', 'saved']);
+  scope.resumeReads();
+  const refreshed = scope.api.fetch('/api/configuration/health');
+  assert.equal(requests[3].options.signal.aborted, false);
+  requests[3].resolve('fresh'); assert.equal(await refreshed, 'fresh');
+  scope.destroy();
+  console.log('Navigation cancels view reads while preserving job monitoring and writes.');
+}
+checkReadLifecycle().catch(error => { console.error(error); process.exitCode = 1; });

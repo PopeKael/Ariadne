@@ -1,6 +1,7 @@
 (function () {
   "use strict";
-  const routes = [["Home","/home",["/home"]],["Chat","/chat",["/chat"]],["Create","/create",["/create","/image","/music","/sequence","/speech"]],["Vault","/knowledge-vault",["/knowledge-vault"],"vault-nav-link"],["Tools","/plugins",["/plugins","/rabbit-hole","/watchlist","/camera-console","/news-service"]],["Workshop","/workshop",["/workshop"],"workshop-link"],["Model Lab","/model-lab",["/model-lab"],"model-lab-link"],["Setup","/configuration",["/configuration","/setup","/configuration/avatar"]],["System","/system-details",["/","/system-details","/details","/index.html"]],["About","/about",["/about"]]];
+  const routes = [["Home","/home",["/","/home"]],["Chat","/chat",["/chat"]],["Create","/create",["/create","/image","/music","/sequence","/speech"]],["Vault","/knowledge-vault",["/knowledge-vault"],"vault-nav-link"],["Tools","/plugins",["/plugins","/rabbit-hole","/watchlist","/camera-console","/news-service"]],["Workshop","/workshop",["/workshop"],"workshop-link"],["Model Lab","/model-lab",["/model-lab"],"model-lab-link"],["Setup","/configuration",["/configuration","/setup","/configuration/avatar"]],["System","/system-details",["/system-details","/details","/index.html"]],["About","/about",["/about"]]];
+  window.ariadneNavigationRoutes = routes;
   function make(tag,className,text){const node=document.createElement(tag);if(className)node.className=className;if(text!==undefined)node.textContent=text;return node}
   function addRuntimeChip(root,label,value,id){const chip=make("span","ariadne-runtime-chip");chip.id=id;chip.append(make("span","chip-label",label),make("span","chip-value",value));root.append(chip);return chip}
   const bar=make("header","ariadne-appbar"),inner=make("div","ariadne-appbar-inner"),brand=make("a","ariadne-appbrand");brand.href="/home";brand.setAttribute("aria-label","Ariadne Home");
@@ -121,6 +122,7 @@
   const trace = (event, detail = {}) => window.dispatchEvent(new CustomEvent("ariadne:workspace-trace", {detail: {event, at: performance.now(), ...detail}}));
   function makeScope(root) {
     const controller = new AbortController(), timers = new Set();
+    let readController = new AbortController(), readsPaused = false;
     let active = true, writes = 0;
     const scopedDocument = new Proxy(document, {get(target, prop) {
       if (prop === "querySelector" || prop === "querySelectorAll") return root[prop].bind(root);
@@ -161,19 +163,28 @@
       // Heartbeats maintain an existing session and must not lock navigation.
       const write = method !== "GET" && method !== "HEAD" && input !== "/api/session/heartbeat";
       if (!write && input === "/api/model-control") return window.ariadneRuntime.modelControl();
+      // Job monitoring must survive navigation. Other reads belong to this view
+      // and can be cancelled as soon as the user selects another workspace.
+      const viewRead = (method === "GET" || method === "HEAD") && !String(input).startsWith("/api/vault/jobs/");
+      if (viewRead && readsPaused) throw new DOMException("Workspace navigation", "AbortError");
       if (write) writes++;
       try {
-        const signal = write ? options.signal : options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
-        return await window.fetch(input, {...options, signal});
+        const signals = [controller.signal, ...(viewRead ? [readController.signal] : []), ...(options.signal ? [options.signal] : [])];
+        const signal = write ? options.signal : AbortSignal.any(signals);
+        return await window.fetch(input, {...options, ...(viewRead ? {priority: "low"} : {}), signal});
       } finally { if (write) writes--; }
     }
     return {
       api: {document: scopedDocument, window: scopedWindow, fetch: scopedFetch, signal: controller.signal,
         get attached() { return root.isConnected; },
+        get readsPaused() { return readsPaused; },
         setInterval: interval, setTimeout: timeout, clearInterval: clear, clearTimeout: clear, navigator,
         peek: key => reads.get(key), remember: (key, data) => { if (allowedReads.has(key)) reads.set(key, {data, at: Date.now()}); },
         invalidate: () => reads.clear()},
       get writing() { return writes > 0; },
+      get readsPaused() { return readsPaused; },
+      pauseReads() { if (!readsPaused) { readsPaused = true; readController.abort(); } },
+      resumeReads() { if (readsPaused) { readController = new AbortController(); readsPaused = false; } },
       setActive(value) { active = value; },
       destroy() { active = false; controller.abort(); timers.forEach(clear); }
     };
@@ -250,12 +261,8 @@
   }
   function updateNav() {
     const nav = bar.querySelector("nav");
-    const matches = {Home:["/home"], Chat:["/chat"], Create:["/create","/image","/music","/sequence","/speech"],
-      Vault:["/knowledge-vault"], Tools:["/plugins","/rabbit-hole","/watchlist","/camera-console","/news-service"],
-      Workshop:["/workshop"], "Model Lab":["/model-lab"], Setup:["/configuration","/setup","/configuration/avatar"],
-      System:["/","/system-details","/details","/index.html"], About:["/about"]};
     nav.querySelectorAll("a").forEach(link => {
-      const active = matches[link.textContent.replace(/:.*$/, "")]?.includes(location.pathname);
+      const active = window.ariadneNavigationRoutes.find(([, href]) => href === link.getAttribute("href"))?.[2].includes(location.pathname);
       link.classList.toggle("active", !!active);
       if (active) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
     });
@@ -267,16 +274,20 @@
     const id = sequence, request = new AbortController(), started = performance.now();
     navigationRequest = request;
     if (current?.scope?.writing) {
+      navigationRequest = null;
+      if (current.scope.readsPaused) { current.scope.resumeReads(); current.lifecycle.resume?.(); }
       if (mode === "pop") { undoPop = true; history.go(index - targetIndex); }
       return;
     }
+    const previous = current;
+    previous?.scope?.pauseReads();
     bar.setAttribute("aria-busy", "true");
     trace("navigation-start", {key});
     try {
       const wasCached = instances.has(key);
       let page = pages.get(key);
       if (!page) {
-        const response = await fetch(url.href, {headers: {Accept: "text/html"}, signal: request.signal});
+        const response = await fetch(url.href, {headers: {Accept: "text/html"}, priority: "high", signal: request.signal});
         if (!response.ok || new URL(response.url).origin !== location.origin) throw new Error("Workspace unavailable");
         const doc = new DOMParser().parseFromString(await response.text(), "text/html");
         if (!doc.querySelector('script[src="/page-shell.js"]') || !doc.querySelector("main")) throw new Error("Unsupported workspace");
@@ -319,7 +330,7 @@
         history.pushState({ariadneIndex: index}, "", url);
       } else index = targetIndex;
       if (!next.scope) Object.assign(next, mount(key, next.root));
-      else { next.scope.setActive(true); next.lifecycle.resume?.(); }
+      else { next.scope.setActive(true); next.scope.resumeReads(); next.lifecycle.resume?.(); }
       current = next; instances.set(key, next);
       updateNav();
       next.root.querySelector("main")?.focus({preventScroll: true});
@@ -333,6 +344,10 @@
       if (id === sequence) {
         navigationRequest = null;
         bar.removeAttribute("aria-busy");
+        if (current === previous) {
+          previous?.scope?.resumeReads();
+          previous?.lifecycle.resume?.();
+        }
       }
     }
   }
@@ -350,9 +365,19 @@
     if (url.origin !== location.origin) return;
     // Every global navigation supersedes pending workspace preparation, including
     // links which use ordinary document navigation.
-    if (bar.contains(link)) cancelNavigation();
+    if (bar.contains(link)) {
+      cancelNavigation();
+      if (url.pathname + url.search !== current?.key) current?.scope?.pauseReads();
+    }
     if (!current || url.hash || !routes[url.pathname] || !routes[location.pathname]) return;
-    if (url.pathname + url.search === current.key) { event.preventDefault(); return; }
+    if (url.pathname + url.search === current.key) {
+      event.preventDefault();
+      if (current.scope?.readsPaused) {
+        current.scope.resumeReads();
+        current.lifecycle.resume?.();
+      }
+      return;
+    }
     event.preventDefault();
     void navigate(url, "push", index + 1);
   }
@@ -371,6 +396,14 @@
       event.preventDefault(); event.returnValue = "";
     }
   });
+  function resumeCurrentReads() {
+    if (current?.scope?.readsPaused && !navigationRequest) {
+      current.scope.resumeReads();
+      current.lifecycle.resume?.();
+    }
+  }
+  window.addEventListener("pageshow", resumeCurrentReads);
+  window.addEventListener("focus", resumeCurrentReads);
   window.addEventListener("pagehide", () => {
     for (const instance of instances.values()) instance.lifecycle.suspend?.();
   });

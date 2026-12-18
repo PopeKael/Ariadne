@@ -49,3 +49,25 @@ executable is locked, build in a separate target directory and replace the
 release executable after preserving the previous binary. The previous local
 binary was retained as `ariadne-host.before-phase1-navigation.exe` in the
 release directory. Host binaries are local build artifacts.
+
+## Home selection and navigation during loading
+
+The desktop avatar opens `/`, which serves the Home page. The navigation
+mapping previously assigned `/` to System. Home now owns both `/` and `/home`,
+and initial rendering and subsequent navigation use the same route mapping.
+
+On production, entering Setup showed “Live status loading…” while a Tools
+click left the shell busy and the Setup URL unchanged. Navigation waits for the
+destination HTML, styles and scripts. Setup also starts health, adaptive and
+model-catalogue requests together. Concurrent production samples measured
+13.9–14.1 seconds for those reads and approximately 200 ms for Tools HTML and
+assets. Competition for same-origin browser connections is a likely contributor
+to the delay. The gateway uses HTTP/1.1 upstream.
+
+Navigation now cancels view-owned reads on intent and prioritises the destination
+request. Job monitoring and writes retain their ownership. Aborted Setup reads
+do not display errors, and returning to Setup refreshes its data. In the live
+browser, Tools and Workshop navigation succeeded while Setup still displayed
+the loading status. One Tools click and state check took 215 ms. Back restored
+Setup with the matching selection. Live visual acceptance after a full restart
+remains with Warren.
