@@ -2,6 +2,10 @@
 
 **Architecture audit and proposal · 18 December 2026**
 
+**Status** Navigation and Phase 2 were accepted in production on 18 December.
+See the [accepted checkpoint](checkpoint-2026-12-18-navigation.md). Phases 3
+and 4 remain deferred pending approval. The proposal below is the original audit.
+
 Decision requested from Warren. Approve the staged work below, beginning with
 navigation and read-only state presentation. No application code, deployment,
 infrastructure identifiers or runtime configuration were changed for this audit.

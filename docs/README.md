@@ -10,6 +10,8 @@ Think of this folder as the project's technical manual.
 
 Start with:
 
+- [18 December navigation checkpoint](checkpoint-2026-12-18-navigation.md) —
+  accepted production baseline and remaining work.
 - [Four architectural parcels](FOUR-PARCELS.md) — Knowledge Vault, MCP,
   Toolshed, and Workspace/interface.
 - [Current checkpoint](CHECKPOINT-2026-08-15.md) — merged and running system

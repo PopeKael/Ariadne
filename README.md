@@ -27,6 +27,9 @@ and [`docs/CHECKPOINT-2026-08-15.md`](docs/CHECKPOINT-2026-08-15.md) for the
 current system state. The concise [handover](docs/HANDOVER-2026-08-15.md)
 records the consolidation decisions and earlier rabbit holes.
 
+The latest accepted production baseline is the
+[18 December navigation checkpoint](docs/checkpoint-2026-12-18-navigation.md).
+
 ## Local generated data
 
 The local semantic-search index at `00_System/Data/embedding-index.json` is generated from the vault. It is deliberately excluded from Git because it is machine-specific, can grow large, and can be rebuilt.

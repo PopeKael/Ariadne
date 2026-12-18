@@ -4,6 +4,13 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ## [Unreleased]
 
+### 18 December 2026 — accepted navigation checkpoint
+
+- Accepted the Phase 1 shell navigation and Phase 2 read-only operational state,
+  including Home health and article-chat corrections and single-tab navigation.
+- Recorded the stable baseline and deferred Vault progress, companion
+  synchronization and embedding optimisation in the [checkpoint](docs/checkpoint-2026-12-18-navigation.md).
+
 ### Changed
 
 - Fixed managed Oracle readings after idle unload. Cold readings now use the same model context policy as Ariadne preload, and **Use this model** reloads an unloaded selection without rewriting its routes.
