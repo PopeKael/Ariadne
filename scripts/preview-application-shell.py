@@ -2,11 +2,14 @@
 import argparse
 import datetime
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1] / "control-plane"
+sys.path.insert(0, str(ROOT))
+from operational_state import project_operational_state
 ROUTES = {
     "/": "index.html", "/home": "home.html", "/chat": "chat.html",
     "/plugins": "plugins.html", "/about": "about.html",
@@ -43,6 +46,10 @@ class PreviewHandler(BaseHTTPRequestHandler):
                      "enabled": True, "has_ui": True, "ui": {"route": "/knowledge-vault", "label": "Open"}},
                 ], "activity": {"recent": []}},
             }
+            fixtures["/api/status"]["operational_state"] = project_operational_state(
+                {"timestamp": fixtures["/api/status"]["timestamp"], "selected_chat_model": "Preview model"},
+                [{"job_id": "preview", "state": "paused", "stage": "reading"}],
+                {"state": "idle", "sequence": 1}, [], datetime.datetime.now(datetime.timezone.utc).isoformat(), stale=False)
             self.send_payload(json.dumps(fixtures.get(path, {})).encode(), "application/json")
             return
         filename = ROUTES.get(path, path.removeprefix("/"))

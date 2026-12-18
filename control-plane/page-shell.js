@@ -35,8 +35,28 @@
   }
   async function loadModelControl(){try{const response=await window.ariadneRuntime.modelControl(),payload=await response.json();if(!response.ok)throw new Error(payload.message||`HTTP ${response.status}`);const active=payload.active_model||"No model selected";triggerCopy.querySelector("strong").textContent=active;current.textContent=`${active} · ${Math.round(Number(payload.active_context_tokens||32768)/1024)}K context · ${payload.location||"desktop"}`;provider.textContent=`Provider: ${payload.provider_id||"unconfigured"}`;const loaded=Array.isArray(payload.loaded)?payload.loaded:[];residency.textContent=loaded.length?`Resident: ${loaded.join(", ")}`:"Resident: none";const selectedBefore=select.value;select.replaceChildren();(payload.models||[]).forEach(item=>select.add(new Option(describeModel(item),item.canonical_name||item.name)));select.value=selectedBefore&&[...select.options].some(option=>option.value===selectedBefore)?selectedBefore:active;const selected=(payload.models||[]).find(item=>(item.canonical_name||item.name)===select.value);if(selected){const roles=Array.isArray(selected.roles)&&selected.roles.length?selected.roles.join("/"):selected.role||"Chat";provider.textContent=`Role: ${roles} · effective context ${Math.round(Number(selected.effective_context_tokens||32768)/1024)}K · ${bytes(selected.size)} installed · ${selected.size_vram?`${bytes(selected.size_vram)} VRAM`:(selected.resident?"VRAM in use":"not resident")}`}apply.disabled=!select.options.length;select.disabled=!select.options.length;if(status.textContent==="Loading model...")status.textContent="Select a model, then apply.";const homeModel=document.querySelector("#model-name");if(homeModel)homeModel.textContent=active}catch(error){triggerCopy.querySelector("strong").textContent=modelData ? (modelData.active_model || "No model selected") + " · stale" : "Model control unavailable";status.textContent=error.message;status.className="ariadne-model-status error";apply.disabled=true}}
   select.addEventListener("change",()=>{const chosen=select.options[select.selectedIndex];if(chosen)provider.textContent=chosen.textContent});
-  let runtimePending = null;
+  let runtimePending = null, firstRuntimeFailure = 0;
   function publishRuntime(payload) {
+    firstRuntimeFailure = 0;
+    if (payload.operational_state) {
+      let incoming = payload.operational_state;
+      const previous = window.ariadneRuntime.operationalState;
+      if (previous && !incoming.telemetry?.observed_at && previous.telemetry?.observed_at) {
+        incoming = {...incoming, telemetry: {...previous.telemetry, freshness: "stale"},
+          model_residency: previous.model_residency, services: previous.services,
+          gpu: {...incoming.gpu, memory: previous.gpu.memory}};
+        if (window.ariadneRuntime.snapshot) payload = {...window.ariadneRuntime.snapshot, operational_state: incoming};
+      }
+      if (previous && incoming.jobs?.freshness === "unknown" && previous.jobs?.observed_at)
+        incoming = {...incoming, jobs: {...previous.jobs, freshness: "stale"}};
+      const projection = {...incoming,
+        workspace: {source: "browser", route: location.pathname},
+        connectivity: {source: "browser", state: "connected", last_success_at: new Date().toISOString()}};
+      window.ariadneRuntime.operationalState = projection;
+      const selected = projection.model_residency?.selected_chat_model;
+      if (selected && !modelData) triggerCopy.querySelector("strong").textContent = selected;
+      window.dispatchEvent(new CustomEvent("ariadne:operational-state", {detail: projection}));
+    }
     const age = Date.now() - Date.parse(payload.timestamp);
     const stale = !Number.isFinite(age) || age > 30000;
     const snapshot = stale ? {...payload, telemetry_stale: true} : payload;
@@ -61,6 +81,15 @@
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return publishRuntime(await response.json());
       } catch (error) {
+        if (!firstRuntimeFailure) firstRuntimeFailure = Date.now();
+        {
+          const previous = window.ariadneRuntime.operationalState || {version: 1};
+          const connection = !navigator.onLine || Date.now() - firstRuntimeFailure > 30000 ? "offline" : "reconnecting";
+          window.ariadneRuntime.operationalState = {...previous,
+            workspace: {source: "browser", route: location.pathname},
+            connectivity: {...previous.connectivity, source: "browser", state: connection}};
+          window.dispatchEvent(new CustomEvent("ariadne:operational-state", {detail: window.ariadneRuntime.operationalState}));
+        }
         if (window.ariadneRuntime.snapshot) window.ariadneRuntime.snapshot = {...window.ariadneRuntime.snapshot, connection_stale: true};
         if (window.ariadneRuntime.snapshot) {
           for (const chip of [profileChip, gpuChip, serviceChip]) {
@@ -78,13 +107,16 @@
     })().finally(() => { runtimePending = null; });
     return runtimePending;
   }
-  window.ariadneRuntime = {snapshot: null, refresh: loadRuntime, modelControl};
+  window.ariadneRuntime = {snapshot: null, operationalState: null, refresh: loadRuntime, modelControl};
   function refreshRuntime() { void loadRuntime().catch(() => {}); }
-  modelTrigger.addEventListener("click",()=>{panel.hidden=!panel.hidden;modelTrigger.setAttribute("aria-expanded",String(!panel.hidden))});document.addEventListener("click",event=>{if(!modelWrap.contains(event.target)){panel.hidden=true;modelTrigger.setAttribute("aria-expanded","false")}});
+  modelTrigger.addEventListener("click",()=>{panel.hidden=!panel.hidden;modelTrigger.setAttribute("aria-expanded",String(!panel.hidden));if(!panel.hidden)void loadModelControl()});document.addEventListener("click",event=>{if(!modelWrap.contains(event.target)){panel.hidden=true;modelTrigger.setAttribute("aria-expanded","false")}});
   apply.addEventListener("click",async()=>{const model=select.value;if(!model)return;apply.disabled=true;status.className="ariadne-model-status";status.textContent=`Ariadne is loading ${model}…`;try{const response=await fetch("/api/model-control/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model})}),payload=await response.json();if(!response.ok||!payload.ok)throw new Error(payload.message||`HTTP ${response.status}`);status.className="ariadne-model-status success";status.textContent=payload.message;invalidateModelControl();await Promise.all([loadModelControl(),loadRuntime()])}catch(error){status.className="ariadne-model-status error";status.textContent=error.message}finally{apply.disabled=!select.options.length}});
   const vaultLink = nav.querySelector(".vault-nav-link");
   window.addEventListener("ariadne:runtime", event => {
-    const job = event.detail?.vault?.activity;
+    const jobs = event.detail?.operational_state?.jobs;
+    const job = jobs?.freshness === "fresh"
+      ? jobs.items.find(item => item.workspace === "vault" && ["running", "paused", "pausing", "stopping", "releasing", "interrupted", "stopped"].includes(item.state)) || jobs.vault_last_observation
+      : event.detail?.vault?.activity;
     const state = job?.state;
     const active = ["running", "paused", "pausing", "stopping", "releasing"].includes(state);
     const recoverable = ["interrupted", "stopped"].includes(state);
@@ -96,7 +128,7 @@
     vaultLink.title = "Status refresh failed; showing last known state";
   });
   window.addEventListener("focus", refreshRuntime);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshRuntime(); void loadModelControl(); } });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshRuntime(); if (!panel.hidden) void loadModelControl(); } });
 (function () {
   "use strict";
   const routes = {
@@ -402,5 +434,5 @@
 })();
 
 
-  loadModelControl();refreshRuntime();window.setInterval(refreshRuntime,5000);window.setInterval(loadModelControl,30000);
+  refreshRuntime();window.setInterval(refreshRuntime,5000);window.setInterval(()=>{if(!panel.hidden)void loadModelControl()},30000);
 })();

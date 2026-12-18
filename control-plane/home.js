@@ -259,7 +259,10 @@ async function removeAttachment(documentId) {
     document.querySelector("#ask-status").textContent = "Could not remove attachment: " + error.message;
   }
 }
+let lastHealthSnapshot = null;
 function renderHealth(payload) {
+  if (!payload) return;
+  lastHealthSnapshot = payload;
   const root = document.querySelector("#header-health");
   if (!root) return;
   const deployment = payload.deployment || {};
@@ -2533,7 +2536,13 @@ async function loadNewsSnapshot() {
     reportStartupRender();
   }
 }
-async function loadHome({refreshNews = false} = {}) {
+let homeRefreshPending = null;
+function loadHome(options = {}) {
+  if (homeRefreshPending) return homeRefreshPending;
+  homeRefreshPending = refreshHome(options).finally(() => { homeRefreshPending = null; });
+  return homeRefreshPending;
+}
+async function refreshHome({refreshNews = false} = {}) {
   if (CHAT_PAGE) {
     await loadChatHealth();
     return;
@@ -2543,6 +2552,8 @@ async function loadHome({refreshNews = false} = {}) {
   // request below supplies health and the same locally ranked projection while
   // Hera refresh continues in the cache's background poller.
   void loadNewsSnapshot();
+  const updated = document.querySelector("#health-updated");
+  if (updated) updated.textContent = lastHealthSnapshot ? "Refreshing status…" : "Loading status…";
   try {
     const data = await getJson("/api/home/activity");
     // Home receives the local NewsBriefingCache projection.  Hera refreshes
@@ -2552,8 +2563,8 @@ async function loadHome({refreshNews = false} = {}) {
     renderActivity(data.activity);
     try { renderAdaptive(await getJson("/api/home/adaptive")); } catch (_) { renderAdaptive({}); }
   } catch (error) {
-    document.querySelector("#header-health").replaceChildren(el("span", "header-health-loading", "Status unavailable"));
-    document.querySelector("#health-updated").textContent = "Status unavailable";
+    if (!lastHealthSnapshot) document.querySelector("#header-health")?.replaceChildren(el("span", "header-health-loading", "Status unavailable"));
+    if (updated) updated.textContent = lastHealthSnapshot ? "Status stale · reconnecting" : "Status unavailable";
   }
 }
 function sessionLost(error) {
@@ -2753,14 +2764,15 @@ async function ask(event) {
   }
 }
 async function loadChatHealth() {
+  const updated = document.querySelector("#health-updated");
+  if (updated) updated.textContent = lastHealthSnapshot ? "Refreshing status…" : "Loading status…";
   try {
     const data = await getJson("/api/home/activity");
     renderHealth(data.health);
   } catch (_) {
     const root = document.querySelector("#header-health");
-    if (root) root.replaceChildren(el("span", "header-health-loading", "Status unavailable"));
-    const updated = document.querySelector("#health-updated");
-    if (updated) updated.textContent = "Status unavailable";
+    if (root && !lastHealthSnapshot) root.replaceChildren(el("span", "header-health-loading", "Status unavailable"));
+    if (updated) updated.textContent = lastHealthSnapshot ? "Status stale · reconnecting" : "Status unavailable";
   }
 }
 function closeSession() {

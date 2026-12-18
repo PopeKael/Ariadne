@@ -54,6 +54,7 @@ from home_information import home_information_payload
 from core_interactions import CoreInteractionStream
 from core_activity_presentation import CoreActivityPresenter
 from activity_state import ActivityStateStream
+from operational_state import project_operational_state
 from ariadne_tools import TOOL_REGISTRY, attach_document, clear_documents, list_documents, remove_document, retrieve_documents, update_document
 STARTUP_TRACE.mark("config_load_start", "started")
 from ariadne_config import (
@@ -613,6 +614,7 @@ STATUS_CACHE_LOCK = threading.Lock()
 STATUS_CACHE: dict[str, object] | None = None
 STATUS_CACHE_UPDATED_AT = 0.0
 STATUS_REFRESH_IN_FLIGHT = False
+HOME_HEALTH_OBSERVATION: dict | None = None
 RESOURCE_STATUS_CACHE: dict[str, object] | None = None
 RESOURCE_STATUS_REFRESH_IN_FLIGHT = False
 MODEL_ACTIVITY_LOCK = threading.RLock()
@@ -7737,6 +7739,7 @@ def configuration_status_payload() -> dict[str, object]:
     }
 
 def home_health_payload() -> dict[str, object]:
+    global HOME_HEALTH_OBSERVATION
     services: list[dict[str, object]] = []
     deployment = deployment_status()
 
@@ -7808,7 +7811,7 @@ def home_health_payload() -> dict[str, object]:
 
     states = {str(item["state"]) for item in services}
     overall = "healthy" if states == {"healthy"} else "offline" if "offline" in states and states <= {"healthy", "offline"} else "attention"
-    return {
+    payload = {
         "overall": overall,
         "services": services,
         "resident_model": HOME_CHAT_MODEL,
@@ -7832,6 +7835,9 @@ def home_health_payload() -> dict[str, object]:
         "vault_counts": counts,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    with STATUS_CACHE_LOCK:
+        HOME_HEALTH_OBSERVATION = {"timestamp": payload["timestamp"], "services": services}
+    return payload
 
 
 def home_adaptive_payload() -> dict[str, object]:
@@ -8069,7 +8075,7 @@ def _home_mcp():
     sys.path[:0] = [source_system, vault_system]
     cached = sys.modules.get(module_name)
     if cached is not None:
-        return cached
+        return dict(cached)
     spec = importlib.util.spec_from_file_location(module_name, module_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Active Vault MCP module is unavailable: {module_path}")
@@ -11088,7 +11094,7 @@ def _status_skeleton() -> dict[str, object]:
         "service": "online",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "host": os.environ.get("COMPUTERNAME", "Windows host"),
-        "rust_host": host_status(),
+        "rust_host": {"state": "unknown"},
         "profile": ACTIVE_PROFILE,
         "profile_detail": deployment["display"] + " · " + ("Hera production" if ACTIVE_PROFILE == "RUN" else "Manual local DEV unavailable"),
         "deployment": deployment,
@@ -11101,7 +11107,7 @@ def _status_skeleton() -> dict[str, object]:
         "memory": {"available": False, "detail": "Telemetry is still loading."},
         "gpu": {"available": False, "detail": "Telemetry is still loading."},
         "gpu_owner": gpu_owner_status(),
-        "ai_gpu": ai_gpu_work_in_flight(),
+        "ai_gpu": {"busy": None},
         "model_memory": {"available": False, "state": "unknown", "detail": "Telemetry is still loading."},
         "host_capabilities": {
             "ollama": {"available": False, "state": "unknown", "detail": "Telemetry is still loading."},
@@ -11189,8 +11195,89 @@ def status_payload() -> dict[str, object]:
             STATUS_REFRESH_IN_FLIGHT = True
             threading.Thread(target=_refresh_status_cache, name="ariadne-status-refresh", daemon=True).start()
     if cached is not None:
-        return {**cached, "vault": vault_session_status()}
-    return {**_status_skeleton(), "vault": vault_session_status()}
+        return cached
+    return {**_status_skeleton(), "vault": {"available": False, "activity": None}}
+
+
+OPERATIONAL_LOCK = threading.Lock()
+OPERATIONAL_JOBS: list[dict] = []
+OPERATIONAL_OBSERVED = ""
+OPERATIONAL_REFRESHING = False
+OPERATIONAL_UPDATED = 0.0
+
+
+def _refresh_operational_jobs() -> None:
+    """Read worker status off the HTTP thread without changing job ownership."""
+    global OPERATIONAL_JOBS, OPERATIONAL_OBSERVED, OPERATIONAL_REFRESHING, OPERATIONAL_UPDATED
+    try:
+        with SESSION_LOCK:
+            registry = [(key, dict(job)) for key, job in JOBS.items()]
+        copies = sorted(registry, key=lambda pair: (
+                pair[1].get("state") in {"running", "releasing", "paused", "pausing", "stopping"},
+                pair[1].get("started", 0)), reverse=True)[:100]
+        rows = []
+        for key, job in copies:
+            worker = _vault_control_status(job) if not job.get("saved_checkpoint") else {}
+            status_path = job.get("status_path")
+            if isinstance(status_path, Path) and job.get("state") == "running":
+                try:
+                    with status_path.open("r", encoding="utf-8-sig") as handle:
+                        raw = handle.read(65537)
+                    if len(raw) <= 65536:
+                        value = json.loads(raw)
+                        if isinstance(value, dict):
+                            worker = value
+                except (OSError, ValueError):
+                    pass
+            state = (worker.get("state") if job.get("state") == "running" else None) or job.get("state")
+            if state == "complete" and job.get("state") == "running":
+                state = "releasing"
+            if job.get("control_requested") == "pause" and state == "running":
+                state = "pausing"
+            elif job.get("control_requested") == "stop" and state == "running":
+                state = "stopping"
+            rows.append({"job_id": key, "action": job.get("action") or job.get("kind"),
+                         "state": state, "stage": (worker.get("stage") if job.get("state") == "running" else None) or job.get("stage"),
+                         "workspace": "vault" if job.get("action") in VAULT_ACTIONS else None})
+        with OPERATIONAL_LOCK:
+            OPERATIONAL_JOBS = rows
+            OPERATIONAL_OBSERVED = datetime.now(timezone.utc).isoformat()
+            OPERATIONAL_UPDATED = time.monotonic()
+    except Exception:
+        # Keep the last successful observation until another refresh succeeds.
+        pass
+    finally:
+        with OPERATIONAL_LOCK:
+            OPERATIONAL_REFRESHING = False
+
+
+def operational_state_payload(status: dict | None = None) -> dict[str, object]:
+    global OPERATIONAL_REFRESHING, LAST_BROWSER_HEARTBEAT
+    LAST_BROWSER_HEARTBEAT = time.monotonic()
+    status = status if status is not None else status_payload()  # schedules existing telemetry collection
+    with STATUS_CACHE_LOCK:
+        telemetry_ready = STATUS_CACHE is not None
+        telemetry_stale = time.monotonic() - STATUS_CACHE_UPDATED_AT > 30
+        health = HOME_HEALTH_OBSERVATION
+    with OPERATIONAL_LOCK:
+        if not OPERATIONAL_REFRESHING and time.monotonic() - OPERATIONAL_UPDATED >= 5:
+            OPERATIONAL_REFRESHING = True
+            threading.Thread(target=_refresh_operational_jobs, name="ariadne-operational-jobs", daemon=True).start()
+        jobs, observed = OPERATIONAL_JOBS, OPERATIONAL_OBSERVED
+        jobs_stale = time.monotonic() - OPERATIONAL_UPDATED > 30
+    projection = project_operational_state({**(status if telemetry_ready else {}),
+        "gpu_owner": gpu_owner_status(), "selected_chat_model": HOME_CHAT_MODEL}, jobs,
+        HOME_ACTIVITY_STREAM.current_snapshot().as_dict(), PLUGIN_ACTIVITY_STREAM.recent(),
+        datetime.now(timezone.utc).isoformat(), stale=telemetry_stale)
+    projection["jobs"].update(observed_at=observed or None,
+                              freshness="unknown" if not observed else "stale" if jobs_stale else "fresh")
+    if health:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(health["timestamp"])).total_seconds()
+        projection["services"]["home_health"] = {
+            "source": "home_health", "observed_at": health["timestamp"],
+            "freshness": "stale" if age > 30 else "fresh",
+            "items": [{"name": row["name"], "state": row["state"]} for row in health["services"]]}
+    return projection
 
 
 class AriadneHandler(BaseHTTPRequestHandler):
@@ -11979,7 +12066,11 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 self.send_bytes(b"Image output is unavailable.", "text/plain; charset=utf-8", 404)
             return
         if path == "/api/status":
-            self.send_json(status_payload())
+            status = status_payload()
+            self.send_json({**status, "operational_state": operational_state_payload(status)})
+            return
+        if path == "/api/operational-state":
+            self.send_json(operational_state_payload())
             return
         if path == "/api/system/shutdown/status":
             self.send_json(shutdown_status_payload())
