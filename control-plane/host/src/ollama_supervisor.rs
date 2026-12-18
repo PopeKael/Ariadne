@@ -205,9 +205,23 @@ impl OllamaSupervisor {
             return RuntimeResponse { v: 1, ok: true, state: "stopped".into(), detail: "Native ComfyUI has exited.".into(), pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
         }
         if action != "start" { return RuntimeResponse::error("Unsupported media operation."); }
-        let root = PathBuf::from(env::var_os("ARIADNE_IMAGE_ENGINE_ROOT").unwrap_or_else(|| r"C:\Users\Warren\ComfyUI-Installs\ComfyUI\ComfyUI".into()));
-        let python = env::var_os("ARIADNE_IMAGE_ENGINE_PYTHON").map(PathBuf::from)
-            .unwrap_or_else(|| root.join(".venv/Scripts/python.exe"));
+        let exe = match env::current_exe() {
+            Ok(exe) => exe, Err(error) => return RuntimeResponse::error(error.to_string()),
+        };
+        let project = super::find_project_root(&exe);
+        let root = if video {
+            env::var_os("ARIADNE_VIDEO_COMFY_ROOT").map(PathBuf::from)
+                .unwrap_or_else(|| project.join("control-plane/runtime/video-lab/ComfyUI"))
+        } else {
+            PathBuf::from(env::var_os("ARIADNE_IMAGE_ENGINE_ROOT").unwrap_or_else(|| r"C:\Users\Warren\ComfyUI-Installs\ComfyUI\ComfyUI".into()))
+        };
+        let python = if video {
+            env::var_os("ARIADNE_VIDEO_COMFY_PYTHON").map(PathBuf::from)
+                .unwrap_or_else(|| project.join("control-plane/runtime/video-lab/venv-rocm10/Scripts/python.exe"))
+        } else {
+            env::var_os("ARIADNE_IMAGE_ENGINE_PYTHON").map(PathBuf::from)
+                .unwrap_or_else(|| root.join(".venv/Scripts/python.exe"))
+        };
         let port = env::var("ARIADNE_IMAGE_ENGINE_PORT").unwrap_or_else(|_| "8188".into());
         let Ok(port_number) = port.parse::<u16>() else { return RuntimeResponse::error("Invalid ComfyUI port.") };
         if TcpStream::connect_timeout(&format!("127.0.0.1:{port_number}").parse().unwrap(), Duration::from_millis(250)).is_ok() {
@@ -226,12 +240,14 @@ impl OllamaSupervisor {
         };
         let mut command = Command::new(python);
         if video {
-            let exe = match env::current_exe() {
-                Ok(exe) => exe, Err(error) => return RuntimeResponse::error(error.to_string()),
-            };
-            let entry = super::find_project_root(&exe).join("control-plane/native_comfy_entry.py");
-            if !entry.is_file() { return RuntimeResponse::error("Native video loader is missing."); }
-            command.arg(entry).arg("--disable-pinned-memory");
+            let paths = env::var_os("ARIADNE_VIDEO_MODEL_PATHS").map(PathBuf::from)
+                .unwrap_or_else(|| project.join("control-plane/native-video-model-paths.yaml"));
+            if !root.join("main.py").is_file() || !paths.is_file() {
+                return RuntimeResponse::error("Validated native video runtime or model paths are missing. See docs/native-video-lab.md.");
+            }
+            command.args(["-s", "main.py", "--disable-smart-memory", "--disable-pinned-memory",
+                "--cache-none", "--cpu-vae", "--disable-all-custom-nodes", "--whitelist-custom-nodes", "ComfyUI-GGUF",
+                "--extra-model-paths-config"]).arg(paths);
         } else {
             command.arg("main.py");
         }

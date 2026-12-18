@@ -1,5 +1,8 @@
 # Native media review
 
+This checkpoint is superseded for Video by [Native Windows video](native-video-lab.md).
+The earlier findings below remain useful for rollback and investigation.
+
 ## Admission and ownership
 
 The Create GPU badge reports control-plane ownership and WDDM free memory.

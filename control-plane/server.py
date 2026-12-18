@@ -481,7 +481,7 @@ VIDEO_RENDERER_ROOT = "/root/lmv-comfyui"
 VIDEO_RENDERER_PYTHON = "/root/lmv-rocm-venv/bin/python"
 VIDEO_RENDERER_APP = "/home/warren/projects/local-music-video-renderer/app.py"
 VIDEO_RENDERER_URL = os.environ.get("ARIADNE_VIDEO_RENDERER_URL", "http://127.0.0.1:8766").rstrip("/")
-NATIVE_VIDEO_ENABLED = os.environ.get("ARIADNE_NATIVE_VIDEO", "0") == "1"
+NATIVE_VIDEO_ENABLED = os.environ.get("ARIADNE_NATIVE_VIDEO", "1") == "1"
 WAN2GP_LOG = ROOT / "runtime" / "linux-renderer.log"
 IMAGE_ENGINE_ROOT = Path(os.environ.get("ARIADNE_IMAGE_ENGINE_ROOT", r"C:\Users\Warren\ComfyUI-Installs\ComfyUI\ComfyUI"))
 IMAGE_ENGINE_PYTHON = Path(os.environ.get("ARIADNE_IMAGE_ENGINE_PYTHON", str(IMAGE_ENGINE_ROOT / ".venv" / "Scripts" / "python.exe")))
@@ -4732,13 +4732,13 @@ def generate_native_video(body, on_progress=None):
     lease = RENDERER_GPU_LEASE_ID
     fields = body["fields"]
     try:
-        width, height = int(fields.get("width", 640)), int(fields.get("height", 384))
-        frames, fps = int(fields.get("frames", 25)), int(fields.get("fps", 24))
+        width, height = int(fields.get("width", 576)), int(fields.get("height", 384))
+        frames, fps = int(fields.get("frames", 49)), int(fields.get("fps", 16))
         seed = int(fields.get("seed", 42))
         prompt = str(fields.get("prompt", "")).strip()
         if not prompt or len(prompt) > 4000 or len(fields.get("negative", "")) > 2000:
             raise ValueError("Enter a prompt of up to 4000 characters.")
-        if width not in (256, 384, 512, 640) or height not in (256, 384, 512, 640):
+        if width not in (256, 384, 512, 576, 640) or height not in (256, 384, 512, 576, 640):
             raise ValueError("Choose supported dimensions.")
         if not 1 <= frames <= 81 or (frames - 1) % 4 or not 1 <= fps <= 30 or not 0 <= seed < 2**63:
             raise ValueError("Frames must be 4n+1 up to 81, with a valid FPS and seed.")
@@ -4755,6 +4755,7 @@ def generate_native_video(body, on_progress=None):
         target = native_video.render(IMAGE_ENGINE_URL, image, suffix, options, output,
                                      progress=on_progress or (lambda **_: None), audio=audio,
                                      alive=lambda: WAN2GP_PROCESS is not None and WAN2GP_PROCESS.poll() is None,
+                                     on_memory_pressure=lambda: WAN2GP_PROCESS.terminate() if WAN2GP_PROCESS else None,
                                      before_save=lambda: release_comfy_models(IMAGE_ENGINE_URL, lambda: host_verify_gpu_lease_capacity(lease, 0, OLLAMA_URL)))
         return {"ok": True, "message": "Video candidate rendered.", "filename": target.name}, 200
     except (ValueError, OSError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
@@ -5169,7 +5170,7 @@ def release_workloads(force: bool = False, *, terminate_wsl: bool = True) -> Non
         if not image_result.get("ok"):
             print(f"[image] lifecycle release needs attention: {image_result.get('message', 'stop failed')}", flush=True)
     stop_interactive_session()
-    if terminate_wsl:
+    if terminate_wsl and not NATIVE_VIDEO_ENABLED:
         run_readonly(["wsl.exe", "--terminate", VIDEO_RENDERER_DISTRO])
     reset_deployment_mode_for_shutdown()
 

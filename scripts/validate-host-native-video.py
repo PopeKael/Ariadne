@@ -1,6 +1,6 @@
 """Validate native video via the live control plane and Rust Host on Windows.
 
-Requires an idle, running Host with ARIADNE_NATIVE_VIDEO=1 for the test session.
+Requires an idle, running Host with native video enabled.
 Writes measurements and results to the ignored control-plane runtime directory.
 """
 import json
@@ -47,14 +47,14 @@ def video_state():
     return status()['interactive_ai']['wan2gp']['state']
 
 
-def form(source=None, frames=17):
+def form(source=None, frames=49, width=576, height=384, fps=16, seed=42):
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
-    width, height = 384, 256
+    source_width, source_height = 384, 256
     rows = []
-    for y in range(height):
+    for y in range(source_height):
         row = bytearray([0])
-        for x in range(width):
+        for x in range(source_width):
             ridge = 119 + 20 * math.sin(x / 42) + 10 * math.sin(x / 19)
             if y > 170:
                 color = (36, 91 + (y % 9), 113 + (y % 7))
@@ -66,14 +66,14 @@ def form(source=None, frames=17):
                 color = (91 + y // 4, 151 + y // 5, 210 + y // 6)
             row.extend(color)
         rows.append(row)
-    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', source_width, source_height, 8, 2, 0, 0, 0))
            + chunk(b'IDAT', zlib.compress(b''.join(rows))) + chunk(b'IEND', b''))
     if source:
         png = Path(source).read_bytes()
     boundary = 'ariadne-native-acceptance'
     body = b''
     for key, value in dict(prompt='A gentle camera pan across a mountain lake at sunrise, ripples on the water',
-                           negative='blur', width=width, height=height, frames=frames, fps=8, seed=42).items():
+                           negative='blur', width=width, height=height, frames=frames, fps=fps, seed=seed).items():
         body += f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
     body += (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="test.png"\r\n'
              'Content-Type: image/png\r\n\r\n').encode() + png + f'\r\n--{boundary}--\r\n'.encode()
@@ -83,9 +83,11 @@ def form(source=None, frames=17):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--source', help='Optional PNG source for visual acceptance')
-    parser.add_argument('--frames', type=int, default=17)
+    parser.add_argument('--frames', type=int, default=49)
+    parser.add_argument('--runs', type=int, default=2)
+    parser.add_argument('--record', type=Path, default=RECORD)
     args = parser.parse_args()
-    record = {'samples': [], 'result': 'failed'}
+    record = {'samples': [], 'renders': [], 'result': 'failed'}
     started = False
     try:
         initial = status()
@@ -107,45 +109,50 @@ def main():
         else:
             raise TimeoutError('Native video startup timed out.')
         record['samples'].append(memory())
-        body, content_type = form(args.source, args.frames)
-        job = request('/api/video/generate', body, content_type)['job']
-        job_id = job['id']
-        deadline = time.monotonic() + 3700
-        while time.monotonic() < deadline:
-            job = request('/api/video/job')['job']
-            if job['id'] != job_id:
-                raise RuntimeError('The active video job changed.')
-            if job['state'] in ('completed', 'error'):
-                break
-            record['samples'].append(memory())
-            time.sleep(10)
-        else:
-            raise TimeoutError('Video generation timed out.')
-        record['job'] = job
-        if job['state'] != 'completed':
-            raise RuntimeError(str(job.get('result')))
-        filename = job['result']['filename']
-        record['filename'] = filename
-        url = BASE + '/api/video/output?' + urllib.parse.urlencode({'filename': filename})
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'test.mp4'
-            with urllib.request.urlopen(url, timeout=90) as source, path.open('wb') as target:
-                shutil.copyfileobj(source, target)
-            record['video_bytes'] = path.stat().st_size
-            with path.open('rb') as stream:
-                if b'ftyp' not in stream.read(32):
-                    raise RuntimeError('Output is not an MP4 container.')
-            probe = shutil.which('ffprobe')
-            if probe:
-                record['ffprobe'] = json.loads(subprocess.check_output([
-                    probe, '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)], text=True))
-                if not any(s.get('codec_type') == 'video' for s in record['ffprobe'].get('streams', [])):
-                    raise RuntimeError('Output contains no video stream.')
-            ffmpeg = shutil.which('ffmpeg')
-            if ffmpeg:
-                subprocess.run([ffmpeg, '-v', 'error', '-i', str(path), '-f', 'null', '-'],
-                               check=True, capture_output=True)
-                record['decoded'] = True
+        for index in range(args.runs):
+            body, content_type = form(args.source, args.frames, seed=42 + index)
+            job = request('/api/video/generate', body, content_type)['job']
+            job_id = job['id']
+            start = time.monotonic()
+            deadline = start + 3700
+            while time.monotonic() < deadline:
+                job = request('/api/video/job')['job']
+                if job['id'] != job_id:
+                    raise RuntimeError('The active video job changed.')
+                if job['state'] in ('completed', 'error'):
+                    break
+                record['samples'].append(memory())
+                time.sleep(10)
+            else:
+                raise TimeoutError('Video generation timed out.')
+            if job['state'] != 'completed':
+                raise RuntimeError(str(job.get('result')))
+            filename = job['result']['filename']
+            result = {'filename': filename, 'seconds': time.monotonic() - start, 'seed': 42 + index}
+            record['renders'].append(result)
+            url = BASE + '/api/video/output?' + urllib.parse.urlencode({'filename': filename})
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'test.mp4'
+                with urllib.request.urlopen(url, timeout=90) as source, path.open('wb') as target:
+                    shutil.copyfileobj(source, target)
+                result['video_bytes'] = path.stat().st_size
+                with path.open('rb') as stream:
+                    if b'ftyp' not in stream.read(32):
+                        raise RuntimeError('Output is not an MP4 container.')
+                probe = shutil.which('ffprobe')
+                if probe:
+                    result['ffprobe'] = json.loads(subprocess.check_output([
+                        probe, '-v', 'error', '-show_entries',
+                        'stream=codec_name,codec_type,width,height,r_frame_rate,duration,nb_frames:format=duration,size',
+                        '-of', 'json', str(path)], text=True))
+                    if not any(s.get('codec_type') == 'video' for s in result['ffprobe'].get('streams', [])):
+                        raise RuntimeError('Output contains no video stream.')
+                ffmpeg = shutil.which('ffmpeg')
+                if ffmpeg:
+                    subprocess.run([ffmpeg, '-v', 'error', '-i', str(path), '-f', 'null', '-'],
+                                   check=True, capture_output=True)
+                    result['decoded'] = True
+            print(f'Rendered {filename} in {result["seconds"]:.1f}s', flush=True)
         record['result'] = 'rendered'
     except Exception as exc:
         record['error'] = str(exc)[:2000]
@@ -160,9 +167,11 @@ def main():
                     break
                 time.sleep(3)
         record['after'] = memory()
-        RECORD.parent.mkdir(parents=True, exist_ok=True)
-        RECORD.write_text(json.dumps(record, indent=2), encoding='utf-8')
-        print(json.dumps({k: v for k, v in record.items() if k not in ('samples', 'ffprobe', 'job')}, indent=2), flush=True)
+        args.record.parent.mkdir(parents=True, exist_ok=True)
+        args.record.write_text(json.dumps(record, indent=2), encoding='utf-8')
+        summary = {k: v for k, v in record.items() if k not in ('samples', 'renders')}
+        summary['renders'] = [{k: v for k, v in item.items() if k != 'ffprobe'} for item in record['renders']]
+        print(json.dumps(summary, indent=2), flush=True)
     if record['result'] != 'rendered' or not record.get('released') or not record.get('stop', {}).get('ok'):
         raise SystemExit(1)
 

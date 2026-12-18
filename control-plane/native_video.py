@@ -10,9 +10,69 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+MIN_FREE_COMMIT = 2 * 1024**3
+
+
+def windows_free_commit():
+    """Return available system commit, or None on non-Windows test hosts."""
+    if os.name != 'nt':
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [('length', wintypes.DWORD), ('load', wintypes.DWORD)] + [
+            (name, ctypes.c_ulonglong) for name in ('total_phys', 'avail_phys', 'total_page',
+                'avail_page', 'total_virtual', 'avail_virtual', 'avail_extended')]
+
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError('Cannot verify Windows commit headroom.')
+    return status.avail_page
+
 ENCODER = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
 TI2V_MODEL = "wan2.2_ti2v_5B_fp16.safetensors"
 TI2V_VAE = "wan2.2_vae.safetensors"
+I2V_HIGH = "Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf"
+I2V_LOW = "Wan2.2-I2V-A14B-LowNoise-Q4_K_M.gguf"
+I2V_VAE = "wan_2.1_vae.safetensors"
+HIGH_LORA = "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"
+LOW_LORA = "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors"
+
+
+def i2v_workflow(image, prompt, negative, width, height, frames, fps, seed, prefix):
+    """Stock ComfyUI Wan 2.2 A14B I2V with GGUF and four-step LightX2V."""
+    if width < 32 or height < 32 or width % 32 or height % 32 or frames < 1 or (frames - 1) % 4:
+        raise ValueError('Dimensions must be multiples of 32 and frames must be 4n+1.')
+    def node(kind, **inputs):
+        return {'class_type': kind, 'inputs': inputs}
+    return {
+        '1': node('LoadImage', image=image),
+        '2': node('CLIPLoader', clip_name=ENCODER, type='wan', device='default'),
+        '3': node('VAELoader', vae_name=I2V_VAE),
+        '4': node('UnetLoaderGGUF', unet_name=I2V_HIGH),
+        '5': node('UnetLoaderGGUF', unet_name=I2V_LOW),
+        '6': node('LoraLoaderModelOnly', model=['4', 0], lora_name=HIGH_LORA, strength_model=1.0),
+        '7': node('LoraLoaderModelOnly', model=['5', 0], lora_name=LOW_LORA, strength_model=1.0),
+        '8': node('ModelSamplingSD3', model=['6', 0], shift=5.0),
+        '9': node('ModelSamplingSD3', model=['7', 0], shift=5.0),
+        '10': node('CLIPTextEncode', clip=['2', 0], text=prompt),
+        '11': node('CLIPTextEncode', clip=['2', 0], text=negative),
+        '12': node('WanImageToVideo', positive=['10', 0], negative=['11', 0], vae=['3', 0],
+                   start_image=['1', 0], width=width, height=height, length=frames, batch_size=1),
+        '13': node('KSamplerAdvanced', model=['8', 0], positive=['12', 0], negative=['12', 1],
+                   latent_image=['12', 2], add_noise='enable', noise_seed=seed, steps=4, cfg=1.0,
+                   sampler_name='euler', scheduler='simple', start_at_step=0, end_at_step=2,
+                   return_with_leftover_noise='enable'),
+        '14': node('KSamplerAdvanced', model=['9', 0], positive=['12', 0], negative=['12', 1],
+                   latent_image=['13', 0], add_noise='disable', noise_seed=0, steps=4, cfg=1.0,
+                   sampler_name='euler', scheduler='simple', start_at_step=2, end_at_step=4,
+                   return_with_leftover_noise='disable'),
+        '15': node('VAEDecode', samples=['14', 0], vae=['3', 0]),
+        '16': node('CreateVideo', images=['15', 0], fps=float(fps)),
+        '17': node('SaveVideo', video=['16', 0], filename_prefix=prefix, format='auto', codec='auto'),
+    }
 
 
 def ti2v_workflow(image, prompt, negative, width, height, frames, fps, seed, prefix):
@@ -55,10 +115,17 @@ def upload_image(base, payload, suffix):
 
 
 def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw: None, audio=None, alive=lambda: True,
-           before_save=lambda: None):
+           before_save=lambda: None, on_memory_pressure=lambda: None):
+    def check_commit():
+        available = windows_free_commit()
+        if available is not None and available < MIN_FREE_COMMIT:
+            on_memory_pressure()
+            raise RuntimeError('Video stopped because Windows commit headroom fell below 2 GiB.')
+
+    check_commit()
     image = upload_image(base, image_bytes, suffix)
     prefix = "ariadne-video/" + uuid.uuid4().hex
-    graph = ti2v_workflow(image, options["prompt"], options.get("negative", ""), options["width"],
+    graph = i2v_workflow(image, options["prompt"], options.get("negative", ""), options["width"],
                      options["height"], options["frames"], options["fps"], options["seed"], prefix)
     request = urllib.request.Request(base + "/prompt", data=json.dumps({"prompt": graph}).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -70,6 +137,7 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
     progress(stage="Rendering video")
     deadline = time.monotonic() + 3600
     while time.monotonic() < deadline:
+        check_commit()
         if not alive():
             raise RuntimeError("ComfyUI exited during video generation.")
         try:
@@ -116,7 +184,7 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                             finally:
                                 muxed.unlink(missing_ok=True)
                     target.with_suffix(".json").write_text(json.dumps(
-                        {"workflow": "wan-2.2-ti2v-5b", "prompt_id": prompt_id, **options}, indent=2), encoding="utf-8")
+                        {"workflow": "wan-2.2-i2v-a14b-q4-k-m", "prompt_id": prompt_id, **options}, indent=2), encoding="utf-8")
                     return target
         time.sleep(2)
     raise TimeoutError("Video render did not complete within one hour.")

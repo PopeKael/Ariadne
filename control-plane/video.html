@@ -13,7 +13,7 @@
     <header class="workspace-hero">
       <div><span class="workspace-kicker">VIDEO STUDIO</span><h1>Animate a source image.</h1>
       <p>Generate a local Wan 2.2 clip with native Windows ComfyUI. Outputs are saved in your configured Videos folder.</p></div>
-      <aside class="workspace-hero-aside"><strong>Shared GPU</strong><br>Image and Video use the same managed runtime, one workload at a time.</aside>
+      <aside class="workspace-hero-aside"><strong>Shared GPU</strong><br>Image and Video share Host admission, one workload at a time.</aside>
     </header>
     <main class="workspace-main">
       <div class="studio-toolbar"><a class="ws-button" href="/create">← Back to Create</a><span id="video-state" role="status">Checking runtime</span></div>
@@ -26,10 +26,10 @@
             <label class="field-label" for="negative">Negative prompt</label><input id="negative" name="negative" class="ws-input" maxlength="2000">
             <div class="image-options">
               <div><label class="field-label" for="size">Size</label><select id="size" class="ws-select">
-                <option value="640x384">640 × 384</option><option value="384x640">384 × 640</option><option value="512x512">512 × 512</option><option value="256x256">256 × 256</option>
+                <option value="576x384">576 × 384</option><option value="384x576">384 × 576</option><option value="640x384">640 × 384</option><option value="384x640">384 × 640</option><option value="512x512">512 × 512</option><option value="256x256">256 × 256</option>
               </select></div>
-              <div><label class="field-label" for="frames">Frames</label><select id="frames" name="frames" class="ws-select"><option>25</option><option>49</option><option>81</option><option>9</option></select></div>
-              <div><label class="field-label" for="fps">FPS</label><input id="fps" name="fps" type="number" value="24" min="1" max="30" required class="ws-input"></div>
+              <div><label class="field-label" for="frames">Frames</label><select id="frames" name="frames" class="ws-select"><option>49</option><option>25</option><option>81</option><option>9</option></select></div>
+              <div><label class="field-label" for="fps">FPS</label><input id="fps" name="fps" type="number" value="16" min="1" max="30" required class="ws-input"></div>
               <div><label class="field-label" for="seed">Seed</label><input id="seed" name="seed" type="number" value="42" min="0" required class="ws-input"></div>
             </div>
             <label class="field-label" for="audio">Audio track (optional)</label><input id="audio" name="audio" type="file" accept=".wav,.mp3,.flac,.m4a">

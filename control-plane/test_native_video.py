@@ -25,7 +25,23 @@ class NativeVideoTests(unittest.TestCase):
             target = native_video.render('http://localhost', b'image', '.png',
                 dict(prompt='motion', width=256, height=256, frames=9, fps=16, seed=42), Path(directory))
             self.assertEqual(target.read_bytes(), b'video')
-            self.assertEqual(json.loads(target.with_suffix('.json').read_text())['workflow'], 'wan-2.2-ti2v-5b')
+            self.assertEqual(json.loads(target.with_suffix('.json').read_text())['workflow'], 'wan-2.2-i2v-a14b-q4-k-m')
+
+    def test_i2v_uses_matching_gguf_and_loras(self):
+        graph = native_video.i2v_workflow('source.png', 'motion', '', 576, 384, 49, 16, 42, 'test')
+        self.assertEqual(graph['4']['inputs']['unet_name'], native_video.I2V_HIGH)
+        self.assertEqual(graph['5']['inputs']['unet_name'], native_video.I2V_LOW)
+        self.assertEqual(graph['3']['inputs']['vae_name'], native_video.I2V_VAE)
+        self.assertEqual(graph['14']['inputs']['start_at_step'], 2)
+        self.assertEqual(graph['16']['inputs']['fps'], 16)
+
+    def test_commit_pressure_stops_before_submitting(self):
+        stopped = unittest.mock.Mock()
+        with patch('native_video.windows_free_commit', return_value=1024**3), patch('native_video.upload_image') as upload:
+            with self.assertRaisesRegex(RuntimeError, 'commit headroom'):
+                native_video.render('http://localhost', b'image', '.png', {}, Path('.'), on_memory_pressure=stopped)
+        stopped.assert_called_once()
+        upload.assert_not_called()
 
     def test_ti2v_graph_uses_single_model_and_matching_vae(self):
         graph = native_video.ti2v_workflow('source.png', 'motion', '', 256, 256, 9, 16, 42, 'test')
