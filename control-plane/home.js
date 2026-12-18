@@ -20,9 +20,8 @@ function chatUrl({chatId = "", prompt = "", signalId = "", tldrStartedAt = "", a
   return url.pathname + url.search;
 }
 
-async function openFreshChat({prompt = "", signalId = "", tldrStartedAt = "", articleId = "", articleAction = "", articleStartedAt = "", newTabWindow = null} = {}) {
+async function openFreshChat({prompt = "", signalId = "", tldrStartedAt = "", articleId = "", articleAction = "", articleStartedAt = ""} = {}) {
   if (!state.sessionId && !(await startSession())) {
-    if (newTabWindow && !newTabWindow.closed) newTabWindow.close();
     return false;
   }
   const result = await postWithSessionRecovery("/api/home/chat/new", {session_id: state.sessionId, chat_id: state.chatId});
@@ -32,13 +31,8 @@ async function openFreshChat({prompt = "", signalId = "", tldrStartedAt = "", ar
   const vaultMode = document.querySelector("#knowledge-mode")?.value || "all";
   const toolIds = Array.from(state.selectedToolIds);
   const destination = chatUrl({chatId, prompt, signalId, tldrStartedAt, articleId, articleAction, articleStartedAt, vaultMode, toolIds});
-  // A popup chat is a second live Ariadne page, not a replacement for Home.
-  // Keep Home's heartbeat/session alive so last-session cleanup does not run
-  // during the handoff. Same-tab navigation still closes this session before
-  // leaving Home.
-  if (!newTabWindow) closeSession();
-  if (newTabWindow) newTabWindow.location.replace(destination);
-  else window.location.assign(destination);
+  closeSession();
+  window.location.assign(destination);
   return true;
 }
 
@@ -1037,77 +1031,19 @@ async function submitNewsFeedback(articleId, value, card, feedbackRoot) {
     buttons.forEach(button => { button.disabled = false; });
   }
 }
-function showArticleLaunchState(newTabWindow, title = "Preparing article · Ariadne") {
-  if (!newTabWindow || newTabWindow.closed) return;
-  const launchDocument = newTabWindow.document;
-  launchDocument.title = title;
-  launchDocument.documentElement.innerHTML = `
-    <head>
-      <meta charset="utf-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>${title}</title>
-      <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-      <style>
-        :root { color-scheme: dark; }
-        * { box-sizing: border-box; }
-        html, body { min-height: 100%; margin: 0; }
-        body {
-          display: grid;
-          place-items: center;
-          padding: 24px;
-          color: #edf7f7;
-          font: 16px/1.5 "Segoe UI", Inter, system-ui, sans-serif;
-          background: linear-gradient(rgba(3,10,24,.78), rgba(3,8,18,.9)), url("/ariadne-network-backdrop.png") center/cover fixed, #030712;
-        }
-        .launch-card {
-          width: min(680px, 100%);
-          padding: 32px;
-          border: 1px solid rgba(105,213,210,.3);
-          border-radius: 18px;
-          background: linear-gradient(145deg, rgba(16,38,51,.94), rgba(8,23,32,.96));
-          box-shadow: 0 24px 80px rgba(0,0,0,.45);
-        }
-        .launch-brand { display: flex; align-items: center; gap: 12px; color: #69d5d2; font-weight: 800; letter-spacing: 2px; text-transform: uppercase; font-size: 11px; }
-        .launch-mark { width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid #69d5d2; border-radius: 12px; background: rgba(105,213,210,.08); font-size: 22px; }
-        h1 { margin: 24px 0 8px; font-size: clamp(24px, 4vw, 34px); line-height: 1.15; }
-        p { margin: 0; color: #a9c0ca; }
-        .launch-progress { height: 7px; margin-top: 26px; overflow: hidden; border-radius: 99px; background: #142936; }
-        .launch-progress span { display: block; width: 38%; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #d8a86e, #69d5d2, #d8a86e); background-size: 220% 100%; animation: move 1.8s ease-in-out infinite; }
-        .launch-note { display: block; margin-top: 12px; color: #78919d; font-size: 12px; }
-        @keyframes move { 0% { transform: translateX(-120%); background-position: 0 0; } 100% { transform: translateX(300%); background-position: 220% 0; } }
-      </style>
-    </head>
-    <body>
-      <main class="launch-card" aria-live="polite">
-        <div class="launch-brand"><span class="launch-mark">✦</span><span>Ariadne</span></div>
-        <h1>Preparing article…</h1>
-        <p>Opening the local Ariadne chat and checking Hera’s article cache.</p>
-        <div class="launch-progress" aria-hidden="true"><span></span></div>
-        <small class="launch-note">This window will continue automatically.</small>
-      </main>
-    </body>`;
-}
 async function openNewsArticle(articleId, action, button, statusRoot, prompt = "") {
   if (!articleId || button.disabled) return;
   const articleStartedAt = Date.now();
   const status = statusRoot.querySelector(".feedback-status, .promotion-status");
-  const newTabWindow = window.open("about:blank", "_blank");
-  if (!newTabWindow) {
-    if (status) status.textContent = "Could not open chat";
-    button.title = "The browser blocked the new chat tab.";
-    return;
-  }
-  showArticleLaunchState(newTabWindow, action === "tldr_opened" ? "Preparing TLDR · Ariadne" : "Preparing article · Ariadne");
   if (!state.sessionId && !(await startSession())) {
-    if (!newTabWindow.closed) newTabWindow.close();
+    if (status) status.textContent = "Session unavailable";
     return;
   }
   button.disabled = true;
   if (status) status.textContent = action === "tldr_opened" ? "Opening TLDR…" : "Opening discussion…";
   try {
-    await openFreshChat({articleId, articleAction: action, articleStartedAt, prompt, newTabWindow});
+    if (!(await openFreshChat({articleId, articleAction: action, articleStartedAt, prompt}))) throw new Error("Session unavailable.");
   } catch (error) {
-    if (!newTabWindow.closed) newTabWindow.close();
     button.disabled = false;
     if (status) status.textContent = "Could not open chat";
     button.title = error.message || "The article chat could not be opened.";
@@ -1134,15 +1070,8 @@ async function openSignalTldr(signalId, button, feedbackRoot) {
   if (!signalId || button.disabled) return;
   const tldrStartedAt = Date.now();
   const status = feedbackRoot.querySelector(".feedback-status");
-  const newTabWindow = window.open("about:blank", "_blank");
-  if (!newTabWindow) {
-    if (status) status.textContent = "Could not open chat";
-    button.title = "The browser blocked the new chat tab.";
-    return;
-  }
-  showArticleLaunchState(newTabWindow, "Preparing TLDR · Ariadne");
   if (!state.sessionId && !(await startSession())) {
-    if (!newTabWindow.closed) newTabWindow.close();
+    if (status) status.textContent = "Session unavailable";
     return;
   }
   button.disabled = true;
@@ -1160,9 +1089,8 @@ async function openSignalTldr(signalId, button, feedbackRoot) {
   }
   try {
     if (status) status.textContent = "Opening article chat…";
-    await openFreshChat({signalId, prompt: TLDR_PROMPT, tldrStartedAt, newTabWindow});
+    if (!(await openFreshChat({signalId, prompt: TLDR_PROMPT, tldrStartedAt}))) throw new Error("Session unavailable.");
   } catch (error) {
-    if (!newTabWindow.closed) newTabWindow.close();
     button.disabled = false;
     if (status) status.textContent = "Could not open chat";
     button.title = error.message || "The TLDR chat could not be opened.";
@@ -1172,18 +1100,9 @@ async function promoteSignalToVault(signalId, button, status, options = {}) {
   if (!CHAT_PAGE) {
     button.disabled = true;
     status.textContent = "Opening discussion…";
-    const newTabWindow = window.open("about:blank", "_blank");
-    if (!newTabWindow) {
-      button.disabled = false;
-      status.textContent = "Could not open chat";
-      button.title = "The browser blocked the new chat tab.";
-      return;
-    }
-    showArticleLaunchState(newTabWindow, "Preparing article · Ariadne");
     try {
-      await openFreshChat({signalId, newTabWindow});
+      if (!(await openFreshChat({signalId}))) throw new Error("Session unavailable.");
     } catch (error) {
-      if (!newTabWindow.closed) newTabWindow.close();
       button.disabled = false;
       status.textContent = "Could not open chat";
       button.title = error.message || "The signal discussion could not be opened.";

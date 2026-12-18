@@ -238,7 +238,8 @@ const {document, window, fetch, setInterval, clearInterval, setTimeout, clearTim
   musicProviderSelect.addEventListener("change", () => selectMusicProvider(musicProviderSelect.value));
   musicStart.addEventListener("click", () => {
     if (selectedMusicProvider?.launchable && selectedMusicProvider.launch_url) {
-      if (selectedMusicProvider.id === "ariadne-local") window.location.assign(selectedMusicProvider.launch_url);
+      const destination = new URL(selectedMusicProvider.launch_url, location.href);
+      if (selectedMusicProvider.id === "ariadne-local" || destination.origin === location.origin || destination.origin === "https://ariadne.dia.net.au") window.location.assign(destination.href);
       else window.open(selectedMusicProvider.launch_url, "_blank", "noopener");
     }
   });

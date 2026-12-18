@@ -379,10 +379,31 @@
   const resize = () => document.documentElement.style.setProperty("--ariadne-shell-height", bar.getBoundingClientRect().height + "px");
   if (typeof ResizeObserver !== "undefined") new ResizeObserver(resize).observe(bar);
   resize();
+  function isAriadneDestination(url) {
+    return [location.origin, "https://ariadne.dia.net.au"].includes(url.origin);
+  }
+  // Apply to links created by plugins as well as links in the page markup.
+  // Keep downloads and external source links under their existing behaviour.
+  document.addEventListener("click", event => {
+    const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
+    if (!link || link.hasAttribute("download") || !isAriadneDestination(new URL(link.href, location.href))) return;
+    if (link.target && link.target !== "_self") link.removeAttribute("target");
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      event.preventDefault();
+      location.assign(link.href);
+    }
+  }, true);
+  document.addEventListener("auxclick", event => {
+    const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
+    if (event.button === 1 && link && !link.hasAttribute("download") && isAriadneDestination(new URL(link.href, location.href))) {
+      event.preventDefault();
+      location.assign(link.href);
+    }
+  }, true);
   function handleNavigationClick(event) {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
-    if (!link || link.target || link.hasAttribute("download")) return;
+    if (!link || (link.target && link.target !== "_self") || link.hasAttribute("download")) return;
     const url = new URL(link.href, location.href);
     if (url.origin !== location.origin) return;
     // Every global navigation supersedes pending workspace preparation, including

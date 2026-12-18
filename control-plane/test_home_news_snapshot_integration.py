@@ -126,7 +126,7 @@ class HomeNewsSnapshotIntegrationTests(unittest.TestCase):
         self.assertIn('params.get("article_id")', source)
         self.assertIn('state.articleTldrPending = articleAction === "tldr_opened"', source)
         self.assertIn("article_tldr: articleTldr", source)
-        self.assertIn('showArticleLaunchState(newTabWindow, action === "tldr_opened" ? "Preparing TLDR · Ariadne" : "Preparing article · Ariadne");', source)
+        self.assertNotIn('showArticleLaunchState', source)
         news_open = source.split("async function openNewsArticle", 1)[1].split("async function submitSignalFeedback", 1)[0]
         self.assertIn("articleId, articleAction: action", news_open)
         self.assertNotIn("signal_id", news_open)

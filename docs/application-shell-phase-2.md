@@ -58,3 +58,15 @@ cached article attachment, and the operational projection. After the full
 restart, verify Home health, Discovery TLDR and Think with Ariadne, including
 the article query in the new chat. The separate timing investigation is in
 [Vault embedding timing](vault-embedding-timing-2026-12-18.md).
+
+## Single-tab navigation
+
+Discovery TLDR and Think with Ariadne create the durable chat before navigating
+the current tab. Article IDs, action and prompt travel through the existing chat
+URL handoff. The shared shell keeps internal links in the current tab, including
+links supplied by plugins. External source links retain their existing behaviour.
+
+The isolated browser preview verified Vault-to-Chat and Back with one tab.
+After the full restart, check TLDR, Think with Ariadne, Vault-to-Chat and a
+plugin workspace. Confirm Back returns to the previous workspace and external
+source links still open separately.
