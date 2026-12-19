@@ -13,6 +13,7 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
   const imagePrompt = document.querySelector("#image-prompt");
   const imageNegative = document.querySelector("#image-negative");
   const imageSize = document.querySelector("#image-size");
+  let imageFormats = null;
   const imageSeed = document.querySelector("#image-seed");
 
   const imageGenerate = document.querySelector("#image-generate");
@@ -143,6 +144,7 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
       if (firstInstalled) imageModel.value = firstInstalled.value;
     }
     updateImageModelDetail();
+    imageFormats?.refresh();
     const busy = Boolean(activeJob) || ["queued", "running"].includes(imagePayload.job?.state) || imagePayload.lifecycle_state === "BUSY";
     const ready = state === "online" && owner !== "RENDERER" && owner !== "TRANSITION" && !busy;
     media.render(imagePayload);
@@ -273,6 +275,7 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
     field.addEventListener("input", saveDraft);
     field.addEventListener("change", saveDraft);
   });
+  imageFormats = window.ariadneImageFormats?.(scope, imageModel, imageSize, document.querySelector('#image-ratio'));
   configuration();
   loadProjects();
   loadImageStatus();

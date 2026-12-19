@@ -15,12 +15,10 @@ from production_projects import ProductionProjectStore
 class ImageGenerationTests(unittest.TestCase):
     def test_image_size_catalog_contains_the_six_initial_targets(self):
         sizes = server.image_sizes_payload()
-        self.assertEqual(
-            [item["id"] for item in sizes],
-            ["768x768", "1024x1024", "720x1280", "1080x1920", "1280x720", "1920x1080"],
-        )
+        self.assertTrue({"768x768", "1024x1024", "720x1280", "1080x1920", "1280x720", "1920x1080"}
+                        .issubset({item['id'] for item in sizes}))
         self.assertEqual(sizes[2]["orientation"], "portrait")
-        self.assertEqual(sizes[-1]["orientation"], "landscape")
+        self.assertEqual(next(s for s in sizes if s['id'] == '1920x1080')['orientation'], 'landscape')
 
     def test_prompt_workflow_preserves_portrait_dimensions(self):
         workflow = server.image_prompt_workflow("sd_xl_base_1.0.safetensors", "a test image", "", 720, 1280, 42)
@@ -34,7 +32,7 @@ class ImageGenerationTests(unittest.TestCase):
             with patch.object(server, "IMAGE_MODEL_ROOT", root):
                 result, status = server.generate_image({"prompt": "a test image", "model": "sdxl-base-1.0", "width": 832, "height": 832})
         self.assertEqual(status, 400)
-        self.assertIn("six supported image sizes", result["message"])
+        self.assertIn("supported image size", result["message"])
 
     def test_media_lifecycle_is_forwarded_to_the_existing_rust_host_channel(self):
         delivered = threading.Event()

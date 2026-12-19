@@ -1,0 +1,65 @@
+"""Shared Studio presets. Dimensions are aligned to each workflow's latent grid."""
+from pathlib import Path
+
+RATIOS = {'16:9': (16, 9), '3:2': (3, 2), '4:3': (4, 3), '1:1': (1, 1),
+          '9:16': (9, 16), '2:3': (2, 3), '3:4': (3, 4)}
+IMAGE_SIZES = {
+    '16:9': [(1280, 720), (1920, 1080)], '3:2': [(1152, 768), (1536, 1024)],
+    '4:3': [(1024, 768), (1536, 1152)], '1:1': [(768, 768), (1024, 1024)],
+    '9:16': [(720, 1280), (1080, 1920)], '2:3': [(768, 1152), (1024, 1536)],
+    '3:4': [(768, 1024), (1152, 1536)],
+}
+# The accepted 16:9 production path retains its 640x384 source and centre crop.
+VIDEO_SIZES = {'16:9': (512, 288), '3:2': (576, 384), '4:3': (512, 384),
+               '1:1': (384, 384), '9:16': (288, 512), '2:3': (384, 576), '3:4': (384, 512)}
+LOW_SIZES = {'3:2': (384, 256), '4:3': (256, 192), '1:1': (256, 256),
+             '2:3': (256, 384), '3:4': (192, 256)}
+
+
+def image_options(model='sdxl-base-1.0'):
+    if model not in ('sdxl-base-1.0', 'pony-v6-xl'):
+        return {}
+    return {ratio: [{'width': w, 'height': h} for w, h in sizes] for ratio, sizes in IMAGE_SIZES.items()}
+
+
+def video_options(mode):
+    result = {}
+    for ratio, (w, h) in VIDEO_SIZES.items():
+        a, b = RATIOS[ratio]
+        if mode == 'production':
+            w, h = (640, 384) if ratio == '16:9' else (w, h)
+            out_w, out_h = (720*a//b, 720) if a >= b else (720, 720*b//a)
+        else:
+            out_w, out_h = w, h
+        sizes = [(w, h)]
+        if mode != 'production' and ratio in LOW_SIZES:
+            low = LOW_SIZES[ratio]
+            sizes = [low, (w, h)] if mode == 'quick' else [(w, h), low]
+        result[ratio] = [{'width': x, 'height': y,
+                          'output_width': out_w if mode == 'production' else x,
+                          'output_height': out_h if mode == 'production' else y} for x, y in sizes]
+    return result
+
+
+def video_preset(mode, ratio, index=0):
+    try:
+        if index < 0: raise IndexError
+        return video_options(mode)[ratio][index]
+    except (KeyError, IndexError) as exc:
+        raise ValueError('Unsupported video aspect ratio.') from exc
+
+
+def ltx_assets(root=None):
+    root = Path(root) if root else Path(__file__).resolve().parent / 'runtime/video-lab/comparison-models'
+    return (root / 'checkpoints/ltx-video-2b-v0.9.5.safetensors',
+            root / 'text_encoders/t5xxl_fp16.safetensors')
+
+
+def ltx_available(root=None):
+    return all(path.is_file() for path in ltx_assets(root))
+
+
+def catalogue():
+    return {'ratios': list(RATIOS), 'images': {m: image_options(m) for m in ('sdxl-base-1.0', 'pony-v6-xl')},
+            'video': {m: video_options(m) for m in ('production', 'draft', 'quick')},
+            'quick_available': ltx_available(), 'quick_fps': 24, 'quick_frames': [9, 17, 25, 33, 49]}

@@ -139,6 +139,12 @@ def event_progress(message, prompt_id, media='image'):
     if event == 'progress':
         return {'stage': f'Sampling {media}', 'step': data.get('value'), 'total_steps': data.get('max')}
     if event == 'executing':
+        if media == 'ltx':
+            stages = {'1':'Preparing source', '2':'Loading LTX checkpoint', '3':'Loading text encoder',
+                      '4':'Encoding prompt', '5':'Encoding negative prompt', '6':'Preparing video latent',
+                      '7':'Conditioning video', '8':'Preparing scheduler', '9':'Preparing sampler',
+                      '10':'Sampling video', '11':'Decoding video', '12':'Encoding video', '13':'Saving engine output'}
+            return {'stage': stages.get(str(data.get('node')), 'Preparing workflow'), 'step': None, 'total_steps': None}
         if media == 'video':
             stages = {'1': 'Preparing source', '2': 'Loading text encoder', '3': 'Loading VAE',
                       '4': 'Loading high noise model', '5': 'Loading low noise model',

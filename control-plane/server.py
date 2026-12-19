@@ -95,6 +95,7 @@ from native_media import HostMediaProcess, release_comfy_models
 from media_startup_trace import ImageStartupTrace, VideoStartupTrace
 import native_video
 import media_assets
+import media_formats
 from librarian_events import LibrarianEventStream
 from librarian_harness import (
     fallback_interpretation,
@@ -510,6 +511,11 @@ IMAGE_SIZE_OPTIONS = {
     "1280x720": {"label": "1280 × 720", "width": 1280, "height": 720, "orientation": "landscape"},
     "1920x1080": {"label": "1920 × 1080", "width": 1920, "height": 1080, "orientation": "landscape"},
 }
+for _ratio, _sizes in media_formats.image_options().items():
+    for _size in _sizes:
+        _w, _h = _size['width'], _size['height']
+        IMAGE_SIZE_OPTIONS.setdefault(f'{_w}x{_h}', {'label': f'{_w} × {_h}', 'width': _w, 'height': _h,
+            'orientation': 'square' if _w == _h else 'landscape' if _w > _h else 'portrait', 'ratio': _ratio})
 IMAGE_MODELS = {
     "sdxl-base-1.0": {
         "name": "SDXL Base 1.0",
@@ -4449,7 +4455,7 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
         except (TypeError, ValueError):
             return {"ok": False, "message": "Width, height and seed must be numeric."}, 400
         if f"{width}x{height}" not in IMAGE_SIZE_OPTIONS:
-            return {"ok": False, "message": "Choose one of the six supported image sizes."}, 400
+            return {"ok": False, "message": "Choose a supported image size."}, 400
         project = None
         if project_id:
             try:
@@ -4567,11 +4573,27 @@ def generate_native_video(body, on_progress=None):
         prompt = str(fields.get("prompt", "")).strip()
         if not prompt or len(prompt) > 4000 or len(fields.get("negative", "")) > 2000:
             raise ValueError("Enter a prompt of up to 4000 characters.")
-        production = fields.get('quality') == 'production'
-        if width not in (256, 384, 512, 576, 640) or height not in (256, 384, 512, 576, 640):
-            raise ValueError("Choose supported dimensions.")
-        if production and (width, height) != (640, 384):
-            raise ValueError('Production uses 640 × 384 generation with explicit 720p upscaling.')
+        mode = fields.get('quality', 'draft')
+        production = mode == 'production'
+        quick = mode == 'quick'
+        ratio = fields.get('aspect')
+        output_size = None
+        if ratio:
+            if mode not in ('production', 'draft', 'quick'):
+                raise ValueError('Unknown video mode.')
+            preset = media_formats.video_preset(mode, ratio, int(fields.get('size_index', 0)))
+            width, height = preset['width'], preset['height']
+            output_size = (preset['output_width'], preset['output_height'])
+        elif width not in (256, 384, 512, 576, 640) or height not in (256, 384, 512, 576, 640):
+            raise ValueError('Choose supported dimensions.')
+        if production and not ratio and (width, height) != (640, 384):
+            raise ValueError('Legacy production uses 640 × 384 generation.')
+        if quick:
+            if not ratio or not media_formats.ltx_available():
+                raise ValueError('LTX Video 2B is unavailable. Check the comparison model files.')
+            if frames not in (9, 17, 25, 33, 49):
+                raise ValueError('Choose a supported LTX frame count.')
+            fps = native_video.LTX_FPS
         if production and frames < 81:
             raise ValueError('Production requires at least five seconds at native 16 fps.')
         if not 1 <= frames <= 81 or (frames - 1) % 4 or not 1 <= fps <= 30 or not 0 <= seed < 2**63:
@@ -4588,30 +4610,32 @@ def generate_native_video(body, on_progress=None):
         defaults = configuration_snapshot()['media_defaults']
         identity = media_assets.asset_identity(fields.get('asset_name') or media_assets.png_title(image), 'video', fields.get('creator', defaults['creator']),
                                               fields.get('project', defaults['project']), image_name)
-        provenance = dict(**identity, workflow='wan-2.2-i2v-a14b-q4-k-m',
+        provenance = dict(**identity, workflow='ltx-video-2b-v0.9.5' if quick else 'wan-2.2-i2v-a14b-q4-k-m',
                           source_filename=image_name, source_sha256=hashlib.sha256(image).hexdigest(),
                           soundtrack_filename=audio[0] if audio else None,
                           soundtrack_sha256=hashlib.sha256(audio[1]).hexdigest() if audio else None,
-                          native_fps=native_video.NATIVE_FPS, upscaled=production, **options)
+                          native_fps=native_video.LTX_FPS if quick else native_video.NATIVE_FPS,
+                          aspect=ratio, mode=mode, output_size=output_size, upscaled=production, **options)
         output = Path(configuration_snapshot()["storage"]["videos"])
         announce_media_lifecycle('Video', 'BUSY', 'Generating video.')
         client_id = str(uuid.uuid4())
         if on_progress:
             on_progress(stage='Submitting video workflow', step=None, total_steps=None)
-        with comfy_progress(IMAGE_ENGINE_URL, client_id, on_progress or (lambda **_: None), 'video'):
+        with comfy_progress(IMAGE_ENGINE_URL, client_id, on_progress or (lambda **_: None), 'ltx' if quick else 'video'):
             target = native_video.render(IMAGE_ENGINE_URL, image, suffix, options, output,
                                      progress=on_progress or (lambda **_: None), audio=audio,
                                      client_id=client_id, upscale=production,
                                      identity=identity, provenance=provenance,
+                                     model='ltx' if quick else 'wan', output_size=output_size,
                                      cancelled=body.get('_cancel_event', threading.Event()).is_set,
                                      alive=lambda: WAN2GP_PROCESS is not None and WAN2GP_PROCESS.poll() is None,
                                      on_memory_pressure=lambda: WAN2GP_PROCESS.terminate() if WAN2GP_PROCESS else None,
                                      before_save=lambda: release_comfy_models(IMAGE_ENGINE_URL, lambda: host_verify_gpu_lease_capacity(lease, 0, OLLAMA_URL)))
         metadata = native_video.probe(target)
-        if production and (metadata['width'] != 1280 or metadata['height'] != 720 or metadata['duration'] < 5):
-            raise RuntimeError('Saved output did not meet 720p and five-second requirements. Check the Videos folder.')
+        if production and ((metadata['width'], metadata['height']) != (output_size or (1280, 720)) or metadata['duration'] < 5):
+            raise RuntimeError('Saved output did not meet the selected dimensions and five-second requirements.')
         return {"ok": True, "message": "Video saved.", "filename": target.name, "path": str(target),
-                "model": "Wan 2.2 A14B Q4_K_M", "seed": seed, "upscaled": production,
+                "model": 'LTX Video 2B v0.9.5' if quick else 'Wan 2.2 A14B Q4_K_M', "seed": seed, "upscaled": production,
                 "resource_status": 'Models unloaded; Host reserve verified. Process lease remains until stopped.',
                 **metadata}, 200
     except (ValueError, OSError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
@@ -11404,7 +11428,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
             data = part.get_payload(decode=True) or b""
             if key in {"image", "audio"} and filename and data:
                 result[key] = (Path(filename).name, data)
-            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id", "quality", "duration", "asset_name", "creator", "project"}:
+            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id", "quality", "duration", "asset_name", "creator", "project", "aspect", "size_index"}:
                 result["fields"][key] = data.decode("utf-8")
         if "image" not in result:
             raise ValueError("A source image is required.")
@@ -11914,6 +11938,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         if path == '/api/media/defaults':
             self.send_json({'ok': True, 'defaults': configuration_snapshot()['media_defaults']})
+            return
+        if path == '/api/media/formats':
+            self.send_json(media_formats.catalogue())
             return
         video_job_match = re.fullmatch(r'/api/video/job/([a-f0-9]{32})', path)
         if video_job_match:

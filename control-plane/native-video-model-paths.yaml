@@ -1,6 +1,10 @@
 video_lab:
   base_path: runtime/video-lab/models
   diffusion_models: diffusion_models
+comparison:
+  base_path: runtime/video-lab/comparison-models
+  checkpoints: checkpoints
+  text_encoders: text_encoders
 shared:
   base_path: D:/AI/Models/ComfyUI
   diffusion_models: diffusion_models

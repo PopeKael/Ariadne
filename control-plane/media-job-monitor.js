@@ -84,3 +84,24 @@ window.ariadneMediaNames = function (scope) {
   });
   return {values: () => ({asset_name:name.value, creator:creator.value, project:project.value})};
 };
+
+window.ariadneImageFormats = function (scope, model, size, ratio) {
+  if (!ratio) return;
+  let catalog = null;
+  function update(infer = false) {
+    const formats = catalog?.images?.[model.value];
+    if (!formats) return;
+    const old = size.value;
+    if (infer) {
+      const match = Object.entries(formats).find(([,sizes]) => sizes.some(s => `${s.width}x${s.height}` === old));
+      if (match) ratio.value = match[0];
+    }
+    const sizes = formats[ratio.value] || [];
+    size.replaceChildren(...sizes.map(s => new Option(`${s.width} × ${s.height}`, `${s.width}x${s.height}`)));
+    if (sizes.some(s => `${s.width}x${s.height}` === old)) size.value = old;
+  }
+  ratio.addEventListener('change', () => update());
+  model.addEventListener('change', () => update(true));
+  scope.fetch('/api/media/formats').then(r => r.json()).then(data => { catalog = data; update(true); }).catch(() => {});
+  return {refresh: () => update(true)};
+};

@@ -12,6 +12,7 @@ from pathlib import Path
 
 MIN_FREE_COMMIT = 2 * 1024**3
 NATIVE_FPS = 16
+LTX_FPS = 24
 
 
 def frames_for_duration(seconds):
@@ -124,6 +125,31 @@ def ti2v_workflow(image, prompt, negative, width, height, frames, fps, seed, pre
     }
 
 
+def ltx_workflow(image, prompt, negative, width, height, frames, seed, prefix):
+    """The LTX 2B v0.9.5 graph used in the native comparison lab."""
+    if min(width, height) < 64 or width % 32 or height % 32 or frames < 9 or (frames-1) % 8:
+        raise ValueError('LTX requires 32-pixel dimensions and 8n+1 frames, at least 9.')
+    def node(kind, **inputs):
+        return {'class_type': kind, 'inputs': inputs}
+    return {
+        '1': node('LoadImage', image=image),
+        '2': node('CheckpointLoaderSimple', ckpt_name='ltx-video-2b-v0.9.5.safetensors'),
+        '3': node('CLIPLoader', clip_name='t5xxl_fp16.safetensors', type='ltxv', device='default'),
+        '4': node('CLIPTextEncode', clip=['3', 0], text=prompt),
+        '5': node('CLIPTextEncode', clip=['3', 0], text=negative),
+        '6': node('LTXVImgToVideo', positive=['4', 0], negative=['5', 0], vae=['2', 2],
+                  image=['1', 0], width=width, height=height, length=frames, batch_size=1, strength=0.15),
+        '7': node('LTXVConditioning', positive=['6', 0], negative=['6', 1], frame_rate=float(LTX_FPS)),
+        '8': node('LTXVScheduler', steps=30, max_shift=2.05, base_shift=0.95, stretch=True, terminal=0.1, latent=['6', 2]),
+        '9': node('KSamplerSelect', sampler_name='euler'),
+        '10': node('SamplerCustom', model=['2', 0], add_noise=True, noise_seed=seed, cfg=3.0,
+                   positive=['7', 0], negative=['7', 1], sampler=['9', 0], sigmas=['8', 0], latent_image=['6', 2]),
+        '11': node('VAEDecode', samples=['10', 0], vae=['2', 2]),
+        '12': node('CreateVideo', images=['11', 0], fps=float(LTX_FPS)),
+        '13': node('SaveVideo', video=['12', 0], filename_prefix=prefix, format='auto', codec='auto'),
+    }
+
+
 def upload_image(base, payload, suffix):
     name = f"ariadne-{uuid.uuid4().hex}{suffix}"
     boundary = uuid.uuid4().hex
@@ -139,7 +165,7 @@ def upload_image(base, payload, suffix):
 
 def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw: None, audio=None, alive=lambda: True,
            before_save=lambda: None, on_memory_pressure=lambda: None, client_id=None, cancelled=lambda: False,
-           upscale=False, identity=None, provenance=None):
+           upscale=False, identity=None, provenance=None, model='wan', output_size=None):
     def check_commit():
         available = windows_free_commit()
         if available is not None and available < MIN_FREE_COMMIT:
@@ -151,8 +177,13 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
         raise RuntimeError('Video cancelled before submission.')
     image = upload_image(base, image_bytes, suffix)
     prefix = "ariadne-video/" + uuid.uuid4().hex
-    graph = i2v_workflow(image, options["prompt"], options.get("negative", ""), options["width"],
-                     options["height"], options["frames"], NATIVE_FPS, options["seed"], prefix)
+    native_fps = LTX_FPS if model == 'ltx' else NATIVE_FPS
+    if model == 'ltx':
+        graph = ltx_workflow(image, options['prompt'], options.get('negative', ''), options['width'],
+                             options['height'], options['frames'], options['seed'], prefix)
+    else:
+        graph = i2v_workflow(image, options["prompt"], options.get("negative", ""), options["width"],
+                             options["height"], options["frames"], native_fps, options["seed"], prefix)
     request = urllib.request.Request(base + "/prompt", data=json.dumps({"prompt": graph, "client_id": client_id,
                                      "prompt_id": client_id or str(uuid.uuid4())}).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -204,15 +235,20 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                     with urllib.request.urlopen(base + "/view?" + query, timeout=60) as response:
                         with target.open("xb") as stream:
                             shutil.copyfileobj(response, stream)
-                    if upscale or options['fps'] != NATIVE_FPS:
+                    if model != 'ltx' and (upscale or options['fps'] != native_fps):
                         progress(stage='Upscaling to 720p' if upscale else 'Converting playback frame rate', step=None, total_steps=None)
                         ffmpeg = shutil.which('ffmpeg')
                         if not ffmpeg:
                             raise RuntimeError('FFmpeg is required for production upscaling.')
                         scaled = target.with_suffix('.scaled.mp4')
                         try:
+                            scale = ''
+                            if upscale:
+                                ow, oh = output_size or (1280, 720)
+                                crop = 'crop=640:360,' if (options['width'], options['height'], ow, oh) == (640, 384, 1280, 720) else ''
+                                scale = f'{crop}scale={ow}:{oh}:flags=lanczos,setsar=1,'
                             subprocess.run([ffmpeg, '-v', 'error', '-y', '-i', str(target),
-                                '-vf', (('crop=640:360,scale=1280:720:flags=lanczos,setsar=1,' if upscale else '') + f"fps={options['fps']}"),
+                                '-vf', (scale + f"fps={options['fps']}"),
                                 '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(scaled)], check=True, capture_output=True)
                             os.replace(scaled, target)
                         finally:
@@ -233,7 +269,7 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                                 os.replace(muxed, target)
                             finally:
                                 muxed.unlink(missing_ok=True)
-                    record = {**(provenance or {}), "workflow": "wan-2.2-i2v-a14b-q4-k-m", "prompt_id": prompt_id, **options}
+                    record = {**(provenance or {}), "workflow": 'ltx-video-2b-v0.9.5' if model == 'ltx' else 'wan-2.2-i2v-a14b-q4-k-m', "prompt_id": prompt_id, **options}
                     if identity:
                         from media_assets import tag_video
                         ffmpeg = shutil.which('ffmpeg')

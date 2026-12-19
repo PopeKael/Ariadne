@@ -7,18 +7,50 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
   const names = window.ariadneMediaNames(scope);
   let busy = false, runtime = {}, active = localStorage.getItem("ariadne.videoJob"), terminal = null;
   let sourceUrl = null, outputPath = "", polling = false, lastRuntimeCheck = 0;
+  let formats = null, previousMode = 'production';
+  const canRender = () => Boolean(formats) && (el('quality').value !== 'quick' || formats.quick_available);
+  function rebuildSizes() {
+    const mode = el('quality').value, ratio = el('video-ratio').value;
+    if (mode !== previousMode) {
+      if (mode === 'quick') el('fps').value = '24';
+      else if (previousMode === 'quick') el('fps').value = '16';
+      previousMode = mode;
+    }
+    const sizes = formats?.video?.[mode]?.[ratio] || [];
+    el('video-size').replaceChildren(...sizes.map((s, i) => new Option(
+      mode === 'production' ? `${s.output_width} × ${s.output_height} · upscale from ${s.width} × ${s.height}`
+        : `${s.width} × ${s.height} · native`, String(i))));
+    controls();
+  }
   function controls() {
     const prod = el("quality").value === "production";
+    const quick = el('quality').value === 'quick';
+    el('quick-length').hidden = !quick;
+    el('duration').disabled = quick;
+    el('fps').disabled = quick;
     el("duration").min = prod ? "5" : "1";
     if (prod) el("duration").value = "5";
-    el("quality-note").textContent = prod
-      ? "Generates 640 × 384, crops to 16:9 and upscales to 1280 × 720 with Lanczos. Native 720p is unverified."
-      : "Draft uses native resolution and remains silent unless a soundtrack is attached.";
+    const size = formats?.video?.[el('quality').value]?.[el('video-ratio').value]?.[Number(el('video-size').value || 0)];
+    el('quality-note').textContent = quick
+      ? (formats?.quick_available ? 'LTX 2B · 24 native fps · no upscale or frame-rate conversion.' : 'LTX 2B model files are unavailable.')
+      : prod && size ? `Wan generates ${size.width} × ${size.height} and upscales to ${size.output_width} × ${size.output_height}.`
+        + (el('video-ratio').value === '16:9' ? ' The source is cropped to 16:9 first.' : '')
+      : 'Draft uses native resolution. Soundtrack attachment is optional.';
     const seconds = Number(el("duration").value);
     const frames = 4 * Math.ceil(Math.max(0, Math.ceil(seconds * 16) - 1) / 4) + 1;
-    el("frame-info").textContent = `Native 16 fps · ${frames} generated frames. Playback rate conversion preserves duration using frame duplication or removal.`;
+    el("frame-info").textContent = quick ? `${el('quick-frames').value || 9} frames at 24 fps · native playback`
+      : `Native 16 fps · ${frames} generated frames. Playback conversion duplicates or removes frames.`;
+    button.disabled = busy || runtime.state !== 'online' || !canRender();
   }
-  ["quality","duration","fps"].forEach(id => el(id).addEventListener("input", controls));
+  ['quality','video-ratio'].forEach(id => el(id).addEventListener('change', rebuildSizes));
+  ['duration','fps','video-size','quick-frames'].forEach(id => el(id).addEventListener('input', controls));
+  fetch('/api/media/formats').then(r => r.json()).then(data => {
+    formats = data;
+    const quickOption = [...el('quality').options].find(o => o.value === 'quick');
+    quickOption.disabled = !data.quick_available;
+    el('quick-frames').replaceChildren(...data.quick_frames.map(n => new Option(`${n} frames · ${(n/24).toFixed(3)} s`, String(n))));
+    rebuildSizes();
+  }).catch(() => { el('quality-note').textContent = 'Format catalogue unavailable. Reload to retry.'; });
   controls();
   el("source").addEventListener("change", () => {
     if (sourceUrl) URL.revokeObjectURL(sourceUrl);
@@ -34,7 +66,7 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
     busy = ["queued","running"].includes(job.state);
     monitor.render(job);
     el("cancel").hidden = !busy;
-    button.disabled = busy || runtime.state !== "online";
+    button.disabled = busy || runtime.state !== "online" || !canRender();
     if (busy) {
       active = job.id;
       localStorage.setItem("ariadne.videoJob", active);
@@ -71,17 +103,19 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
         active = null; busy = false; localStorage.removeItem("ariadne.videoJob");
         feedback.textContent = "Job unavailable. Check the Videos folder before retrying.";
       } else if (j.job && (!terminal || j.job.id !== terminal || busy)) show(j.job);
-      button.disabled = runtime.state !== "online" || busy;
+      button.disabled = runtime.state !== "online" || busy || !canRender();
     } catch (error) {
       if (error.name !== "AbortError") feedback.textContent = "Reconnecting to job status…";
     } finally { polling = false; }
   }
   form.addEventListener("submit", async event => {
-    event.preventDefault(); if (busy) return;
+    event.preventDefault(); if (busy || !canRender()) return;
     const data = new FormData(form);
     for (const [key, value] of Object.entries(names.values())) data.set(key, value);
-    data.set("width", el("quality").value === "small" ? "576" : "640"); data.set("height","384");
-    if (el("quality").value === "small") data.set("quality","draft");
+    data.set('size_index', el('video-size').value || '0');
+    if (el('quality').value === 'quick') {
+      data.delete('duration'); data.set('frames', el('quick-frames').value || '9'); data.set('fps','24');
+    }
     active = crypto.randomUUID().replaceAll("-","");
     data.set("request_id",active); localStorage.setItem("ariadne.videoJob",active);
     busy = true; button.disabled = true; terminal = null;
