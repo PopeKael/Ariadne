@@ -82,6 +82,9 @@ class VaultCompletionTests(unittest.TestCase):
                 # Reading the result never invokes the worker or index.
                 self.assertEqual(server._vault_completion_result(output), result)
                 index.assert_called_once()
+                receipt = {"verified": True, "models": ["gpt-oss:20b", "nomic-embed-text"]}
+                (output / "resource-release.json").write_text(json.dumps(receipt), encoding="utf-8")
+                self.assertEqual(server._vault_completion_result(output)["resource_release"], receipt)
                 (output / "embedding-update.json").write_text('{"failure_count": 1}', encoding="utf-8")
                 self.assertIsNone(server._vault_completion_result(output))
 

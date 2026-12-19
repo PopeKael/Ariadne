@@ -108,72 +108,47 @@ class VaultGpuWorkflowTests(unittest.TestCase):
         self.assertEqual(server.GPU_OWNER, "VAULT")
         self.assertEqual(server.GPU_VAULT_RESERVATION, result["_gpu_reservation_id"])
 
-    def test_active_ingest_keeps_gpu_lease_during_cpu_only_nomic_embedding(self):
+    def test_extraction_released_before_embedding_without_restoration(self):
         process = MagicMock(spec=server.subprocess.Popen)
         process.poll.return_value = None
-
-        session = {"surface": "knowledge-vault", "jobs": {"job"},
-                   "ingestion_model": "gpt-oss:20b", "ingestion_context_tokens": 8192,
-                   "gpu_active_model": "gpt-oss:20b", "gpu_active_context_tokens": 8192,
+        session = {"surface": "knowledge-vault", "gpu_active_model": "gpt-oss:20b",
                    "gpu_model_stage": "ingestion", "host_model_lease_id": "gpt-lease",
                    "host_gpu_lease_id": "vault-gpu", "ingestion_model_protected": True}
         job = {"session_id": "session", "action": "ingest", "state": "running",
                "process": process, "gpu_activity": nullcontext(), "gpu_model": "gpt-oss:20b"}
         server.SESSIONS = {"session": session}
         server.JOBS = {"job": job}
-        runtime = {**server.VAULT_RUNTIME, "embedding_model": "nomic-embed-text:latest",
+        runtime = {**server.VAULT_RUNTIME, "embedding_model": "nomic-embed-text",
                    "embedding_context_tokens": 2048}
         with patch.object(server, "VAULT_RUNTIME", runtime), \
-             patch.object(server, "host_release_model_lease") as release_model, \
-             patch.object(server, "host_update_vault_gpu_lease_model") as update_gpu, \
-             patch.object(server, "host_acquire_model_lease") as acquire:
-            embedding = server._change_vault_model_stage("session", "job", "embedding")
-            self.assertTrue(embedding["cpu_only"])
-            self.assertEqual(embedding["model"], "nomic-embed-text:latest")
-            self.assertEqual(session["gpu_model_stage"], "embedding")
-            self.assertEqual(session["gpu_active_model"], "gpt-oss:20b")
-            ingestion = server._change_vault_model_stage("session", "job", "ingestion")
-        self.assertEqual(ingestion["model"], "gpt-oss:20b")
-        self.assertEqual(session["gpu_model_stage"], "ingestion")
-        self.assertEqual(session["host_model_lease_id"], "gpt-lease")
-        update_gpu.assert_not_called()
-        release_model.assert_not_called()
-        acquire.assert_not_called()
-
-    def test_active_ingest_transfers_and_restores_lease_for_gpu_embedding_model(self):
-        process = MagicMock(spec=server.subprocess.Popen)
-        process.poll.return_value = None
-
-        session = {"surface": "knowledge-vault", "jobs": {"job"},
-                   "ingestion_model": "gpt-oss:20b", "ingestion_context_tokens": 16384,
-                   "gpu_active_model": "gpt-oss:20b", "gpu_active_context_tokens": 16384,
-                   "gpu_model_stage": "ingestion", "host_model_lease_id": "gpt-lease",
-                   "host_gpu_lease_id": "vault-gpu", "ingestion_model_protected": True}
-        job = {"session_id": "session", "action": "ingest", "state": "running",
-               "process": process, "gpu_activity": nullcontext(), "gpu_model": "gpt-oss:20b"}
-        server.SESSIONS = {"session": session}
-        server.JOBS = {"job": job}
-        runtime = {**server.VAULT_RUNTIME, "embedding_model": "custom-gpu-embed:latest",
-                   "embedding_context_tokens": 2048}
-        with patch.object(server, "VAULT_RUNTIME", runtime), \
-             patch.object(server, "host_release_model_lease") as release_model, \
-             patch.object(server, "host_update_vault_gpu_lease_model") as update_gpu, \
-             patch.object(server, "release_idle_ollama_models", return_value={"available": True}), \
-             patch.object(server, "host_acquire_model_lease", side_effect=["embed-lease", "gpt-lease-2"]) as acquire, \
-             patch.object(server, "model_activity", side_effect=lambda *args, **kwargs: nullcontext()), \
+             patch.object(server, "host_release_model_lease") as release, \
+             patch.object(server, "host_unload_model", return_value={"detail": "verified"}) as unload, \
+             patch.object(server, "host_update_vault_gpu_lease_model") as update, \
+             patch.object(server, "host_acquire_model_lease", return_value="embed-lease") as acquire, \
+             patch.object(server, "model_activity", return_value=nullcontext()), \
              patch.dict(server.MODEL_IN_FLIGHT, {"gpt-oss:20b": 1}, clear=True):
-            embedding = server._change_vault_model_stage("session", "job", "embedding")
-            self.assertEqual(embedding["model"], "custom-gpu-embed:latest")
+            server._change_vault_model_stage("session", "job", "release")
+            unload.assert_called_once_with("gpt-oss:20b", server.OLLAMA_URL)
+            acquire.assert_not_called()
+            server._change_vault_model_stage("session", "job", "embedding")
+            acquire.assert_called_once_with("nomic-embed-text", server.OLLAMA_URL, context_length=2048,
+                                            allow_calibration=True, restore_previous_models_on_failure=False,
+                                            inference_kind="embed")
+            release.assert_called_once()
+            update.assert_called_once()
             self.assertEqual(session["gpu_model_stage"], "embedding")
-            self.assertEqual(job["gpu_model"], "custom-gpu-embed:latest")
-            ingestion = server._change_vault_model_stage("session", "job", "ingestion")
-        self.assertEqual(ingestion["model"], "gpt-oss:20b")
-        self.assertEqual(session["gpu_model_stage"], "ingestion")
-        self.assertEqual(session["host_model_lease_id"], "gpt-lease-2")
-        self.assertEqual(update_gpu.call_count, 2)
-        self.assertEqual(release_model.call_count, 2)
-        self.assertEqual(acquire.call_args_list[0].kwargs["inference_kind"], "embed")
-        self.assertEqual(acquire.call_args_list[1].kwargs["inference_kind"], "generate")
+            self.assertEqual(job["gpu_model"], "nomic-embed-text")
+
+    def test_embedding_requires_prior_extraction_release(self):
+        process = MagicMock(spec=server.subprocess.Popen)
+        process.poll.return_value = None
+        server.SESSIONS = {"session": {"surface": "knowledge-vault", "gpu_model_stage": "ingestion",
+                                       "host_gpu_lease_id": "vault-gpu"}}
+        server.JOBS = {"job": {"session_id": "session", "action": "ingest", "state": "running", "process": process}}
+        with patch.object(server, "host_acquire_model_lease") as acquire:
+            with self.assertRaisesRegex(RuntimeError, "Release the extraction model"):
+                server._change_vault_model_stage("session", "job", "embedding")
+            acquire.assert_not_called()
 
     def test_page_entry_refusal_comes_from_rust_host_lease(self):
         server.GPU_AI_ADMISSIONS = 1

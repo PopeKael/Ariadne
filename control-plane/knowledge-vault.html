@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" id="vault-page-top">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -54,7 +54,7 @@
             <button data-vault-control="stop">Stop</button>
             <span id="vault-job-control-note">Pause or Stop saves the current segment before taking effect.</span>
           </div>
-          <details class="vault-log"><summary>Diagnostic log</summary><pre id="vault-job-output" aria-live="polite"></pre></details>
+          <details class="vault-log" open><summary>Diagnostic log</summary><pre id="vault-job-output" aria-live="polite"></pre></details>
         </div>
         <div class="vault-management-head"><h3>Knowledge Vault ingestion plugin</h3><p>Local GPT-OSS 20B is fixed at an 8,192-token total context budget, including instructions, source input, reasoning, and generated output. <a href="/configuration?plugin=knowledge-vault">Configure plugin runtime</a></p></div>
         <div class="vault-grid">
@@ -73,6 +73,7 @@
         <p class="configuration-note">Preview makes no filesystem changes. Apply moves matching files, skips collisions and never overwrites.</p>
         <div class="cleanup-run-actions"><button id="cleanup-preview-run" class="secondary-button" type="button" disabled>Preview Filing</button><button id="cleanup-apply-run" class="primary-button" type="button" disabled>Run Filing Assistant</button><a class="vault-page-link" href="/configuration?plugin=cleanup">Configure Filing Assistant</a></div>
         <p id="cleanup-run-status" class="field-status" role="status" aria-live="polite">Reading saved configuration…</p>
+        <a class="view-back" href="#vault-page-top">Back to top</a>
         <dl id="cleanup-run-summary" class="cleanup-run-summary" hidden></dl>
         <section id="cleanup-filing-report-wrap" class="cleanup-filing-report-wrap" hidden aria-labelledby="cleanup-filing-report-heading"><div class="cleanup-report-heading"><h3 id="cleanup-filing-report-heading">Filing report</h3><span id="cleanup-filing-report-count"></span></div><div id="cleanup-filing-report" class="cleanup-filing-report"></div></section>
         <details id="cleanup-run-output-wrap" class="cleanup-run-output-wrap" hidden><summary>Technical details</summary><pre id="cleanup-run-output"></pre></details>

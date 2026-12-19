@@ -30,4 +30,12 @@ assert.equal(node("#vault-completion").hidden, false);
 assert.match(node("#vault-completion-summary").textContent, /32 processed/);
 assert.match(node("#vault-completion-details").textContent, /next.md/);
 assert.match(node("#vault-completion-details").textContent, /summary_too_short/);
+assert.match(node("#vault-completion-details").textContent, /Resource release: unconfirmed/);
+context.renderVaultJob({action: "ingest", state: "complete", resource_release: {verified: true, model: "nomic-embed-text"},
+  result: {total_records: 1, accepted: 1, embedding_update: {timings_seconds: {embedding: 0.25}}}});
+assert.match(node("#vault-completion-details").textContent, /Resources released: nomic-embed-text/);
+assert.match(node("#vault-completion-details").textContent, /embedding 0.25/);
+const html = fs.readFileSync(__dirname + "/knowledge-vault.html", "utf8");
+assert.match(html, /<details class="vault-log" open>/);
+assert.match(html, /id="cleanup-run-status"[^]*?href="#vault-page-top">Back to top/);
 console.log("Vault completion controls and summary passed.");

@@ -169,10 +169,18 @@ function renderVaultJob(job) {
   if (completed && completion) {
     const r = job.result;
     const e = r.embedding_update || {};
+    const release = job.resource_release || r.resource_release;
+    const title = document.querySelector("#vault-completion-title");
+    if (title) title.textContent = Number(r.unresolved_count || 0) > 0
+      ? "Ingestion finished with unresolved records" : "Ingestion Complete";
     document.querySelector("#vault-completion-summary").textContent =
-      `${r.total_records} processed · ${r.accepted} accepted · ${r.manual_review} manual review · ${r.retryable_processing_failure} processing failures · ${r.rejected_content} rejected`;
+      `${r.total_records} processed · ${r.accepted} accepted · ${r.manual_review} manual review · ${r.failed ?? r.retryable_processing_failure} processing failures · ${r.rejected ?? r.rejected_content} rejected`;
     document.querySelector("#vault-completion-details").textContent = [
       `Embedding verification: ${e.model} · ${e.dimensions} dimensions · ${e.chunks} chunks · ${e.failure_count} failures`,
+      release?.verified ? `Resources released: ${(release.models || [release.model]).join(", ")} · verified by Rust Host`
+        : `Resource release: unconfirmed${job.residency_notice ? ` · ${job.residency_notice}` : ""}`,
+      ...(r.stage_timings_seconds ? [`Stage timings (seconds): ${Object.entries(r.stage_timings_seconds).map(([name, seconds]) => `${name.replaceAll("_", " ")} ${seconds}`).join(" · ")}`] : []),
+      ...(e.timings_seconds ? [`Index timings (seconds): ${Object.entries(e.timings_seconds).map(([name, seconds]) => `${name.replaceAll("_", " ")} ${seconds}`).join(" · ")}`] : []),
       "Manual review:", ...(r.manual_review_items || []).map(item => `${item.source} — ${item.reason || "Review required"}`),
       ...((r.manual_review_items || []).length ? [] : ["None"]),
       "Currently queued in Inbox:", ...(r.currently_queued || []).map(name => name),

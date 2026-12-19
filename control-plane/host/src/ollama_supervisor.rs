@@ -24,8 +24,8 @@ const PIPE_NAME: &str = r"\\.\pipe\ariadne-runtime";
 const RUNTIME_PIPE_WORKERS: usize = 8;
 const GPU_SAFETY_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 // Rust Host enforces a single GPU-resident inference model at any time.
-// Keep 2 Ollama runner slots so CPU-only nomic-embed-text (num_gpu=0, 0 VRAM)
-// can serve embeddings without Ollama evicting the active GPU model.
+// Keep two runner slots for compatibility with existing Ollama configurations.
+// GPU inference and embedding admissions remain sequential.
 const OLLAMA_MAX_LOADED_MODELS: u32 = 2;
 // All model admissions keep a 512 MiB live WDDM safety floor after load.
 // The full 1 GiB reserve remains required before cold calibration and GPU workloads.
@@ -341,11 +341,6 @@ impl OllamaSupervisor {
 
     fn admit_model(&self, endpoint: String, model: String, context_length: u32, allow_calibration: bool,
                    _restore_previous_models_on_failure: bool, session_lease: bool, inference_kind: &str) -> RuntimeResponse {
-        if is_cpu_only_embedding_model(&model) || inference_kind == "embed" {
-            return RuntimeResponse::error(format!(
-                "'{model}' runs CPU-only and does not take a Rust-host GPU inference lease."
-            ));
-        }
         if let Some(detail) = local_model_context_policy_error(&model, context_length) {
             return RuntimeResponse::error(detail);
         }
@@ -1532,10 +1527,7 @@ fn preflight_model(
     inference_kind: &str,
     postload_reserve: u64,
 ) -> Result<(String, serde_json::Value, String), String> {
-    if is_cpu_only_embedding_model(model) || inference_kind == "embed" {
-        return Err(format!("'{model}' runs CPU-only and does not take a GPU residency profile."));
-    }
-    if inference_kind != "generate" {
+    if !matches!(inference_kind, "generate" | "embed") {
         return Err(format!("Unsupported Rust-host inference kind '{inference_kind}'."));
     }
     if model.trim().is_empty() { return Err("Inference request did not specify a model; blocked by Rust-host preflight.".into()); }
@@ -1562,7 +1554,7 @@ fn preflight_model(
     // its context/residency must be corrected.
     let warm_residency_verified = warm_residency_satisfies_profile_gap(
         target_was_resident,
-        resident_context,
+        if inference_kind == "embed" && resident_context == 0 { context_length } else { resident_context },
         context_length,
         resident_model_bytes,
         resident_gpu_bytes,
@@ -1635,7 +1627,7 @@ fn preflight_model(
         let model_bytes = loaded.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
         let gpu_bytes = loaded.get("size_vram").and_then(|v| v.as_u64()).unwrap_or(0);
         let actual_context = loaded.get("context_length").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        if actual_context != context_length {
+        if !lease_context_matches(inference_kind, actual_context, context_length) {
             return Err(format!("Ollama /api/ps reports context {actual_context}, requested {context_length}; WDDM free after preload={} MiB, total GPU impact={} MiB; profile was not accepted.", after.free_bytes / 1_048_576, after.used_bytes.saturating_sub(before.used_bytes) / 1_048_576));
         }
         if !is_full_gpu_residency(model_bytes, gpu_bytes) {
@@ -1710,11 +1702,6 @@ fn lease_context_matches(inference_kind: &str, actual_context: u32, expected_con
     // runner even though Rust Host admitted it against a calibrated context.
     // Residency is verified separately by the exact model row above.
     (inference_kind == "embed" && actual_context == 0) || actual_context == expected_context
-}
-
-fn is_cpu_only_embedding_model(model: &str) -> bool {
-    let normalized = model.trim().to_ascii_lowercase();
-    normalized == "nomic-embed-text" || normalized == "nomic-embed-text:latest"
 }
 
 fn is_gpu_resident_row(row: &serde_json::Value) -> bool {
@@ -1901,7 +1888,7 @@ fn ollama_tags(endpoint: &str) -> Result<Vec<serde_json::Value>, String> {
 mod model_name_tests {
     use super::{
         competing_gpu_models, has_model_capacity, inference_kind_from_capabilities,
-        is_cpu_only_embedding_model, is_full_gpu_residency, is_gpu_resident_row,
+        is_full_gpu_residency, is_gpu_resident_row,
         lease_context_matches, local_model_context_policy_error,
         meets_gpu_reserve, ollama_model_name_matches, preload_capacity_satisfied,
         postload_reserve_satisfied, profile_matches, residency_probe,
@@ -1925,15 +1912,13 @@ mod model_name_tests {
     }
 
     #[test]
-    fn cpu_only_embedding_model_is_rejected_from_gpu_admission() {
-        assert!(is_cpu_only_embedding_model("nomic-embed-text"));
-        assert!(is_cpu_only_embedding_model("nomic-embed-text:latest"));
-        assert!(!is_cpu_only_embedding_model("qwen3.5:9b-q4_K_M"));
+    fn embedding_admission_requires_a_real_host_endpoint() {
         let error = preflight_model(
             "http://127.0.0.1:9", "nomic-embed-text", 2048, 1, "0.40.19", true,
             false, "embed", MODEL_POSTLOAD_RESERVE_BYTES,
         ).unwrap_err();
-        assert!(error.contains("CPU-only"));
+        assert!(!error.contains("CPU-only"));
+        assert!(lease_context_matches("embed", 0, 2048));
     }
 
     #[test]

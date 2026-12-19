@@ -5692,6 +5692,7 @@ def _start_process(command: list[str], cwd: Path, *, chat_model: str | None = No
     child_environment["ARIADNE_VAULT_THINK_LEVEL"] = str(VAULT_RUNTIME["think_level"])
     if vault_session_id:
         child_environment["ARIADNE_VAULT_SESSION_ID"] = vault_session_id
+        child_environment["ARIADNE_VAULT_HOST_STAGED_EMBED"] = "1"
     if vault_job_id:
         child_environment["ARIADNE_VAULT_JOB_ID"] = vault_job_id
     if context_tokens is not None:
@@ -5833,13 +5834,9 @@ def _release_vault_ingestion_gpu(job: dict[str, object]) -> dict[str, object] | 
             "unloaded": False, "detail": detail}
 
 
-def _is_cpu_only_embedding_model(model: str) -> bool:
-    return normalize_ollama_model_id(str(model or "")).casefold() == "nomic-embed-text"
-
-
 def _change_vault_model_stage(session_id: str, job_id: str, stage: str) -> dict[str, object]:
-    """Transfer the live Vault lease at the extraction/embedding boundary."""
-    if stage not in {"ingestion", "embedding"}:
+    """Transfer the exclusive Host lease without restoring a previous model."""
+    if stage not in {"release", "embedding"}:
         raise ValueError("Unknown Knowledge Vault model stage.")
     with HOME_MODEL_LIFECYCLE_LOCK:
         with SESSION_LOCK:
@@ -5852,115 +5849,65 @@ def _change_vault_model_stage(session_id: str, job_id: str, stage: str) -> dict[
             process = job.get("process")
             if not isinstance(process, subprocess.Popen) or process.poll() is not None:
                 raise RuntimeError("The Inbox ingest ended before the model stage could change.")
-            if session.get("gpu_model_stage") == stage:
-                return {"ok": True, "stage": stage, "model": session.get("gpu_active_model"), "detail": "Model stage is already active."}
-            target_model = (str(VAULT_RUNTIME["embedding_model"]) if stage == "embedding"
-                            else str(session.get("ingestion_model") or VAULT_INGESTION_MODEL))
-            target_context = (int(VAULT_RUNTIME["embedding_context_tokens"]) if stage == "embedding"
-                              else int(session.get("ingestion_context_tokens") or VAULT_INGESTION_CONTEXT_TOKENS))
-            old_model = str(session.get("gpu_active_model") or session.get("ingestion_model") or VAULT_INGESTION_MODEL)
-            old_context = int(session.get("gpu_active_context_tokens") or VAULT_INGESTION_CONTEXT_TOKENS)
-            gpu_lease_id = str(session.get("host_gpu_lease_id") or "")
-            old_model_lease_id = str(session.get("host_model_lease_id") or "")
-            activity = job.get("gpu_activity")
-            if not gpu_lease_id or not old_model_lease_id or activity is None:
-                raise RuntimeError("Vault model-stage ownership is incomplete; refusing an unsafe GPU handoff.")
-            if stage == "embedding" and _is_cpu_only_embedding_model(target_model):
-                session["gpu_model_stage"] = "embedding"
-                return {
-                    "ok": True,
-                    "stage": "embedding",
-                    "model": target_model,
-                    "cpu_only": True,
-                    "detail": f"{target_model} runs CPU-only; {old_model} remains resident on GPU.",
-                }
-            if stage == "ingestion" and old_model == target_model:
-                session["gpu_model_stage"] = "ingestion"
-                return {
-                    "ok": True,
-                    "stage": "ingestion",
-                    "model": target_model,
-                    "detail": f"{target_model} remained resident during CPU embedding.",
-                }
-        # Stop old-model admissions before changing the exclusive Host lease.
-        with SESSION_LOCK:
-            session["host_model_lease_id"] = None
-        new_model_lease_id = ""
-        try:
-            host_release_model_lease(old_model_lease_id, OLLAMA_URL)
-            activity.__exit__(None, None, None)
-            job["gpu_activity"] = None
-            with MODEL_ACTIVITY_LOCK:
-                remaining = MODEL_IN_FLIGHT.get(old_model, 1) - 1
-                if remaining > 0:
-                    MODEL_IN_FLIGHT[old_model] = remaining
-                else:
-                    MODEL_IN_FLIGHT.pop(old_model, None)
-                MODEL_LAST_USED[old_model] = time.monotonic()
-            host_update_vault_gpu_lease_model(gpu_lease_id, target_model, OLLAMA_URL)
-            released = release_idle_ollama_models(force=True)
-            if not released.get("available"):
-                raise RuntimeError(f"Rust Host could not unload the prior Vault model: {released.get('detail')}")
-            new_model_lease_id = host_acquire_model_lease(
-                target_model, OLLAMA_URL, context_length=target_context,
-                allow_calibration=True, restore_previous_models_on_failure=False,
-                inference_kind="embed" if stage == "embedding" else "generate",
-            )
-            new_activity = model_activity(target_model, context_length=target_context,
-                                          inference_kind="embed" if stage == "embedding" else "generate")
-            new_activity.__enter__()
+            current = session.get("gpu_model_stage")
+            if current == stage or (stage == "release" and current == "embedding"):
+                return {"ok": True, "stage": current, "model": session.get("gpu_active_model")}
+            gpu_lease = str(session.get("host_gpu_lease_id") or "")
+            old_model = str(session.get("gpu_active_model") or "")
+            old_lease = str(session.get("host_model_lease_id") or "")
+            if not gpu_lease:
+                raise RuntimeError("Vault GPU ownership is missing.")
+        target = str(VAULT_RUNTIME["embedding_model"])
+        if stage == "release":
+            if current != "ingestion" or not old_lease:
+                raise RuntimeError("Vault extraction ownership is incomplete.")
+            # Release extraction ownership before reserving the next model.
             with SESSION_LOCK:
-                session["host_model_lease_id"] = new_model_lease_id
-                session["gpu_active_model"] = target_model
-                session["gpu_active_context_tokens"] = target_context
-                session["gpu_model_stage"] = stage
-                session["ingestion_model_protected"] = True
-                job["gpu_activity"] = new_activity
-                job["gpu_model"] = target_model
-                job["gpu_state"] = {"state": "resident", "model": target_model,
-                                    "detail": f"{target_model} loaded and protected for the {stage} stage."}
-            with MODEL_ACTIVITY_LOCK:
-                MODEL_IN_FLIGHT[target_model] = MODEL_IN_FLIGHT.get(target_model, 0) + 1
-                MODEL_LAST_USED[target_model] = time.monotonic()
-            return {"ok": True, "stage": stage, "model": target_model,
-                    "detail": f"Rust Host loaded and verified {target_model} for the {stage} stage."}
-        except Exception as exc:
-            # Restore the prior model and exclusive lease so a failed embedding
-            # preflight cannot strand the page in a half-switched state.
-            try:
-                if job.get("gpu_activity") is not None:
-                    job["gpu_activity"].__exit__(None, None, None)
+                activity = job.get("gpu_activity")
+                if activity is not None:
+                    activity.__exit__(None, None, None)
                     job["gpu_activity"] = None
-                current_lease = str(session.get("host_model_lease_id") or new_model_lease_id or "")
-                if current_lease:
-                    host_release_model_lease(current_lease, OLLAMA_URL)
-                host_update_vault_gpu_lease_model(gpu_lease_id, old_model, OLLAMA_URL)
-                release_idle_ollama_models(force=True)
-                restored_lease_id = host_acquire_model_lease(
-                    old_model, OLLAMA_URL, context_length=old_context,
-                    allow_calibration=True, restore_previous_models_on_failure=False,
-                    inference_kind="embed" if old_model == str(VAULT_RUNTIME["embedding_model"]) else "generate",
-                )
-                restored_activity = model_activity(
-                    old_model, context_length=old_context,
-                    inference_kind="embed" if old_model == str(VAULT_RUNTIME["embedding_model"]) else "generate",
-                )
-                restored_activity.__enter__()
-                with SESSION_LOCK:
-                    session["host_model_lease_id"] = restored_lease_id
-                    session["gpu_active_model"] = old_model
-                    session["gpu_active_context_tokens"] = old_context
-                    session["gpu_model_stage"] = "ingestion" if old_model == session.get("ingestion_model") else "embedding"
-                    job["gpu_activity"] = restored_activity
-                    job["gpu_model"] = old_model
-                    job["gpu_state"] = {"state": "resident", "model": old_model,
-                                        "detail": f"{old_model} restored after a failed model-stage handoff."}
+            host_release_model_lease(old_lease, OLLAMA_URL)
+            with SESSION_LOCK:
+                session["host_model_lease_id"] = None
+            if session.pop("ingestion_model_protected", False):
                 with MODEL_ACTIVITY_LOCK:
-                    MODEL_IN_FLIGHT[old_model] = MODEL_IN_FLIGHT.get(old_model, 0) + 1
+                    remaining = MODEL_IN_FLIGHT.get(old_model, 1) - 1
+                    if remaining > 0:
+                        MODEL_IN_FLIGHT[old_model] = remaining
+                    else:
+                        MODEL_IN_FLIGHT.pop(old_model, None)
                     MODEL_LAST_USED[old_model] = time.monotonic()
-            except Exception as rollback_error:
-                raise RuntimeError(f"Vault model handoff failed: {exc}; restoring {old_model} also failed: {rollback_error}") from exc
-            raise RuntimeError(f"Vault model handoff failed and {old_model} was restored: {exc}") from exc
+            host_update_vault_gpu_lease_model(gpu_lease, target, OLLAMA_URL)
+            release = host_unload_model(old_model, OLLAMA_URL)
+            with SESSION_LOCK:
+                session.update(gpu_model_stage="released", gpu_active_model=None)
+                job["gpu_state"] = {"state": "released", "model": old_model, "verified": True,
+                                    "detail": str(release.get("detail") or "Extraction model released.")}
+                job["released_models"] = [old_model]
+            return {"ok": True, "stage": "released", "model": old_model,
+                    "detail": "Extraction model released and verified by Rust Host."}
+        if current != "released":
+            raise RuntimeError("Release the extraction model before embedding.")
+        context = int(VAULT_RUNTIME["embedding_context_tokens"])
+        lease = host_acquire_model_lease(target, OLLAMA_URL, context_length=context,
+                                         allow_calibration=True, restore_previous_models_on_failure=False,
+                                         inference_kind="embed")
+        try:
+            activity = model_activity(target, context_length=context, inference_kind="embed")
+            activity.__enter__()
+        except Exception:
+            host_release_model_lease(lease, OLLAMA_URL)
+            host_unload_model(target, OLLAMA_URL)
+            raise
+        with SESSION_LOCK:
+            session.update(host_model_lease_id=lease, gpu_active_model=target,
+                           gpu_active_context_tokens=context, gpu_model_stage="embedding")
+            job.update(gpu_activity=activity, gpu_model=target,
+                       gpu_state={"state": "resident", "model": target,
+                                  "detail": "Rust Host verified GPU embedding residency."})
+        return {"ok": True, "stage": "embedding", "model": target,
+                "detail": "Rust Host admitted the embedding model."}
 
 
 def _release_vault_workspace_leases(session_id: object) -> None:
@@ -6046,10 +5993,31 @@ def _watch_action(job_id: str, process: subprocess.Popen) -> None:
             if JOBS.get(job_id) is job:
                 job["gpu_state"] = gpu_release
     if job.get("action") in {"ingest", "full_rebuild"}:
+        model_to_release = str(job.get("gpu_model") or "")
         try:
             _release_vault_workspace_leases(job.get("session_id"))
+            if model_to_release:
+                release = host_unload_model(model_to_release, OLLAMA_URL)
+                job["resource_release"] = {"verified": True, "model": model_to_release,
+                                           "models": list(dict.fromkeys([*job.get("released_models", []), model_to_release])),
+                                           "detail": str(release.get("detail") or "Model released.")}
+                if return_code == 0 and job.get("action") == "ingest":
+                    try:
+                        run_dir = Path(str(_vault_control_status(job).get("run_dir") or "")).resolve()
+                        base = (VAULT_ROOT / "00_System/Data/vault-v2/daily").resolve()
+                        if run_dir.parent == base and (run_dir / "completion-report.json").is_file():
+                            receipt = {**job["resource_release"], "verified_at": datetime.now(timezone.utc).isoformat()}
+                            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
+                                                             suffix=".tmp", delete=False) as stream:
+                                json.dump(receipt, stream)
+                                temporary = Path(stream.name)
+                            os.replace(temporary, run_dir / "resource-release.json")
+                    except OSError as exc:
+                        job["release_receipt_notice"] = f"Could not save the resource release receipt: {exc}"
         except Exception as exc:
             job["residency_notice"] = f"Rust Host lease release needs attention: {exc}"
+            job["resource_release"] = {"verified": False, "model": model_to_release,
+                                       "detail": str(exc)}
     with SESSION_LOCK:
         if JOBS.get(job_id) is job and job.get("state") == "releasing":
             job["state"] = terminal_state
@@ -6242,7 +6210,12 @@ def _vault_completion_result(run_dir: object) -> dict | None:
                   for item in completed.values() if item["outcome"]["status"] == "manual_review"]
         queued = sorted(p.name for p in (VAULT_ROOT / "Inbox").glob("*.md")
                         if p.name.casefold() != "readme.md")
-        return {**report, "manual_review_items": review, "currently_queued": queued}
+        try:
+            receipt = json.loads((run / "resource-release.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            receipt = None
+        return {**report, "manual_review_items": review, "currently_queued": queued,
+                "resource_release": receipt if isinstance(receipt, dict) else None}
     except (OSError, ValueError, TypeError, KeyError):
         return None
 
