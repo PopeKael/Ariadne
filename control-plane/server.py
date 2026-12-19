@@ -632,10 +632,8 @@ MODEL_RESIDENCY_TRACE_LOCK = threading.Lock()
 MODEL_RESIDENCY_TRACE_INTERVAL_SECONDS = max(
     0.5, float(os.environ.get("ARIADNE_MODEL_RESIDENCY_TRACE_INTERVAL", "1"))
 )
-HOME_MODEL_PRELOAD_LOCK = threading.Lock()
 HOME_MODEL_LIFECYCLE_LOCK = threading.RLock()
-HOME_MODEL_PRELOAD_THREAD: threading.Thread | None = None
-HOME_MODEL_PRELOAD_STATUS: dict[str, object] = {"state": "unknown", "model": HOME_CHAT_MODEL, "detail": "Home model residency has not been checked."}
+HOME_MODEL_PRELOAD_STATUS: dict[str, object] = {"state": "on_demand", "model": HOME_CHAT_MODEL, "detail": "Model admission occurs when inference is requested."}
 OLLAMA_RUNTIME_IDENTITY: dict[str, object] | None = None
 OLLAMA_RECOVERY_LOCK = threading.Lock()
 OLLAMA_RECOVERY_LAST_ATTEMPT: float | None = None
@@ -2320,18 +2318,8 @@ def ollama_status() -> dict[str, object]:
             "loaded_details": catalog.get("loaded_details", []),
             "loaded_vram_gb": round(float(catalog.get("loaded_vram_bytes") or 0) / 1024**3, 1),
         }
-    if HOME_CHAT_MODEL not in loaded_names:
-        return {
-            "available": False,
-            "state": "degraded",
-            "detail": f"Ariadne's core model {HOME_CHAT_MODEL} is installed but not resident in memory.",
-            "models": len(models),
-            "loaded": loaded_names,
-            "loaded_details": catalog.get("loaded_details", []),
-            "loaded_vram_gb": round(float(catalog.get("loaded_vram_bytes") or 0) / 1024**3, 1),
-        }
     detail = f"{len(models)} local model{'s' if len(models) != 1 else ''} available"
-    if loaded_names:
+    if HOME_CHAT_MODEL in loaded_names:
         detail = f"{HOME_CHAT_MODEL} loaded and verified resident"
     return {
         "available": True,
@@ -2374,136 +2362,38 @@ def monitor_ollama_models() -> dict[str, object]:
 
 
 def _monitor_ollama_models_locked() -> dict[str, object]:
-    """Release idle resident models without deleting their installed files."""
-    global OLLAMA_RECOVERY_LAST_ATTEMPT, HOME_MODEL_PRELOAD_STATUS, OLLAMA_RUNTIME_IDENTITY
+    """Check service readiness and ask Rust Host to release eligible idle models."""
     if SHUTDOWN_REQUESTED:
-        return {"state": "stopping", "unloaded": [], "detail": "Model recovery is disabled during Ariadne shutdown."}
+        return {"state": "stopping", "unloaded": []}
     with GPU_ARBITRATION_LOCK:
         if GPU_OWNER == "VAULT" or GPU_VAULT_RESERVATION is not None:
-            return {
-                "state": "deferred", "unloaded": [],
-                "detail": "The Knowledge Vault owns the GPU; residency monitoring is deferred.",
-            }
+            return {"state": "deferred", "unloaded": [], "detail": "Vault owns the GPU."}
     try:
         if ollama_update_in_progress():
-            return {"state": "deferred", "unloaded": [], "detail": "Ollama is updating; Ariadne will recheck when installation finishes."}
-    except RuntimeError as exc:
-        return {"state": "deferred", "unloaded": [], "detail": str(exc)}
-    runtime_changed, runtime_details = observe_ollama_runtime_identity(reason="lifecycle_monitor")
-    catalog = ollama_catalog()
-    core_loaded = bool(
-        catalog.get("available")
-        and HOME_CHAT_MODEL in {str(name) for name in catalog.get("loaded", [])}
-    )
-    chat_ready, chat_detail = (
-        ollama_chat_endpoint_status()
-        if catalog.get("available")
-        else (False, str(catalog.get("detail") or "Ollama is unavailable."))
-    )
-    if not core_loaded or not chat_ready or runtime_changed:
-        now = time.monotonic()
-        if (
-            not runtime_changed
-            and OLLAMA_RECOVERY_LAST_ATTEMPT is not None
-            and now - OLLAMA_RECOVERY_LAST_ATTEMPT < OLLAMA_RECOVERY_BACKOFF_SECONDS
-        ):
-            return {"state": "degraded", "unloaded": [], "detail": str(HOME_MODEL_PRELOAD_STATUS.get("detail") or chat_detail)}
-        if not OLLAMA_RECOVERY_LOCK.acquire(blocking=False):
-            return {"state": "recovering", "unloaded": [], "detail": "Ariadne Ollama recovery is already in progress."}
-        recovery_reason = "runtime_identity_changed" if runtime_changed else "runtime_readiness_check"
-        try:
-            OLLAMA_RECOVERY_LAST_ATTEMPT = time.monotonic()
-            STARTUP_TRACE.mark("ollama_recovery_start", "started", reason=recovery_reason)
-            record_model_residency_event(
-                "ollama_runtime_recovery_started", model=HOME_CHAT_MODEL, reason=recovery_reason,
-                detail={"catalog_available": bool(catalog.get("available")), "core_loaded": core_loaded,
-                        "chat_endpoint_ready": chat_ready, "runtime": runtime_details},
-            )
-            if runtime_changed or not catalog.get("available") or not chat_ready or HOME_CHAT_MODEL not in {
-                str(item.get("name") or "")
-                for item in catalog.get("models", [])
-                if isinstance(item, dict)
-            }:
-                startup = start_owned_ollama(
-                    OLLAMA_URL,
-                    tuple(dict.fromkeys((HOME_CHAT_MODEL, PLANNER_MODEL))),
-                )
-                record_model_residency_event(
-                    "ollama_runtime_reclaimed", model=HOME_CHAT_MODEL, reason=recovery_reason,
-                    detail={"pid": startup.get("pid"), "state": startup.get("state")},
-                )
-            with SESSION_LOCK:
-                home_session_active = any(
-                    session.get("surface") == "home" for session in SESSIONS.values()
-                )
-            if not core_loaded and not home_session_active:
-                verified = ollama_status()
-                if not verified.get("available") or verified.get("state") != "online":
-                    raise RuntimeError(str(verified.get("detail") or "Ariadne runtime readiness verification failed."))
-                OLLAMA_RUNTIME_IDENTITY = runtime_identity(OLLAMA_URL)
-                HOME_MODEL_PRELOAD_STATUS = {
-                    "state": "inactive", "model": HOME_CHAT_MODEL,
-                    "detail": "Home model remains unloaded because no Home page session is active.",
-                }
-                record_model_residency_event(
-                    "ollama_runtime_recovery_finished", model=HOME_CHAT_MODEL, reason=recovery_reason,
-                    detail={"state": "inactive", "runtime": OLLAMA_RUNTIME_IDENTITY,
-                            "detail": "No active Home page session."},
-                )
-                return {"state": "inactive", "unloaded": [],
-                        "detail": "Home model remains unloaded because no Home page session is active."}
-            if not core_loaded or HOME_CHAT_MODEL not in {
-                str(name) for name in ollama_catalog().get("loaded", [])
-            }:
-                with ai_gpu_admission():
-                    with tracked_model_activity(HOME_CHAT_MODEL):
-                        loaded = preload_ollama_model(
-                            HOME_CHAT_MODEL,
-                            options={"num_ctx": HOME_CONTEXT_TOKENS},
-                            reason=recovery_reason, allow_calibration=True,
-                        )
-                if not loaded.get("ok"):
-                    raise RuntimeError(str(loaded.get("detail") or "Core model preload failed."))
-            verified = ollama_status()
-            if not verified.get("available") or verified.get("state") != "online":
-                raise RuntimeError(str(verified.get("detail") or "Ariadne runtime readiness verification failed."))
-            HOME_MODEL_PRELOAD_STATUS = {
-                "state": "resident", "model": HOME_CHAT_MODEL,
-                "detail": f"{HOME_CHAT_MODEL} is resident; Ollama chat API is verified.",
-            }
-            OLLAMA_RUNTIME_IDENTITY = runtime_identity(OLLAMA_URL)
-            STARTUP_TRACE.mark("ollama_recovery_end", "ready", model=HOME_CHAT_MODEL,
-                               runtime=OLLAMA_RUNTIME_IDENTITY)
-            record_model_residency_event(
-                "ollama_runtime_recovery_finished", model=HOME_CHAT_MODEL, reason=recovery_reason,
-                detail={"state": "resident", "runtime": OLLAMA_RUNTIME_IDENTITY},
-            )
-            catalog = ollama_catalog()
-        except Exception as exc:
-            HOME_MODEL_PRELOAD_STATUS = {"state": "error", "model": HOME_CHAT_MODEL, "detail": str(exc)}
-            STARTUP_TRACE.mark("ollama_recovery_end", "error", model=HOME_CHAT_MODEL, error_type=type(exc).__name__)
-            record_model_residency_event(
-                "ollama_runtime_recovery_failed", model=HOME_CHAT_MODEL, reason=recovery_reason,
-                detail={"error_type": type(exc).__name__},
-            )
-            return {"state": "degraded", "unloaded": [], "detail": str(exc)}
-        finally:
-            OLLAMA_RECOVERY_LOCK.release()
-    with MODEL_ACTIVITY_LOCK:
-        now = time.monotonic()
-        for item in catalog.get("loaded_details", []):
-            if isinstance(item, dict) and item.get("name"):
-                MODEL_LAST_USED.setdefault(str(item["name"]), now)
-    release = release_idle_ollama_models()
-    if not release.get("available"):
-        return {"state": "custodian_unavailable", "unloaded": [],
-                "detail": f"Rust host could not complete model residency review: {release.get('detail', 'no detail')}"}
-    unloaded = release["unloaded"]
-    return {
-        "state": "released" if unloaded else "nominal",
-        "unloaded": unloaded,
-        "detail": str(release.get("detail") or (f"Released {len(unloaded)} idle model(s)." if unloaded else "No idle models required release.")),
-    }
+            return {"state": "deferred", "unloaded": [], "detail": "Ollama is updating."}
+        changed, _ = observe_ollama_runtime_identity(reason="lifecycle_monitor")
+        status = ollama_status()
+        if changed or not status.get("available"):
+            now = time.monotonic()
+            global OLLAMA_RECOVERY_LAST_ATTEMPT
+            if (not changed and OLLAMA_RECOVERY_LAST_ATTEMPT is not None
+                    and now - OLLAMA_RECOVERY_LAST_ATTEMPT < OLLAMA_RECOVERY_BACKOFF_SECONDS):
+                return {"state": "degraded", "unloaded": [], "detail": status.get("detail")}
+            if not OLLAMA_RECOVERY_LOCK.acquire(blocking=False):
+                return {"state": "recovering", "unloaded": []}
+            try:
+                OLLAMA_RECOVERY_LAST_ATTEMPT = now
+                start_owned_ollama(OLLAMA_URL, tuple(dict.fromkeys((HOME_CHAT_MODEL, PLANNER_MODEL))))
+                status = ollama_status()
+                if not status.get("available"):
+                    raise RuntimeError(str(status.get("detail") or "Ollama is unavailable."))
+            finally:
+                OLLAMA_RECOVERY_LOCK.release()
+        release = release_idle_ollama_models()
+        return {"state": "released" if release.get("unloaded") else "nominal",
+                "unloaded": release.get("unloaded", []), "detail": release.get("detail")}
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        return {"state": "degraded", "unloaded": [], "detail": str(exc)}
 
 
 def model_memory_snapshot(gpu: dict[str, object] | None = None) -> dict[str, object]:
@@ -2514,12 +2404,12 @@ def model_memory_snapshot(gpu: dict[str, object] | None = None) -> dict[str, obj
     loaded = catalog.get("loaded_details", [])
     core_resident = HOME_CHAT_MODEL in {str(item.get("name") or "") for item in loaded if isinstance(item, dict)}
     return {
-        "state": "pressure" if gpu.get("state") == "critical" else "online" if core_resident else "degraded",
-        "available": core_resident,
+        "state": "pressure" if gpu.get("state") == "critical" else "online",
+        "available": True,
         "loaded": loaded,
         "loaded_vram_gb": round(float(catalog.get("loaded_vram_bytes") or 0) / 1024**3, 1),
         "gpu_free_gb": gpu.get("free_gb"),
-        "detail": "Core model is resident; idle secondary models remain governed." if core_resident else f"Ariadne core model {HOME_CHAT_MODEL} is not resident.",
+        "detail": "Selected model is resident." if core_resident else "Model residency is managed on demand by Rust Host.",
     }
 
 
@@ -2557,58 +2447,6 @@ def preload_ollama_model(model: str | None = None, *, options: dict[str, object]
         record_model_residency_event("model_load_failed", model=selected_model, reason=reason,
                                      detail={"error_type": type(exc).__name__})
         return {"ok": False, "model": selected_model, "detail": f"Model preload failed: {exc}"}
-
-
-def _preload_home_chat_model_worker(model: str) -> None:
-    global HOME_MODEL_PRELOAD_THREAD, HOME_MODEL_PRELOAD_STATUS
-    STARTUP_TRACE.mark("model_preload_start", "started", model=model)
-    record_model_residency_event("home_model_preload_started", model=model, reason="home_session_start")
-    try:
-        with ai_gpu_admission():
-            with tracked_model_activity(model):
-                result = preload_ollama_model(model, options={"num_ctx": HOME_CONTEXT_TOKENS},
-                                              reason="home_session_preload", allow_calibration=True)
-            if not result.get("ok"):
-                raise RuntimeError(str(result.get("detail") or "Home model preload failed."))
-            HOME_MODEL_PRELOAD_STATUS = {
-                "state": "resident", "model": model,
-                "detail": str(result.get("detail") or f"Rust Host verified {model} residency."),
-            }
-    except (OSError, RuntimeError, ValueError, TypeError, urllib.error.URLError, json.JSONDecodeError) as exc:
-        HOME_MODEL_PRELOAD_STATUS = {"state": "error", "model": model, "detail": str(exc)}
-    finally:
-        STARTUP_TRACE.mark("model_preload_end", "ready" if HOME_MODEL_PRELOAD_STATUS.get("state") == "resident" else "degraded", model=model, state=HOME_MODEL_PRELOAD_STATUS.get("state"))
-        record_model_residency_event(
-            "home_model_preload_finished", model=model, reason="home_session_start",
-            detail={"state": HOME_MODEL_PRELOAD_STATUS.get("state")},
-        )
-        with HOME_MODEL_PRELOAD_LOCK:
-            HOME_MODEL_PRELOAD_THREAD = None
-
-
-def start_home_chat_model_preload() -> dict[str, object]:
-    """Schedule the selected Home model without delaying page startup."""
-    global HOME_MODEL_PRELOAD_THREAD, HOME_MODEL_PRELOAD_STATUS
-    if SHUTDOWN_REQUESTED:
-        return {"ok": False, "state": "stopping", "detail": "Home model preload is disabled during Ariadne shutdown."}
-    model = str(HOME_CHAT_MODEL or "").strip()
-    if not model:
-        STARTUP_TRACE.mark("model_preload_end", "degraded", reason="no_model_configured")
-        return {"ok": False, "state": "skipped", "detail": "No Home chat model is configured."}
-    with HOME_MODEL_PRELOAD_LOCK:
-        if HOME_MODEL_PRELOAD_THREAD is not None and HOME_MODEL_PRELOAD_THREAD.is_alive():
-            return {"ok": True, "model": model, "state": "loading", "detail": "Home model preload is already in progress."}
-        HOME_MODEL_PRELOAD_STATUS = {"state": "loading", "model": model, "detail": f"Verifying {model} residency."}
-        record_model_residency_event("home_model_preload_scheduled", model=model, reason="home_session_start")
-        thread = threading.Thread(
-            target=_preload_home_chat_model_worker,
-            args=(model,),
-            name="ariadne-home-model-preload",
-            daemon=True,
-        )
-        HOME_MODEL_PRELOAD_THREAD = thread
-        thread.start()
-    return {"ok": True, "model": model, "state": "scheduled", "detail": "Home model preload scheduled."}
 
 
 def model_control_payload() -> dict[str, object]:
@@ -3083,39 +2921,6 @@ def _suspend_idle_home_session_leases() -> list[dict[str, object]]:
     return suspended
 
 
-def _restore_idle_home_session_leases(suspended: list[dict[str, object]], *,
-                                      model: str | None = None,
-                                      context_length: int | None = None) -> None:
-    """Reattach still-live Home sessions to Rust Host after a model transition."""
-    if not suspended:
-        return
-    target_model = model or HOME_CHAT_MODEL
-    target_context = int(context_length or HOME_CONTEXT_TOKENS)
-    for item in suspended:
-        sid = str(item.get("session_id") or "")
-        with SESSION_LOCK:
-            session = SESSIONS.get(sid)
-            if not session or session.get("surface", "home") != "home" or session.get("host_model_lease_id"):
-                continue
-        try:
-            lease_id = host_acquire_model_lease(
-                target_model, OLLAMA_URL, context_length=target_context, allow_calibration=True,
-            )
-        except Exception as exc:
-            print(f"[model-switch] Rust-host Home session lease restore failed: {exc}", flush=True)
-            continue
-        with SESSION_LOCK:
-            session = SESSIONS.get(sid)
-            if session and session.get("surface", "home") == "home" and not session.get("host_model_lease_id"):
-                session["host_model_lease_id"] = lease_id
-                lease_id = ""
-        if lease_id:
-            try:
-                host_release_model_lease(lease_id, OLLAMA_URL)
-            except Exception:
-                pass
-
-
 @contextmanager
 def lab_model_transition(model):
     """Use Rust Host as the exclusive owner during a temporary mode switch."""
@@ -3148,8 +2953,6 @@ def lab_model_transition(model):
                 GPU_TRANSITION_DETAIL = f"{model} is ready." if outcome["success"] else "Model loading failed; the previous mode remains selected."
                 GPU_TRANSITION_OPERATION = None
                 GPU_TRANSITION_STARTED_AT = None
-        if suspended_home_leases and (not outcome["success"] or str(model) == HOME_CHAT_MODEL):
-            _restore_idle_home_session_leases(suspended_home_leases)
         MODEL_SWITCH_LOCK.release()
 
 
@@ -3313,130 +3116,47 @@ def _inference_configuration_for_model(model: str) -> dict[str, object]:
 
 
 def switch_active_model(model: object) -> tuple[dict[str, object], int]:
-    """Safely make an installed Ollama model Ariadne's global chat/planner model."""
-    global GPU_OWNER, GPU_TRANSITION_STATE, GPU_TRANSITION_DETAIL
-    global GPU_TRANSITION_OPERATION, GPU_TRANSITION_STARTED_AT
-
+    """Save the selected routes. Admission occurs when a workspace requests inference."""
     requested_label = str(model or "").strip() if isinstance(model, str) else ""
     if not requested_label:
         return {"ok": False, "message": "Choose an installed Ollama model."}, 400
-    requested = requested_label
-
     if not MODEL_SWITCH_LOCK.acquire(blocking=False):
         return {"ok": False, "message": "Ariadne is already switching models."}, 409
-
-    previous_owner = GPU_OWNER
-    previous_model = HOME_CHAT_MODEL
-    previous_inference = {
-        "providers": [provider.as_dict() for provider in INFERENCE_REGISTRY.providers],
-        "routes": dict(INFERENCE_REGISTRY.routes),
-    }
-    configuration_persisted = False
-    succeeded = False
-    host_transition_lease = ""
-    suspended_home_leases: list[dict[str, object]] = []
-    operation_id = uuid.uuid4().hex
     try:
         catalog = ollama_catalog()
         if not catalog.get("available"):
-            return {"ok": False, "message": "Ollama is unavailable; the active model was not changed."}, 503
-        installed = [str(item.get("name") or "") for item in catalog.get("models", [])
+            return {"ok": False, "message": "Ollama is unavailable."}, 503
+        installed = [str(item["name"]) for item in catalog.get("models", [])
                      if isinstance(item, dict) and item.get("name")]
-        model_index = _ollama_model_index(catalog.get("models", []))
+        index = _ollama_model_index(catalog.get("models", []))
         try:
-            requested = resolve_ollama_model_id(requested_label, installed, model_index)
+            requested = resolve_ollama_model_id(requested_label, installed, index)
         except ValueError:
-            return {"ok": False, "message": f"{requested_label} is not installed in the configured Ollama library."}, 400
-        selected_identity = next((item for item in model_index
-                                  if requested in item.get("installed_names", [])), None)
-        if not selected_identity or not selected_identity.get("can_chat"):
-            return {"ok": False, "message": f"{requested_label} is not a conversation model."}, 400
+            return {"ok": False, "message": f"{requested_label} is not installed."}, 400
+        identity = next((item for item in index if requested in item.get("installed_names", [])), None)
         capabilities = ollama_model_capabilities(requested)
-        if capabilities and "completion" not in capabilities:
-            return {"ok": False, "message": f"{requested} is not a conversation model; Ollama reports {', '.join(capabilities)} capability."}, 400
-        already_selected = requested == HOME_CHAT_MODEL and requested == PLANNER_MODEL
-        # A saved route can outlive its runner after idle release. In that
-        # case an explicit "Use this model" still needs normal Host admission.
-        if already_selected and requested in catalog.get("loaded", []):
-            return {**model_control_payload(), "ok": True, "message": f"{requested} is already Ariadne's active model."}, 200
+        if not identity or not identity.get("can_chat") or (capabilities and "completion" not in capabilities):
+            return {"ok": False, "message": f"{requested} is not a conversation model."}, 400
         with SESSION_LOCK:
-            busy_home = any(
-                session.get("surface", "home") == "home" and session.get("processing")
-                for session in SESSIONS.values()
-            )
-        if busy_home:
-            return {"ok": False, "message": "Finish the current Ariadne response before switching models."}, 409
-        suspended_home_leases = _suspend_idle_home_session_leases()
-
-        try:
-            host_transition_lease = host_acquire_gpu_lease("transition", OLLAMA_URL, model=requested)
-        except RuntimeError as exc:
-            return {"ok": False, "message": str(exc)}, 409
-        with GPU_ARBITRATION_LOCK:
-            GPU_OWNER = "TRANSITION"
-            GPU_TRANSITION_STATE = "SWITCHING_MODEL"
-            GPU_TRANSITION_DETAIL = f"Loading {requested} for Ariadne."
-            GPU_TRANSITION_OPERATION = operation_id
-            GPU_TRANSITION_STARTED_AT = time.monotonic()
-
-        preload = preload_ollama_model(requested, reason="selected_model_switch", allow_calibration=True)
-        if not preload.get("ok"):
-            if previous_model and previous_model != requested:
-                preload_ollama_model(previous_model, reason="selected_model_switch_rollback", allow_calibration=True)
-            return {"ok": False, "message": str(preload.get("detail") or "The selected model could not be loaded.")}, 503
-
-        if already_selected:
-            with MODEL_ACTIVITY_LOCK:
-                MODEL_LAST_USED[requested] = time.monotonic()
-            succeeded = True
-            return {**model_control_payload(), "ok": True, "message": f"Ariadne loaded {requested}."}, 200
-
+            if any(session.get("surface", "home") == "home" and session.get("processing")
+                   for session in SESSIONS.values()):
+                return {"ok": False, "message": "Finish the current Ariadne response before switching models."}, 409
+        previous = {"providers": [provider.as_dict() for provider in INFERENCE_REGISTRY.providers],
+                    "routes": dict(INFERENCE_REGISTRY.routes)}
         saved = save_configuration(inference=_inference_configuration_for_model(requested))
-        configuration_persisted = True
-        apply_runtime_configuration()
-        if HOME_CHAT_MODEL != requested or PLANNER_MODEL != requested:
-            raise RuntimeError("The persisted inference routes did not activate the requested model.")
-        with MODEL_ACTIVITY_LOCK:
-            MODEL_LAST_USED[requested] = time.monotonic()
-        succeeded = True
-        return {
-            **model_control_payload(),
-            "ok": True,
-            "message": f"Ariadne is now using {requested} for conversation and planning.",
-            "persistence": {
-                "verified": True,
-                "revision": configuration_snapshot().get("revision"),
-                "updated_at": saved.get("updated_at") if isinstance(saved, dict) else None,
-            },
-        }, 200
+        try:
+            apply_runtime_configuration()
+        except (OSError, RuntimeError, ValueError):
+            save_configuration(inference=previous)
+            raise
+        return {**model_control_payload(), "ok": True,
+                "message": f"{requested} selected for conversation and planning.",
+                "persistence": {"verified": HOME_CHAT_MODEL == requested and PLANNER_MODEL == requested,
+                                "revision": configuration_snapshot().get("revision"),
+                                "updated_at": saved.get("updated_at") if isinstance(saved, dict) else None}}, 200
     except (OSError, RuntimeError, ValueError) as exc:
-        rollback_detail = ""
-        if configuration_persisted:
-            try:
-                save_configuration(inference=previous_inference)
-                apply_runtime_configuration()
-                rollback_detail = " The previous inference routes were restored."
-            except (OSError, RuntimeError, ValueError) as rollback_error:
-                rollback_detail = f" Configuration rollback also needs attention: {rollback_error}"
-        return {"ok": False, "message": f"The model switch was not completed: {exc}.{rollback_detail}"}, 500
+        return {"ok": False, "message": str(exc)}, 500
     finally:
-        if host_transition_lease:
-            try:
-                host_release_gpu_lease(host_transition_lease, OLLAMA_URL)
-            except Exception as exc:
-                print(f"[model-switch] Rust-host transition lease release failed: {exc}", flush=True)
-        with GPU_ARBITRATION_LOCK:
-            if GPU_TRANSITION_OPERATION == operation_id:
-                GPU_OWNER = "AI" if succeeded else previous_owner
-                GPU_TRANSITION_STATE = "IDLE"
-                GPU_TRANSITION_DETAIL = (
-                    f"{requested} is active for Ariadne."
-                    if succeeded else "GPU is available; the previous Ariadne model remains selected."
-                )
-                GPU_TRANSITION_OPERATION = None
-                GPU_TRANSITION_STARTED_AT = None
-        if suspended_home_leases:
-            _restore_idle_home_session_leases(suspended_home_leases)
         MODEL_SWITCH_LOCK.release()
 
 
@@ -5292,6 +5012,12 @@ def suspend_home_session_model_leases(operation_id: str) -> list[dict[str, objec
 
 
 def restore_home_session_model_leases(operation_id: str | None = None) -> int:
+    """Leave idle sessions unpinned. Their next request obtains a Host lease."""
+    ARIADNE_DELEGATION.pop("suspended_home_sessions", None)
+    return 0
+
+
+def restore_home_session_model_leases(operation_id: str | None = None) -> int:
     """Reattach still-live Home sessions to Rust Host after external GPU work."""
     suspended = list(ARIADNE_DELEGATION.get("suspended_home_sessions") or [])
     restored = 0
@@ -5539,8 +5265,6 @@ def report_dungeon_handoff(body: dict[str, object]) -> dict[str, object]:
         ARIADNE_DELEGATION.update(state="ARIADNE_ACTIVE", operation_id=None, detail="Ariadne is active.")
         log_dungeon_handoff("recovered", status="ready", operation_id=operation_id,
                             terminal_state=state)
-        if HOME_CHAT_MODEL in ARIADNE_DELEGATION.get("models", []) and not restored_sessions:
-            start_home_chat_model_preload()
         return {"ok": True, "state": "ARIADNE_ACTIVE"}
     except Exception as exc:
         with GPU_ARBITRATION_LOCK:
@@ -5877,10 +5601,10 @@ def _close_session_locked(session_id: str) -> bool:
                     GPU_VAULT_RESERVATION = None
                     if GPU_OWNER == "VAULT":
                         GPU_OWNER = "AI" if GPU_AI_ADMISSIONS else "NONE"
+    # Host protects active inference and GPU workloads during this release.
+    release_idle_ollama_models(force=True)
     if last_session:
         shutdown_idle_workloads()
-    if session.get("surface") == "knowledge-vault":
-        start_home_chat_model_preload()
     return True
 
 
@@ -5935,20 +5659,6 @@ def _session_processing(session_id: str) -> bool:
     with SESSION_LOCK:
         session = SESSIONS.get(session_id)
         return bool(session and session.get("processing"))
-
-
-def _wait_for_home_model_preload(timeout_seconds: float = 300.0) -> dict[str, object]:
-    """Let an already-running Home preload finish before transferring the GPU."""
-    with HOME_MODEL_PRELOAD_LOCK:
-        thread = HOME_MODEL_PRELOAD_THREAD
-    if thread is None or not thread.is_alive():
-        return {"ok": True, "state": "idle"}
-    model = str(HOME_CHAT_MODEL or "the Home model")
-    thread.join(max(0.0, timeout_seconds))
-    if thread.is_alive():
-        return {"ok": False, "state": "busy",
-                "detail": f"Home model {model} is still loading. Knowledge Vault has not started; wait for Home loading to finish and retry."}
-    return {"ok": True, "state": "settled", "detail": f"Home model {model} preload finished; Knowledge Vault can now take the GPU."}
 
 
 def _start_vault_session_model_cooldown(session_id: object, model: str) -> bool:
@@ -10047,34 +9757,6 @@ def _suspend_home_leases_for_coding(active_chat_id: str) -> list[dict[str, objec
     return suspended
 
 
-def _restore_home_leases_after_coding(suspended: list[dict[str, object]]) -> None:
-    """Reattach active Home sessions to Rust Host after a coding run finishes."""
-    for item in suspended:
-        sid = str(item.get("session_id") or "")
-        with SESSION_LOCK:
-            session = SESSIONS.get(sid)
-            if not session or session.get("surface", "home") != "home" or session.get("host_model_lease_id"):
-                continue
-        try:
-            lease_id = host_acquire_model_lease(
-                str(item.get("model") or HOME_CHAT_MODEL), OLLAMA_URL,
-                context_length=int(item.get("context_length") or HOME_CONTEXT_TOKENS),
-                allow_calibration=True,
-            )
-        except Exception:
-            continue
-        with SESSION_LOCK:
-            session = SESSIONS.get(sid)
-            if session and session.get("surface", "home") == "home" and not session.get("host_model_lease_id"):
-                session["host_model_lease_id"] = lease_id
-                lease_id = ""
-        if lease_id:
-            try:
-                host_release_model_lease(lease_id, OLLAMA_URL)
-            except Exception:
-                pass
-
-
 def _resolve_coding_runtime_model(model_id: str) -> str:
     """Resolve a saved canonical or alias coding model name to its installed Ollama tag."""
     requested = str(model_id or "").strip()
@@ -10287,8 +9969,6 @@ def _home_coding_chat_payload(query: str, chat_id: str | None,
                     delete_context_model_profile(runtime_model, OLLAMA_URL)
             except Exception:
                 pass
-        if suspended_leases:
-            _restore_home_leases_after_coding(suspended_leases)
 
 
 def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all",
@@ -13173,22 +12853,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 chat, resumed = HOME_CHAT_STORE.get_or_create(
                     requested_chat_id, home_identity_kernel_metadata()
                 )
-                try:
-                    # Home is a foreground workload. Retain its warm model
-                    # through the same Rust Host lease used by Vault sessions.
-                    home_model_lease_id = host_acquire_model_lease(
-                        HOME_CHAT_MODEL, OLLAMA_URL,
-                        context_length=HOME_CONTEXT_TOKENS,
-                        allow_calibration=True,
-                    )
-                except (OSError, RuntimeError, ValueError, TypeError, urllib.error.URLError,
-                        json.JSONDecodeError) as exc:
-                    self.send_json({"ok": False, "message": f"Rust Host could not retain the Home model: {exc}"}, 503)
-                    return
-                HOME_MODEL_PRELOAD_STATUS = {
-                    "state": "resident", "model": HOME_CHAT_MODEL,
-                    "detail": f"Rust Host admitted {HOME_CHAT_MODEL} and attached its residency lease to this Home session.",
-                }
+                # Opening a page is passive. Inference obtains its own Host lease.
+                home_model_lease_id = None
                 session_id = uuid.uuid4().hex
                 IDLE_SHUTDOWN_DONE = False
                 with SESSION_LOCK:
@@ -13213,7 +12879,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
                     "title": chat.get("title"),
                     "messages": chat.get("messages", []),
                     "documents": list_documents(DOCUMENT_WORK_ROOT, chat["chat_id"]),
-                    "home_model": {"ok": True, "state": "resident", "detail": HOME_MODEL_PRELOAD_STATUS["detail"]},
+                    "home_model": {"ok": True, "state": "on_demand", "detail": "Model admission occurs when inference is requested."},
                     "heartbeat_seconds": 5,
                 })
                 return
@@ -14057,24 +13723,6 @@ def main() -> None:
         "Ariadne Ollama ownership: "
         f"{ollama_startup.get('state')} · {ollama_startup.get('detail')}"
     )
-    preload = start_home_chat_model_preload()
-    if not preload.get("ok"):
-        raise RuntimeError(str(preload.get("detail") or "Ariadne could not schedule its core model preload."))
-    # Model admission is owned by Rust Host and can be denied safely while
-    # another foreground workload occupies VRAM. Keep the local control plane
-    # available in that case so the user can see the measured reason and retry
-    # after resources change. Home inference itself still requires a Host lease.
-    preload_wait = _wait_for_home_model_preload(timeout_seconds=10.0)
-    if not preload_wait.get("ok") or HOME_MODEL_PRELOAD_STATUS.get("state") != "resident":
-        detail = (HOME_MODEL_PRELOAD_STATUS.get("detail") or preload_wait.get("detail")
-                  or "Home model residency is still being verified by Rust Host.")
-        HOME_MODEL_PRELOAD_STATUS = {
-            **HOME_MODEL_PRELOAD_STATUS,
-            "detail": str(detail),
-        }
-        STARTUP_TRACE.mark("home_model_unavailable", "degraded", model=HOME_CHAT_MODEL,
-                           state=HOME_MODEL_PRELOAD_STATUS.get("state"), detail=str(detail))
-        print(f"Ariadne Home inference is temporarily unavailable: {detail}", file=sys.stderr)
     runtime_catalog = ollama_catalog()
     if not runtime_catalog.get("available"):
         raise RuntimeError(str(runtime_catalog.get("detail") or "Ariadne Ollama catalogue failed its final startup check."))
@@ -14086,7 +13734,6 @@ def main() -> None:
         model_residency=HOME_MODEL_PRELOAD_STATUS.get("state"),
         meaning="Ollama API and catalogue verified; Home admission is reported separately",
     )
-    # Do not start optional background AI work until the core model is resident.
     STARTUP_TRACE.mark("background_jobs_start", "started")
     if not isolated_test_mode:
         STARTUP_TRACE.mark("background_news_start", "started")

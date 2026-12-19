@@ -133,8 +133,7 @@ class DungeonLifecycleTests(unittest.TestCase):
         server.GPU_OWNER = "TRANSITION"
         server.GPU_TRANSITION_STATE = "DUNGEON_STARTING"
         with patch.object(server, "host_resume_after_external_workload") as resume, \
-             patch.object(server, "set_profile") as profile, \
-             patch.object(server, "start_home_chat_model_preload") as preload:
+             patch.object(server, "set_profile") as profile:
             active = server.report_dungeon_handoff({"operation_id": "a" * 32, "state": "ACTIVE"})
             self.assertEqual(server.GPU_OWNER, "DUNGEON")
             self.assertEqual(server.GPU_TRANSITION_DETAIL, "Ariadne is currently running Dungeon.")
@@ -146,7 +145,6 @@ class DungeonLifecycleTests(unittest.TestCase):
         self.assertEqual(server.ARIADNE_DELEGATION["state"], "ARIADNE_ACTIVE")
         resume.assert_called_once()
         profile.assert_called_once_with("DEV")
-        preload.assert_not_called()
 
     def test_normal_ai_admission_is_rejected_with_dungeon_busy_detail(self):
         with patch.object(server, "host_gpu_lease", side_effect=RuntimeError("Rust host has an exclusive GPU workload lease; AI admission was denied.")):
@@ -206,7 +204,7 @@ class DungeonLifecycleTests(unittest.TestCase):
         server.GPU_OWNER = "DUNGEON"
         with patch.object(server, "host_resume_after_external_workload") as resume, \
              patch.object(server, "set_profile"), \
-             patch.object(server, "start_home_chat_model_preload") as preload:
+             patch.object(server, "host_acquire_model_lease") as preload:
             result = server.report_dungeon_handoff({"operation_id": "b" * 32, "state": "FAILED"})
             duplicate = server.report_dungeon_handoff({"operation_id": "b" * 32, "state": "CLOSED"})
 
@@ -214,7 +212,7 @@ class DungeonLifecycleTests(unittest.TestCase):
         self.assertFalse(duplicate["ok"])
         self.assertEqual(server.ARIADNE_DELEGATION["state"], "ARIADNE_ACTIVE")
         resume.assert_called_once()
-        preload.assert_called_once_with()
+        preload.assert_not_called()
 
     def test_standalone_dungeon_does_not_require_ariadne_protocol_or_changes(self):
         # Integration launches the existing binary from Ariadne; Dungeon's

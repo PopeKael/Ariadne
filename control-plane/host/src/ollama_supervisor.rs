@@ -340,7 +340,7 @@ impl OllamaSupervisor {
     }
 
     fn admit_model(&self, endpoint: String, model: String, context_length: u32, allow_calibration: bool,
-                   restore_previous_models_on_failure: bool, session_lease: bool, inference_kind: &str) -> RuntimeResponse {
+                   _restore_previous_models_on_failure: bool, session_lease: bool, inference_kind: &str) -> RuntimeResponse {
         if is_cpu_only_embedding_model(&model) || inference_kind == "embed" {
             return RuntimeResponse::error(format!(
                 "'{model}' runs CPU-only and does not take a Rust-host GPU inference lease."
@@ -377,7 +377,7 @@ impl OllamaSupervisor {
         };
         let postload_reserve = MODEL_POSTLOAD_RESERVE_BYTES;
         match preflight_model(&endpoint, &model, context_length, num_parallel, version.as_deref().unwrap_or(""), allow_calibration,
-                              restore_previous_models_on_failure, inference_kind, postload_reserve) {
+                              false, inference_kind, postload_reserve) {
             Ok((lease_id, inventory, detail)) => {
                 log_line(&detail);
                 state.inference_leases.insert(lease_id.clone(), InferenceLease {
@@ -544,7 +544,6 @@ impl OllamaSupervisor {
             return RuntimeResponse::error("Rust host has an exclusive GPU workload lease; AI admission was denied.");
         }
         let mut released_models = Vec::new();
-        let mut previous_resident_models = Vec::new();
         if releases_idle_ollama_for_workload(&workload) {
             let Some(runtime) = state.runtime.as_mut() else {
                 return RuntimeResponse::error("Rust host does not own an Ollama runtime; exclusive GPU workload admission is blocked.");
@@ -553,19 +552,14 @@ impl OllamaSupervisor {
                 || runtime.child.try_wait().ok().flatten().is_some() {
                 return RuntimeResponse::error("Ollama runtime identity is not healthy; exclusive GPU workload admission is blocked.");
             }
-            let ollama_version = runtime.version.clone().unwrap_or_default();
-            let num_parallel = runtime.num_parallel;
             let resident = match ollama_models(DEFAULT_ENDPOINT) {
                 Ok(rows) => rows.into_iter().filter(is_gpu_resident_row).collect::<Vec<_>>(),
                 Err(error) => return RuntimeResponse::error(format!("Rust host could not inspect Ollama before exclusive GPU workload admission: {error}")),
             };
-            previous_resident_models = resident.clone();
             for row in &resident {
                 let Some(name) = row.get("name").and_then(|value| value.as_str()).map(str::to_owned) else { continue };
                 if let Err(error) = unload_model_and_wait(DEFAULT_ENDPOINT, &name, Duration::from_secs(10)) {
-                    let recovery = if workload == "vault" { "The Knowledge Vault handoff leaves prior model residency unloaded for a clean retry.".into() }
-                        else { restore_residency_models(DEFAULT_ENDPOINT, &previous_resident_models, num_parallel, &ollama_version, &mut state.model_last_used) };
-                    return RuntimeResponse::error(format!("Rust host could not release idle model '{name}' before '{workload}' admission: {error}. {recovery}"));
+                    return RuntimeResponse::error(format!("Rust host could not release idle model '{name}' before '{workload}' admission: {error}."));
                 }
                 state.model_last_used.remove(&name);
                 released_models.push(name);
@@ -574,27 +568,12 @@ impl OllamaSupervisor {
         let snapshot = match super::gpu_residency::sample() {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                let recovery = if releases_idle_ollama_for_workload(&workload) {
-                    (workload != "vault").then(|| state.runtime.as_ref().map(|runtime| (
-                        runtime.endpoint.clone(), runtime.num_parallel, runtime.version.clone().unwrap_or_default(),
-                    ))).flatten().map(|(endpoint, parallel, version)| restore_residency_models(
-                        &endpoint, &previous_resident_models, parallel, &version, &mut state.model_last_used,
-                    )).unwrap_or_else(|| if workload == "vault" { "The Knowledge Vault handoff leaves prior model residency unloaded for a clean retry.".into() } else { "Rust Host has no Ollama runtime available for restoration.".into() })
-                } else { "No Ollama models were released.".into() };
-                return RuntimeResponse::error(format!("Rust host cannot verify GPU memory for workload admission: {error}. {recovery}"));
+                return RuntimeResponse::error(format!("Rust host cannot verify GPU memory for workload admission: {error}."));
             }
         };
         let required_free = GPU_SAFETY_RESERVE_BYTES.max(min_free_bytes);
         if snapshot.free_bytes < required_free {
-            let recovery = if releases_idle_ollama_for_workload(&workload) {
-                (workload != "vault").then(|| state.runtime.as_ref().map(|runtime| (
-                    runtime.endpoint.clone(), runtime.num_parallel, runtime.version.clone().unwrap_or_default(),
-                ))).flatten().map(|(endpoint, parallel, version)| restore_residency_models(
-                    &endpoint, &previous_resident_models, parallel, &version, &mut state.model_last_used,
-                )).unwrap_or_else(|| if workload == "vault" { "The Knowledge Vault handoff leaves prior model residency unloaded for a clean retry.".into() } else { "Rust Host has no Ollama runtime available for restoration.".into() })
-            } else { "No Ollama models were released.".into() };
-            let restored_free = super::gpu_residency::sample().map(|gpu| gpu.free_bytes / 1_048_576);
-            return RuntimeResponse::error(format!("GPU workload '{workload}' requires {} MiB free including the 1 GiB safety reserve; WDDM measured {} MiB free after idle-model release, and {} MiB after recovery. {recovery}.", required_free / 1_048_576, snapshot.free_bytes / 1_048_576, restored_free.map(|value| value.to_string()).unwrap_or_else(|_| "unavailable".into())));
+            return RuntimeResponse::error(format!("GPU workload '{workload}' requires {} MiB free including the 1 GiB safety reserve; WDDM measured {} MiB free after idle-model release.", required_free / 1_048_576, snapshot.free_bytes / 1_048_576));
         }
         // Only revoke pins once unloading and the WDDM reserve check have
         // succeeded. The lock prevents a new inference admission during handoff.
@@ -970,7 +949,7 @@ fn serve_one(supervisor: &OllamaSupervisor) -> Result<(), String> {
                 // Ollama default (commonly 4K). Zero is rejected by preflight.
                 request.context_length.unwrap_or(0),
                 request.allow_calibration.unwrap_or(false),
-                request.restore_previous_models_on_failure.unwrap_or(true),
+                request.restore_previous_models_on_failure.unwrap_or(false),
                 request.session_lease.unwrap_or(false),
                 request.inference_kind.as_deref().unwrap_or("generate"),
             ),
@@ -1365,46 +1344,6 @@ fn releases_idle_ollama_for_workload(workload: &str) -> bool {
     matches!(workload, "vault" | "renderer" | "dungeon" | "music" | "image" | "speech")
 }
 
-fn restore_residency_models(endpoint: &str, rows: &[serde_json::Value], num_parallel: u32, version: &str,
-                            last_used: &mut std::collections::HashMap<String, Instant>) -> String {
-    if rows.is_empty() { return "No previously resident Ollama models required restoration.".into(); }
-    if version.is_empty() {
-        return "Previous model residency could not be restored because Ollama version is unavailable for profile verification.".into();
-    }
-    let mut issues = Vec::new();
-    for row in rows {
-        let Some(name) = row.get("name").and_then(|value| value.as_str()) else { continue };
-        let Some(context) = row.get("context_length").and_then(|value| value.as_u64()) else {
-            issues.push(format!("{name} was not restored: Ollama did not report its loaded context length."));
-            continue;
-        };
-        let context = context as u32;
-        let inference_kind = match model_inference_kind(endpoint, name) {
-            Ok(kind) => kind,
-            Err(error) => {
-                issues.push(format!("{name} was not restored: could not determine its Ollama inference capability: {error}"));
-                continue;
-            }
-        };
-        match preflight_model(endpoint, name, context, num_parallel, version, false, true, inference_kind, MODEL_POSTLOAD_RESERVE_BYTES) {
-            Ok(_) => { last_used.insert(name.to_owned(), Instant::now()); }
-            Err(error) => issues.push(format!("{name} was not restored: {error}")),
-        }
-    }
-    let residency = match ollama_models(endpoint) {
-        Ok(rows) => rows,
-        Err(error) => return format!("Could not verify restored Ollama residency: {error}"),
-    };
-    for row in rows {
-        let Some(name) = row.get("name").and_then(|value| value.as_str()) else { continue };
-        if !residency.iter().any(|candidate| candidate.get("name").and_then(|value| value.as_str()).is_some_and(|candidate_name| ollama_model_name_matches(name, candidate_name))) {
-            issues.push(format!("{name} is not resident after restoration"));
-        }
-    }
-    if issues.is_empty() { "Previously resident Ollama models were restored through verified Host profiles.".into() }
-    else { format!("Recovery warning: {}", issues.join("; ")) }
-}
-
 fn gpu_workload_conflicts(workload: &str, externally_delegated: bool,
                           active_workloads: &[String], inference_lease_count: usize) -> bool {
     if externally_delegated && workload == "ai" { return true; }
@@ -1589,7 +1528,7 @@ fn preflight_model(
     num_parallel: u32,
     ollama_version: &str,
     allow_calibration: bool,
-    restore_previous_models_on_failure: bool,
+    _restore_previous_models_on_failure: bool,
     inference_kind: &str,
     postload_reserve: u64,
 ) -> Result<(String, serde_json::Value, String), String> {
@@ -1641,13 +1580,9 @@ fn preflight_model(
     // model before sampling WDDM baseline or loading the target model.
     let previous_models = competing_gpu_models(&resident, model);
     let mut models_to_release = previous_models.clone();
-    let mut models_to_restore = if restore_previous_models_on_failure { previous_models.clone() } else { Vec::new() };
     if reload_target_for_admission {
         if let Some(row) = resident_target {
             models_to_release.push(row.clone());
-            if restore_previous_models_on_failure && is_gpu_resident_row(row) {
-                models_to_restore.push(row.clone());
-            }
         }
     }
     let result = (|| -> Result<(serde_json::Value, String), String> {
@@ -1743,47 +1678,10 @@ fn preflight_model(
     let (inventory, detail) = match result {
         Ok(value) => value,
         Err(error) => {
-            let mut recovery = Vec::new();
             if !target_was_resident || reload_target_for_admission {
                 let _ = unload_model_and_wait(endpoint, model, Duration::from_secs(10));
             }
-            for row in &models_to_restore {
-                let name = row.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-                let context = row.get("context_length").and_then(|v| v.as_u64()).unwrap_or(0);
-                if !name.is_empty() {
-                    if context == 0 {
-                        recovery.push(format!("restore {name} failed: Ollama did not report its loaded context length."));
-                        continue;
-                    }
-                    let inference_kind = match model_inference_kind(endpoint, name) {
-                        Ok(kind) => kind,
-                        Err(restore_error) => {
-                            recovery.push(format!("restore {name} failed: could not determine its Ollama inference capability: {restore_error}"));
-                            continue;
-                        }
-                    };
-                    match preflight_model(endpoint, name, context as u32, num_parallel, ollama_version, false, true, inference_kind, MODEL_POSTLOAD_RESERVE_BYTES) {
-                        Ok((_lease_id, _inventory, detail)) => log_line(&format!("Prior model residency restored through verified Rust-host admission: {detail}")),
-                        Err(restore_error) => recovery.push(format!("restore {name} failed: {restore_error}")),
-                    }
-                }
-            }
-            if restore_previous_models_on_failure {
-                if let Ok(resident_after_recovery) = ollama_models(endpoint) {
-                    for row in &models_to_restore {
-                        let name = row.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-                        if !name.is_empty() && !resident_after_recovery.iter().any(|candidate| candidate.get("name").and_then(|v| v.as_str()).is_some_and(|candidate_name| ollama_model_name_matches(name, candidate_name))) {
-                            recovery.push(format!("{name} was not resident after restoration"));
-                        }
-                    }
-                } else if !models_to_restore.is_empty() {
-                    recovery.push("could not verify restored Ollama residency".into());
-                }
-            } else if !previous_models.is_empty() {
-                recovery.push("previous model residency was intentionally left unloaded for the exclusive workspace handoff".into());
-            }
-            if recovery.is_empty() { return Err(format!("{error} Prior idle model residency was restored where available.")); }
-            return Err(format!("{error} Recovery warning: {}.", recovery.join("; ")));
+            return Err(error);
         }
     };
     log_line(&format!("GPU/Ollama profile admission for '{model}': {detail}"));

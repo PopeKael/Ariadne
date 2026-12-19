@@ -104,22 +104,6 @@ class OllamaRuntimeProfileRequestTests(unittest.TestCase):
             allow_calibration=True,
         )
 
-    def test_cold_home_preload_uses_the_configured_home_context(self):
-        model = server.HOME_CHAT_MODEL
-        catalogues = iter([
-            {"available": True, "loaded": []},
-            {"available": True, "loaded": [model]},
-        ])
-        with patch.object(server, "HOME_CONTEXT_TOKENS", 32_768), \
-             patch.object(server, "ollama_catalog", side_effect=lambda: next(catalogues)), \
-             patch.object(server, "host_gpu_lease", return_value=nullcontext("test-lease")), \
-             patch.object(server, "tracked_model_activity", return_value=nullcontext()), \
-             patch.object(server, "preload_ollama_model", return_value={"ok": True}) as preload, \
-             patch.object(server, "record_model_residency_event"), \
-             patch.object(server.STARTUP_TRACE, "mark"):
-            server._preload_home_chat_model_worker(model)
-        self.assertEqual(preload.call_args.kwargs["options"], {"num_ctx": 32_768})
-        self.assertTrue(preload.call_args.kwargs["allow_calibration"])
 
     def test_model_switch_without_num_ctx_uses_registry_budget_not_ollama_default(self):
         model = server.HOME_CHAT_MODEL
@@ -138,18 +122,6 @@ class OllamaRuntimeProfileRequestTests(unittest.TestCase):
                 next(server._ollama_generate_stream("qwen", {"prompt": "test"}))
         lease.assert_not_called()
 
-    def test_warm_home_preload_still_verifies_the_exact_host_profile(self):
-        model = server.HOME_CHAT_MODEL
-        with patch.object(server, "HOME_CONTEXT_TOKENS", 32_768), \
-             patch.object(server, "ollama_catalog", return_value={"available": True, "loaded": [model]}), \
-             patch.object(server, "host_gpu_lease", return_value=nullcontext("test-lease")), \
-             patch.object(server, "tracked_model_activity", return_value=nullcontext()), \
-             patch.object(server, "preload_ollama_model", return_value={"ok": True}) as preload, \
-             patch.object(server, "record_model_residency_event"), \
-             patch.object(server.STARTUP_TRACE, "mark"):
-            server._preload_home_chat_model_worker(model)
-        preload.assert_called_once_with(model, options={"num_ctx": 32_768},
-                                        reason="home_session_preload", allow_calibration=True)
 
     def test_warm_home_chat_leases_the_context_sent_to_ollama(self):
         response = unittest.mock.MagicMock()

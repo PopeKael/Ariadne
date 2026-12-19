@@ -58,7 +58,7 @@ class LabModelPreparationTests(unittest.TestCase):
         server.LAB_RESIDENT_MODEL = 'coder'
         with patch.object(server, 'ollama_update_in_progress', return_value=False), \
              patch.object(server, 'ollama_catalog', return_value={
-                 'available': True, 'loaded': [server.HOME_CHAT_MODEL],
+                 'available': True, 'models': [{'name': server.HOME_CHAT_MODEL}], 'loaded': [server.HOME_CHAT_MODEL],
                  'loaded_details': [{'name': server.HOME_CHAT_MODEL}],
              }), \
              patch.object(server, 'ollama_chat_endpoint_status', return_value=(True, 'ready')), \

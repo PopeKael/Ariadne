@@ -167,44 +167,28 @@ class CodeLabTests(unittest.TestCase):
         self.assertEqual(request['keep_alive'], -1)
         self.assertEqual(result['run']['context_tokens'], 32768)
 
-    def test_prepare_delegates_admission_and_model_residency_to_host(self):
-        from contextlib import contextmanager
-        events = []
-        @contextmanager
-        def transition(model):
-            events.append(('guard', model))
-            outcome = {'success': False}
-            yield outcome
-            self.assertTrue(outcome['success'])
-        preload = Mock(side_effect=lambda model, **kw: events.append(('host_admission', model, kw)) or {
-            'ok': True, 'residency': {'model': {'name': model, 'context_length': 32768, 'size_vram': 123}},
-        })
-        remember = Mock()
+    def test_prepare_records_selection_without_admission(self):
+        transition, preload, remember = Mock(), Mock(), Mock()
         result, status = code_lab.prepare_working_model(
             {'model': 'coder', 'context_tokens': 32768, 'installed': True},
             capabilities=lambda model: {'available': True, 'context_max': 32768},
-            transition=transition, preload=preload, remember=remember,
-            avatar=lambda state: None)
+            transition=transition, preload=preload, remember=remember, avatar=Mock())
         self.assertEqual(status, 200)
-        self.assertEqual(events[1][0:2], ('host_admission', 'coder'))
-        self.assertEqual(events[1][2]['options']['num_ctx'], 32768)
-        self.assertEqual(result['resident']['name'], 'coder')
+        self.assertEqual(result['state'], 'CONFIGURED')
+        self.assertIsNone(result['resident'])
+        transition.assert_not_called()
+        preload.assert_not_called()
         remember.assert_called_once_with('coder')
 
-    def test_failed_host_admission_does_not_run_python_model_rollback(self):
-        from contextlib import contextmanager
-        @contextmanager
-        def transition(model): yield {'success': False}
-        preload = Mock(side_effect=[{'ok': False, 'detail': 'VRAM load failed'}, {'ok': True}])
-        remember = Mock()
+    def test_invalid_context_does_not_admit_or_record_selection(self):
+        transition, preload, remember = Mock(), Mock(), Mock()
         result, status = code_lab.prepare_working_model(
             {'model': 'coder', 'context_tokens': 32768, 'installed': True},
-            capabilities=lambda model: {'available': True, 'context_max': 32768},
-            transition=transition, preload=preload, remember=remember,
-            avatar=lambda state: None)
+            capabilities=lambda model: {'available': True, 'context_max': 16384},
+            transition=transition, preload=preload, remember=remember, avatar=Mock())
         self.assertEqual(status, 409)
-        self.assertIn('VRAM load failed', result['message'])
-        self.assertEqual(preload.call_args.args[0], 'coder')
+        transition.assert_not_called()
+        preload.assert_not_called()
         remember.assert_not_called()
 
     def test_missing_or_incompatible_model_does_not_start_a_transition(self):

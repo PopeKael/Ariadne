@@ -301,31 +301,14 @@ def validate_context(context, capabilities):
 
 
 def prepare_working_model(config, *, capabilities, transition, preload, remember, avatar):
-    """Temporary model switch admitted and loaded by the Rust host.
-
-    It never persists or changes conversational inference routing.
-    """
-    model, context = config["model"], config["context_tokens"]
-    succeeded = False
+    """Validate and record the selection. The run acquires its own Host lease."""
     try:
+        model, context = config["model"], config["context_tokens"]
         if not config.get("installed"):
             raise ValueError(config.get("message") or "The requested model is not installed.")
         validate_context(context, capabilities(model))
-        with transition(model) as outcome:
-            avatar("loading_model")
-            loaded = preload(model, options={"num_ctx": context}, reason="lab_mode_switch")
-            if not loaded.get("ok"):
-                raise RuntimeError(loaded.get("detail") or "Rust Host model admission failed.")
-            residency = loaded.get("residency")
-            resident = residency.get("model") if isinstance(residency, dict) else None
-            remember(model)
-            outcome["success"] = succeeded = True
-            avatar("success")
-            return {**config, "ok": True, "state": "READY", "resident": resident,
-                    "message": f"{model} is admitted and ready."}, 200
+        remember(model)
+        return {**config, "ok": True, "state": "CONFIGURED", "resident": None,
+                "message": f"{model} selected for the next run."}, 200
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
-        avatar("error")
         return {"ok": False, "state": "FAILED", "message": str(exc)}, 409
-    finally:
-        if succeeded:
-            avatar("idle")

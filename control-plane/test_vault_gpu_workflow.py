@@ -23,7 +23,6 @@ class VaultGpuWorkflowTests(unittest.TestCase):
             "home_model": server.HOME_CHAT_MODEL,
             "ingest_model": server.OLLAMA_CHAT_MODEL,
             "vault_ingest_model": server.VAULT_INGESTION_MODEL,
-            "home_preload_thread": server.HOME_MODEL_PRELOAD_THREAD,
             "jobs": server.JOBS,
             "sessions": server.SESSIONS,
         }
@@ -83,7 +82,6 @@ class VaultGpuWorkflowTests(unittest.TestCase):
         server.HOME_CHAT_MODEL = self.original["home_model"]
         server.OLLAMA_CHAT_MODEL = self.original["ingest_model"]
         server.VAULT_INGESTION_MODEL = self.original["vault_ingest_model"]
-        server.HOME_MODEL_PRELOAD_THREAD = self.original["home_preload_thread"]
         server.JOBS = self.original["jobs"]
         server.SESSIONS = self.original["sessions"]
         with server.MODEL_ACTIVITY_LOCK:
@@ -102,7 +100,7 @@ class VaultGpuWorkflowTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["models_released"], [])
         acquire.assert_called_once_with("ingestion-model", server.OLLAMA_URL,
-                                        context_length=16_384, allow_calibration=True,
+                                        context_length=server._workspace_requirements("knowledge-vault", {"vault_runtime": server.VAULT_RUNTIME})["context_tokens"], allow_calibration=True,
                                         restore_previous_models_on_failure=False)
         preload.assert_not_called()
         self.assertIn("resident", result["detail"])
@@ -243,10 +241,9 @@ class VaultGpuWorkflowTests(unittest.TestCase):
                 self.assertIsNone(server._vault_ingest_recovery())
 
     def test_model_admission_failure_releases_vault_lease_without_reloading_home_model(self):
-        with patch.object(server, "_wait_for_home_model_preload", return_value={"ok": True}), \
-             patch.object(server, "ollama_catalog", return_value={"available": True, "loaded": [], "loaded_details": []}), \
+        with patch.object(server, "ollama_catalog", return_value={"available": True, "loaded": [], "loaded_details": []}), \
              patch.object(server, "host_acquire_model_lease", side_effect=RuntimeError("verified profile exceeds free VRAM")), \
-             patch.object(server, "start_home_chat_model_preload") as restore:
+             patch.object(server, "preload_ollama_model") as restore:
             result = server.vault_gpu_entry_preflight("session-admission-failed")
         self.assertFalse(result["ok"])
         self.assertEqual(result["state"], "model_admission_failed")
@@ -255,24 +252,6 @@ class VaultGpuWorkflowTests(unittest.TestCase):
         self.assertIsNone(server.GPU_VAULT_RESERVATION)
         self.assertEqual(server.GPU_OWNER, "NONE")
 
-    def test_page_entry_waits_for_in_flight_home_preload_before_gpu_handoff(self):
-        class PreloadThread:
-            alive = True
-            joined_with = None
-
-            def is_alive(self):
-                return self.alive
-
-            def join(self, timeout):
-                self.joined_with = timeout
-                self.alive = False
-
-        thread = PreloadThread()
-        server.HOME_MODEL_PRELOAD_THREAD = thread
-        state = server._wait_for_home_model_preload(timeout_seconds=300)
-        self.assertTrue(state["ok"])
-        self.assertEqual(state["state"], "settled")
-        self.assertEqual(thread.joined_with, 300)
 
     def test_batch_loads_once_and_governor_defers_while_reserved(self):
         catalog_before = {"available": True, "loaded": [], "loaded_details": []}
@@ -305,7 +284,7 @@ class VaultGpuWorkflowTests(unittest.TestCase):
         self.assertEqual(released["state"], "cooldown")
         self.assertTrue(released["resident"])
         self.assertTrue(released["verified"])
-        self.assertIn("Rust-host residency governor", released["detail"])
+        self.assertIn("Rust Host residency governor", released["detail"])
         self.assertIsNone(server.GPU_VAULT_RESERVATION)
         self.assertEqual(server.GPU_OWNER, "NONE")
         self.assertNotIn("ingestion-model", server.MODEL_IN_FLIGHT)
@@ -374,7 +353,7 @@ class VaultGpuWorkflowTests(unittest.TestCase):
              patch.object(server, "preload_ollama_model", return_value={"ok": True}), \
              patch.object(server, "unload_ollama_model", return_value=True) as unload, \
              patch.object(server, "_terminate_process"), patch.object(server, "shutdown_idle_workloads"), \
-             patch.object(server, "start_home_chat_model_preload") as handoff:
+             patch.object(server, "preload_ollama_model") as handoff:
             state = server._acquire_vault_ingestion_gpu("job-3")
             with server.MODEL_ACTIVITY_LOCK:
                 server.MODEL_IN_FLIGHT["ingestion-model"] += 1
@@ -387,13 +366,13 @@ class VaultGpuWorkflowTests(unittest.TestCase):
             }
             self.assertTrue(server._close_session("session"))
         unload.assert_called_once_with("ingestion-model", reason="knowledge_vault_page_exit")
-        handoff.assert_called_once_with()
+        handoff.assert_not_called()
         self.assertIsNone(server.GPU_VAULT_RESERVATION)
 
     def test_page_exit_releases_idle_ingestion_model_and_hands_off_home(self):
         with patch.object(server, "unload_ollama_model", return_value=True) as unload, \
              patch.object(server, "shutdown_idle_workloads"), \
-             patch.object(server, "start_home_chat_model_preload") as handoff:
+             patch.object(server, "preload_ollama_model") as handoff:
             server.MODEL_IN_FLIGHT["ingestion-model"] = 1
             server.SESSIONS["session-idle"] = {
                 "jobs": set(), "surface": "knowledge-vault", "ingestion_model": "ingestion-model",
@@ -401,7 +380,7 @@ class VaultGpuWorkflowTests(unittest.TestCase):
             }
             self.assertTrue(server._close_session("session-idle"))
         unload.assert_called_once_with("ingestion-model", reason="knowledge_vault_page_exit")
-        handoff.assert_called_once_with()
+        handoff.assert_not_called()
         self.assertNotIn("ingestion-model", server.MODEL_IN_FLIGHT)
 
     def test_preload_failure_rolls_back_gpu_reservation(self):
