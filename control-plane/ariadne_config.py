@@ -287,6 +287,7 @@ def save_configuration(
     inference: dict[str, object] | None = None,
     personality: dict[str, object] | None = None,
     vault_runtime: dict[str, object] | None = None,
+    media_defaults: dict[str, object] | None = None,
     path: Path | None = None,
 ) -> dict[str, Any]:
     target = path or configuration_path()
@@ -375,6 +376,9 @@ def save_configuration(
     if errors:
         raise ValueError(json.dumps(errors, ensure_ascii=False))
     payload = dict(current)
+    if media_defaults is not None:
+        from media_assets import defaults
+        payload['media_defaults'] = defaults(media_defaults)
     payload.update({
         "version": CONFIG_VERSION,
         "storage": {key: str(_path_for(selected_storage[key])) for key in DEFAULT_STORAGE},
@@ -502,11 +506,13 @@ def configuration_snapshot(path: Path | None = None) -> dict[str, Any]:
     values, sources = effective_storage(target)
     avatar, avatar_sources = effective_avatar(target)
     saved = _read_saved(target)
+    from media_assets import defaults
     saved_plugins = saved.get("plugins", {})
     if not isinstance(saved_plugins, dict):
         saved_plugins = {}
     return {
         "path": str(target),
+        "media_defaults": defaults(saved.get('media_defaults')),
         "revision": configuration_file_revision(target),
         "version": CONFIG_VERSION,
         "precedence": [

@@ -26,7 +26,7 @@ window.ariadneJobMonitor = function (root, scopeWindow = window, fetchJob = null
       } catch (error) { output.textContent = error.message; }
     });
   }
-  let current = null;
+  let current = null, lastLogKey = '';
   function tick() {
     if (!current) return;
     const busy = ['queued', 'running'].includes(current.state);
@@ -40,7 +40,7 @@ window.ariadneJobMonitor = function (root, scopeWindow = window, fetchJob = null
     }
     clock.textContent = `${Math.floor(seconds || 0)}s elapsed${eta}`;
   }
-  scopeWindow.setInterval(tick, 250);
+  scopeWindow.setInterval(tick, 1000);
   return {render(job) {
     if (!job) return;
     current = job; root.hidden = false;
@@ -51,10 +51,36 @@ window.ariadneJobMonitor = function (root, scopeWindow = window, fetchJob = null
     if (job.step != null && job.total_steps) { bar.max = job.total_steps; bar.value = job.step; }
     else if (job.state === 'completed') { bar.max = 1; bar.value = 1; }
     else bar.removeAttribute('value');
+    const logKey = `${job.id}:${job.state}:${job.events?.length}`;
+    if (logKey !== lastLogKey) {
+    lastLogKey = logKey;
     root.querySelector('[data-log]').textContent = (job.events || []).map(e =>
       `${new Date(e.at*1000).toLocaleTimeString()} · ${e.stage}${e.step != null ? ` ${e.step}/${e.total_steps}` : ''}`).join('\n') + (job.result?.message ? '\n' + job.result.message : '');
     if (job.stage_timings?.length) root.querySelector('[data-log]').textContent += '\n\nStage durations\n' +
       job.stage_timings.map(e => `${e.stage} · ${e.seconds}s`).join('\n');
+    }
     tick();
   }};
+};
+
+window.ariadneMediaNames = function (scope) {
+  const {document, fetch} = scope;
+  const field = id => document.querySelector('#' + id);
+  const creator = field('media-creator'), project = field('media-project-default'), name = field('media-name');
+  if (!creator || !project || !name) return {values: () => ({})};
+  fetch('/api/media/defaults').then(r => r.json()).then(data => {
+    if (!creator.value) creator.value = data.defaults?.creator || '';
+    if (!project.value) project.value = data.defaults?.project || '';
+  }).catch(() => {});
+  field('media-save-defaults').addEventListener('click', async () => {
+    const status = field('media-default-status');
+    try {
+      const response = await fetch('/api/media/defaults', {method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({creator:creator.value, project:project.value})});
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.message || 'Could not save defaults.');
+      status.textContent = 'Defaults saved.';
+    } catch (error) { status.textContent = error.message; }
+  });
+  return {values: () => ({asset_name:name.value, creator:creator.value, project:project.value})};
 };

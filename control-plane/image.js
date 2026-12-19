@@ -32,6 +32,7 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
   const progressStage = document.querySelector("#image-stage");
   const progressElapsed = document.querySelector("#image-elapsed");
   const monitor = window.ariadneJobMonitor?.(document.querySelector('#image-job-monitor'), window, fetch, 'image');
+  const names = window.ariadneMediaNames?.(scope);
 
   function renderJob(job) {
     if (!job) return;
@@ -72,6 +73,10 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
       previewEmpty.querySelector("span:last-child").textContent = payload.message || "Check the error below before retrying.";
     }
     if (payload.ok && payload.image) {
+      const download = document.querySelector('#image-download');
+      download.href = payload.image.url;
+      download.download = payload.image.filename;
+      download.hidden = false;
       previewEmpty.hidden = true;
       previewImage.src = `${payload.image.url}${payload.image.url.includes("?") ? "&" : "?"}t=${Date.now()}`;
       previewImage.hidden = false;
@@ -191,6 +196,8 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
     terminalJob = null;
 
     imageGenerate.disabled = true;
+    const download = document.querySelector('#image-download');
+    if (download) download.hidden = true;
     imageAccept.hidden = true;
     latestCandidate = null;
     imageFeedback.className = "card-feedback";
@@ -200,7 +207,7 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
       const requestId = crypto.randomUUID().replaceAll("-", "");
       activeJob = requestId;
       localStorage.setItem("ariadne.imageJob", requestId);
-      const body = { request_id: requestId, model: imageModel.value, prompt: imagePrompt.value, negative_prompt: imageNegative.value, width, height };
+      const body = { ...names?.values(), request_id: requestId, model: imageModel.value, prompt: imagePrompt.value, negative_prompt: imageNegative.value, width, height };
       if (imageProject.value) body.project_id = imageProject.value;
       if (imageSeed.value.trim()) body.seed = Number(imageSeed.value);
       const response = await fetch("/api/image/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });

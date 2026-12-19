@@ -9,6 +9,7 @@ import time
 import uuid
 import re
 from pathlib import Path
+from comfy_socket import ComfySocket
 
 
 class ImageJobs:
@@ -159,34 +160,38 @@ def event_progress(message, prompt_id, media='image'):
 @contextmanager
 def comfy_progress(engine_url, client_id, on_progress, media='image'):
     try:
-        from websockets.sync.client import connect
-    except ModuleNotFoundError as exc:
-        if not str(exc.name or "").startswith("websockets"):
-            raise
-        on_progress(stage="Rendering; live progress connection unavailable", step=None, total_steps=None)
+        ws = ComfySocket(engine_url, client_id).__enter__()
+    except (OSError, ValueError) as exc:
+        on_progress(stage=f'Live progress unavailable: {exc}', step=None, total_steps=None)
         yield
         return
-    url = engine_url.replace('http://', 'ws://', 1).replace('https://', 'wss://', 1)
     stop = threading.Event()
-    with connect(f'{url}/ws?clientId={client_id}', open_timeout=10, proxy=None) as ws:
+    try:
         def listen():
+            current = None
             while not stop.is_set():
                 try:
                     raw = ws.recv(timeout=1)
                     if isinstance(raw, str):
-                        progress = event_progress(json.loads(raw), client_id, media)
+                        message = json.loads(raw)
+                        data = message.get('data') or {}
+                        if message.get('type') == 'executing':
+                            current = data.get('prompt_id') if data.get('node') is not None else None
+                        if message.get('type') == 'progress' and not data.get('prompt_id') and current == client_id:
+                            message['data'] = dict(data, prompt_id=client_id)
+                        progress = event_progress(message, client_id, media)
                         if progress:
                             on_progress(**progress)
                 except TimeoutError:
                     continue
-                except Exception:
+                except Exception as exc:
                     if not stop.is_set():
-                        on_progress(stage='Rendering; live progress connection unavailable', step=None, total_steps=None)
+                        on_progress(stage=f'Live progress disconnected: {exc}', step=None, total_steps=None)
                     break
         thread = threading.Thread(target=listen, name='image-progress', daemon=True)
         thread.start()
-        try:
-            yield
-        finally:
-            stop.set()
-            thread.join(timeout=2)
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+        ws.__exit__(None, None, None)

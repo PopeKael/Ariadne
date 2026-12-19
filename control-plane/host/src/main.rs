@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY,
-    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DIB_RGB_COLORS, DT_CENTER, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK,
     FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, PIPE_ACCESS_INBOUND};
@@ -1053,8 +1053,25 @@ fn scaled_avatar_dimensions(source_width: u32, source_height: u32) -> (u32, u32)
     (width, AVATAR_MAX_HEIGHT)
 }
 
-fn layout_height(avatar_height: u32, has_status: bool) -> u32 {
-    avatar_height + if has_status { BUBBLE_MAX_HEIGHT } else { 0 }
+fn layout_height(avatar_height: u32, bubble_height: u32) -> u32 {
+    avatar_height + bubble_height
+}
+
+unsafe fn measured_bubble_height(width: u32, status: &str) -> u32 {
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() { return BUBBLE_MAX_HEIGHT; }
+    let font = CreateFontW(-16, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+        DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32, w!("Segoe UI"));
+    if font.is_invalid() { let _ = DeleteDC(dc); return BUBBLE_MAX_HEIGHT; }
+    let old = SelectObject(dc, font.into());
+    let mut rect = RECT { left: 0, top: 0, right: (width as i32 - 2 * BUBBLE_HORIZONTAL_PADDING as i32).max(1), bottom: 0 };
+    let mut text: Vec<u16> = status.encode_utf16().collect();
+    let _ = DrawTextW(dc, &mut text, &mut rect, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    let _ = SelectObject(dc, old);
+    let _ = DeleteObject(font.into());
+    let _ = DeleteDC(dc);
+    (rect.bottom.max(0) as u32 + 12).max(BUBBLE_MAX_HEIGHT)
 }
 
 const ALPHA_HIT_THRESHOLD: u8 = 24;
@@ -1491,6 +1508,11 @@ impl AvatarOverlay {
             self.render_current_state();
         }
         if self.state == state {
+            if state == "idle" && self.status_text.is_some() {
+                self.status_text = None;
+                self.status_is_dialogue = false;
+                self.render_current_state();
+            }
             return;
         }
 
@@ -1972,12 +1994,8 @@ impl AvatarOverlay {
         if !already_premultiplied {
             log_line("avatar alpha pipeline: premultiplied-before-resize, clamped-after-resize");
         }
-        let bubble_height = if self.status_text.is_some() {
-            BUBBLE_MAX_HEIGHT
-        } else {
-            0
-        };
-        let total_height = layout_height(height, bubble_height > 0);
+        let bubble_height = self.status_text.as_deref().map(|s| unsafe { measured_bubble_height(width, s) }).unwrap_or(0);
+        let total_height = layout_height(height, bubble_height);
         self.rendered_width = width;
         self.rendered_height = total_height;
         if !already_premultiplied {
@@ -2066,9 +2084,9 @@ impl AvatarOverlay {
                     let margin = BUBBLE_HORIZONTAL_PADDING.min(width / 2) as i32;
                     let mut text_rect = RECT {
                         left: margin,
-                        top: 0,
+                        top: 6,
                         right: (width as i32 - margin).max(margin + 1),
-                        bottom: bubble_height as i32,
+                        bottom: bubble_height as i32 - 6,
                     };
                     let mut text: Vec<u16> = status.encode_utf16().collect();
                     let _ = SetBkMode(dc, TRANSPARENT);
@@ -2077,7 +2095,7 @@ impl AvatarOverlay {
                         dc,
                         &mut text,
                         &mut text_rect,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
                     );
                     let _ = SelectObject(dc, old_font);
                     let _ = DeleteObject(font.into());
@@ -3211,8 +3229,9 @@ mod tests {
 
     #[test]
     fn compact_layout_caps_the_combined_stack() {
-        assert_eq!(layout_height(AVATAR_MAX_HEIGHT, true), 350);
-        assert_eq!(layout_height(AVATAR_MAX_HEIGHT, false), 300);
+        assert_eq!(layout_height(AVATAR_MAX_HEIGHT, BUBBLE_MAX_HEIGHT), 350);
+        assert_eq!(layout_height(AVATAR_MAX_HEIGHT, 0), 300);
+        assert_eq!(layout_height(AVATAR_MAX_HEIGHT, 120), 420);
         assert_eq!(BUBBLE_MAX_HEIGHT, 50);
     }
 

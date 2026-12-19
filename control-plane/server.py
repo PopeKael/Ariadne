@@ -94,6 +94,7 @@ from avatar_events import clear_status, emit, emit_say, emit_state, host_status
 from native_media import HostMediaProcess, release_comfy_models
 from media_startup_trace import ImageStartupTrace, VideoStartupTrace
 import native_video
+import media_assets
 from librarian_events import LibrarianEventStream
 from librarian_harness import (
     fallback_interpretation,
@@ -4077,6 +4078,11 @@ def image_engine_status() -> dict[str, object]:
         }
 
 
+MEDIA_AVATAR_LOCK = threading.Lock()
+MEDIA_AVATAR_SEND_LOCK = threading.Lock()
+MEDIA_AVATAR_REVISION = 0
+
+
 def announce_media_lifecycle(capability: str, lifecycle_state: str, detail: str) -> None:
     """Publish media lifecycle changes through the existing Rust-host IPC path."""
     state = str(lifecycle_state or "").upper()
@@ -4086,13 +4092,22 @@ def announce_media_lifecycle(capability: str, lifecycle_state: str, detail: str)
         "STARTING_BACKEND": "working",
         "BUSY": "working",
         "STOPPING_RENDERER": "working",
-        "READY": "success",
+        "READY": "idle",
         "STOPPED": "idle",
         "ERROR": "warning",
     }.get(state, "working")
-    message = f"{capability} process: {detail}"
-    _send_avatar_event_async(lambda: emit_state(avatar_state))
-    _send_avatar_event_async(lambda: emit_say(message[:500]))
+    message = None if avatar_state == 'idle' else f"{capability} process: {detail}"[:500]
+    global MEDIA_AVATAR_REVISION
+    with MEDIA_AVATAR_LOCK:
+        MEDIA_AVATAR_REVISION += 1
+        revision = MEDIA_AVATAR_REVISION
+    def deliver():
+        with MEDIA_AVATAR_SEND_LOCK:
+            with MEDIA_AVATAR_LOCK:
+                if revision != MEDIA_AVATAR_REVISION:
+                    return
+            _send_avatar_event_with_retry(lambda: emit_state(avatar_state, message))
+    threading.Thread(target=deliver, name='media-avatar-event', daemon=True).start()
 
 
 def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, object]:
@@ -4443,6 +4458,9 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
                 return {"ok": False, "message": "The selected production project no longer exists."}, 404
             except ValueError as exc:
                 return {"ok": False, "message": str(exc)}, 400
+        defaults = configuration_snapshot().get('media_defaults', media_assets.DEFAULTS)
+        identity = media_assets.asset_identity(body.get('asset_name'), 'image',
+            body.get('creator', defaults['creator']), project.get('name', project_id) if project else body.get('project', defaults['project']))
         current = image_engine_status()
         if current["state"] != "online":
             return {"ok": False, "message": "Start the image process before generating.", "image": current}, 409
@@ -4452,6 +4470,7 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
         if not image_gpu_lease_id or managed_process is None or managed_process.poll() is not None:
             return {"ok": False, "message": "The image process is not admitted by a live Rust Host GPU lease. Stop and restart it from Create before generating.", "image": current}, 409
         IMAGE_GENERATION_ACTIVE = True
+        announce_media_lifecycle('Image', 'BUSY', 'Generating image.')
         client_id = str(uuid.uuid4())
         if on_progress:
             on_progress(stage="Waiting for GPU")
@@ -4495,12 +4514,14 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
                 storage = configuration_snapshot()["storage"]
                 target_root = SEQUENCE_PROJECTS.image_candidate_directory(project_id) if project else Path(str(storage["images"]))
                 target_root.mkdir(parents=True, exist_ok=True)
-                target = target_root / f"ariadne-{prompt_id}.png"
-                target.write_bytes(payload)
+                target = target_root / (identity['filename_stem'] + '.png')
             except (KeyError, OSError, TypeError, ValueError, urllib.error.URLError) as exc:
                 return {"ok": False, "message": f"The image rendered, but Ariadne could not save the output: {exc}", "job_id": prompt_id}, 500
             provenance = image_provenance(prompt=prompt, negative_prompt=negative_prompt, model_id=model_id, model=model, width=width, height=height, seed=seed, job_id=prompt_id)
+            provenance.update(identity)
             try:
+                with target.open('xb') as stream:
+                    stream.write(media_assets.embed_png(payload, provenance))
                 asset = SEQUENCE_PROJECTS.record_image_candidate(project_id, target, provenance) if project else write_unassigned_image_sidecar(target, provenance)
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 return {"ok": False, "message": f"The image rendered, but Ariadne could not save its JSON provenance: {exc}", "job_id": prompt_id}, 500
@@ -4520,6 +4541,8 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
                 "image": {"filename": target.name, "url": output_url, "path": str(target), "width": width, "height": height},
             }, 200
     finally:
+        if IMAGE_GENERATION_ACTIVE:
+            announce_media_lifecycle('Image', 'READY', 'Image generation finished.')
         IMAGE_GENERATION_ACTIVE = False
         IMAGE_GENERATION_LOCK.release()
         if IMAGE_STOP_PENDING:
@@ -4562,7 +4585,16 @@ def generate_native_video(body, on_progress=None):
             raise ValueError("Choose a supported audio file under 100 MiB.")
         options = dict(prompt=prompt, negative=fields.get("negative", ""), width=width, height=height,
                        frames=frames, fps=fps, seed=seed)
+        defaults = configuration_snapshot()['media_defaults']
+        identity = media_assets.asset_identity(fields.get('asset_name') or media_assets.png_title(image), 'video', fields.get('creator', defaults['creator']),
+                                              fields.get('project', defaults['project']), image_name)
+        provenance = dict(**identity, workflow='wan-2.2-i2v-a14b-q4-k-m',
+                          source_filename=image_name, source_sha256=hashlib.sha256(image).hexdigest(),
+                          soundtrack_filename=audio[0] if audio else None,
+                          soundtrack_sha256=hashlib.sha256(audio[1]).hexdigest() if audio else None,
+                          native_fps=native_video.NATIVE_FPS, upscaled=production, **options)
         output = Path(configuration_snapshot()["storage"]["videos"])
+        announce_media_lifecycle('Video', 'BUSY', 'Generating video.')
         client_id = str(uuid.uuid4())
         if on_progress:
             on_progress(stage='Submitting video workflow', step=None, total_steps=None)
@@ -4570,6 +4602,7 @@ def generate_native_video(body, on_progress=None):
             target = native_video.render(IMAGE_ENGINE_URL, image, suffix, options, output,
                                      progress=on_progress or (lambda **_: None), audio=audio,
                                      client_id=client_id, upscale=production,
+                                     identity=identity, provenance=provenance,
                                      cancelled=body.get('_cancel_event', threading.Event()).is_set,
                                      alive=lambda: WAN2GP_PROCESS is not None and WAN2GP_PROCESS.poll() is None,
                                      on_memory_pressure=lambda: WAN2GP_PROCESS.terminate() if WAN2GP_PROCESS else None,
@@ -4583,6 +4616,9 @@ def generate_native_video(body, on_progress=None):
                 **metadata}, 200
     except (ValueError, OSError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
         return {"ok": False, "message": str(exc)}, 500
+    finally:
+        if RENDERER_GPU_LEASE_ID == lease:
+            announce_media_lifecycle('Video', 'READY', 'Video generation finished.')
 
 
 def _start_wan2gp_backend(startup_trace=None) -> dict[str, object]:
@@ -11368,7 +11404,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
             data = part.get_payload(decode=True) or b""
             if key in {"image", "audio"} and filename and data:
                 result[key] = (Path(filename).name, data)
-            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id", "quality", "duration"}:
+            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id", "quality", "duration", "asset_name", "creator", "project"}:
                 result["fields"][key] = data.decode("utf-8")
         if "image" not in result:
             raise ValueError("A source image is required.")
@@ -11876,6 +11912,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
             jobs = IMAGE_JOBS if path.startswith('/api/image/') else VIDEO_JOBS
             self.send_json({'ok': True, 'jobs': jobs.history()})
             return
+        if path == '/api/media/defaults':
+            self.send_json({'ok': True, 'defaults': configuration_snapshot()['media_defaults']})
+            return
         video_job_match = re.fullmatch(r'/api/video/job/([a-f0-9]{32})', path)
         if video_job_match:
             job = VIDEO_JOBS.snapshot(video_job_match.group(1))
@@ -11883,7 +11922,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/video/output":
             filename = parse_qs(parsed.query).get("filename", [""])[0]
-            if not re.fullmatch(r"ariadne-video-[a-f0-9-]+\.mp4", filename):
+            if not re.fullmatch(r"ariadne-(?:video-[a-f0-9-]+|[a-zA-Z0-9_-]{1,64}-\d{8}T\d{12}Z-[a-f0-9]{8})\.mp4", filename):
                 self.send_json({"ok": False, "message": "Invalid video filename."}, 400)
                 return
             candidate = Path(configuration_snapshot()["storage"]["videos"]) / filename
@@ -12273,6 +12312,13 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self.read_json()
+            if path == '/api/media/defaults':
+                if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ('creator', 'project')):
+                    self.send_json({'ok': False, 'message': 'Creator and project must be text.'}, 400)
+                    return
+                saved = save_configuration(media_defaults=body)
+                self.send_json({'ok': True, 'defaults': saved['media_defaults']})
+                return
             if path == "/api/home/quick-capture":
                 try:
                     from quick_capture import save_to_inbox

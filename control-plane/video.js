@@ -4,8 +4,9 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
   const el = id => document.querySelector("#" + id);
   const form = el("video-form"), button = el("render"), feedback = el("feedback");
   const monitor = window.ariadneJobMonitor(el("video-monitor"), window, fetch, 'video');
+  const names = window.ariadneMediaNames(scope);
   let busy = false, runtime = {}, active = localStorage.getItem("ariadne.videoJob"), terminal = null;
-  let sourceUrl = null, outputPath = "", polling = false;
+  let sourceUrl = null, outputPath = "", polling = false, lastRuntimeCheck = 0;
   function controls() {
     const prod = el("quality").value === "production";
     el("duration").min = prod ? "5" : "1";
@@ -22,6 +23,7 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
   el("source").addEventListener("change", () => {
     if (sourceUrl) URL.revokeObjectURL(sourceUrl);
     const file = el("source").files[0];
+    el('media-name').placeholder = file ? file.name.replace(/\.[^.]+$/, '') : 'Inherit source image name';
     sourceUrl = file ? URL.createObjectURL(file) : null;
     if (sourceUrl) el("source-preview").src = sourceUrl;
     el("source-preview").hidden = !sourceUrl;
@@ -57,9 +59,11 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
     polling = true;
     try {
       const [s,j] = await Promise.all([
-        fetch("/api/video/runtime",{cache:"no-store"}).then(r=>r.json()),
+        Date.now() - lastRuntimeCheck >= 5000
+          ? fetch("/api/video/runtime",{cache:"no-store"}).then(r=>r.json()) : Promise.resolve(runtime),
         fetch(active ? "/api/video/job/" + active : "/api/video/job",{cache:"no-store"}).then(r=>r.json())
       ]);
+      if (s !== runtime) lastRuntimeCheck = Date.now();
       runtime = s || {};
       el("video-state").textContent = runtime.lifecycle_state || runtime.state || "Unknown";
       media.render(runtime);
@@ -75,6 +79,7 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
   form.addEventListener("submit", async event => {
     event.preventDefault(); if (busy) return;
     const data = new FormData(form);
+    for (const [key, value] of Object.entries(names.values())) data.set(key, value);
     data.set("width", el("quality").value === "small" ? "576" : "640"); data.set("height","384");
     if (el("quality").value === "small") data.set("quality","draft");
     active = crypto.randomUUID().replaceAll("-","");

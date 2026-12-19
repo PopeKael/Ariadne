@@ -139,7 +139,7 @@ def upload_image(base, payload, suffix):
 
 def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw: None, audio=None, alive=lambda: True,
            before_save=lambda: None, on_memory_pressure=lambda: None, client_id=None, cancelled=lambda: False,
-           upscale=False):
+           upscale=False, identity=None, provenance=None):
     def check_commit():
         available = windows_free_commit()
         if available is not None and available < MIN_FREE_COMMIT:
@@ -200,7 +200,7 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                     query = urllib.parse.urlencode({key: item.get(key, "") for key in ("filename", "subfolder", "type")})
                     output_dir = Path(output_dir)
                     output_dir.mkdir(parents=True, exist_ok=True)
-                    target = output_dir / f"ariadne-video-{prompt_id}.mp4"
+                    target = output_dir / ((identity['filename_stem'] if identity else f'ariadne-video-{prompt_id}') + '.mp4')
                     with urllib.request.urlopen(base + "/view?" + query, timeout=60) as response:
                         with target.open("xb") as stream:
                             shutil.copyfileobj(response, stream)
@@ -233,8 +233,15 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                                 os.replace(muxed, target)
                             finally:
                                 muxed.unlink(missing_ok=True)
-                    target.with_suffix(".json").write_text(json.dumps(
-                        {"workflow": "wan-2.2-i2v-a14b-q4-k-m", "prompt_id": prompt_id, **options}, indent=2), encoding="utf-8")
+                    record = {**(provenance or {}), "workflow": "wan-2.2-i2v-a14b-q4-k-m", "prompt_id": prompt_id, **options}
+                    if identity:
+                        from media_assets import tag_video
+                        ffmpeg = shutil.which('ffmpeg')
+                        if not ffmpeg:
+                            raise RuntimeError('FFmpeg is required to embed video metadata.')
+                        progress(stage='Embedding video metadata', step=None, total_steps=None)
+                        tag_video(target, identity, record, ffmpeg)
+                    target.with_suffix(".json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
                     return target
         time.sleep(2)
     raise TimeoutError("Video render did not complete within one hour.")

@@ -38,6 +38,8 @@
                 <label class="field-label" for="image-project">Production project <span>(optional)</span></label>
                 <select id="image-project" class="ws-select" aria-label="Production project"><option value="">No project · save as an unassigned candidate</option></select>
                 <span class="field-hint">A selected project receives the PNG and matching JSON as a candidate. <a href="/sequence">Manage projects</a></span>
+                <label class="field-label" for="media-name">Asset name (optional)</label><input id="media-name" class="ws-input" maxlength="120" placeholder="Image">
+                <details><summary>Creator and project defaults</summary><label for="media-creator">Creator</label><input id="media-creator" class="ws-input" maxlength="120"><label for="media-project-default">Project label</label><input id="media-project-default" class="ws-input" maxlength="120"><button id="media-save-defaults" type="button" class="ws-button">Save defaults</button><span id="media-default-status" role="status"></span></details>
                 <label class="field-label" for="image-prompt">Prompt</label>
                 <textarea id="image-prompt" class="ws-textarea" rows="3" placeholder="Describe the image you want to create…"></textarea>
                 <label class="field-label" for="image-negative">Negative prompt <span>(optional)</span></label>
@@ -49,7 +51,7 @@
                 </select></div><div><label class="field-label" for="image-seed">Seed</label><input id="image-seed" class="ws-input" type="number" placeholder="Random"></div></div>
                 <div class="card-actions image-actions"><button id="image-generate" class="ws-button primary" type="button">Generate image</button></div>
               </div>
-              <div class="image-preview" aria-live="polite"><div id="image-preview-empty" class="image-preview-empty"><span class="preview-mark">◇</span><strong>Your render will appear here</strong><span>PNG output · matching JSON provenance</span></div><img id="image-preview-image" alt="Latest Ariadne image render" hidden><div id="image-preview-meta" class="image-preview-meta" hidden></div><button id="image-accept" class="ws-button primary" type="button" hidden>Accept image into project</button></div>
+              <div class="image-preview" aria-live="polite"><div id="image-preview-empty" class="image-preview-empty"><span class="preview-mark">◇</span><strong>Your render will appear here</strong><span>PNG output · matching JSON provenance</span></div><img id="image-preview-image" alt="Latest Ariadne image render" hidden><div id="image-preview-meta" class="image-preview-meta" hidden></div><a id="image-download" class="ws-button" hidden>Download image</a><button id="image-accept" class="ws-button primary" type="button" hidden>Accept image into project</button></div>
             </div>
             <div id="image-progress" hidden><strong id="image-stage" role="status"></strong><progress id="image-progress-bar" max="24" style="width:100%"></progress><span id="image-elapsed" class="field-hint"></span></div>
             <section id="image-job-monitor" hidden></section>

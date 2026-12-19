@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import threading
+import base64
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
@@ -35,9 +37,11 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertIn("six supported image sizes", result["message"])
 
     def test_media_lifecycle_is_forwarded_to_the_existing_rust_host_channel(self):
-        with patch.object(server, "_send_avatar_event_async") as sender:
+        delivered = threading.Event()
+        with patch.object(server, "emit_state", side_effect=lambda *args: delivered.set() or True) as sender:
             server.announce_media_lifecycle("Image", "STARTING_BACKEND", "ComfyUI image engine is starting.")
-        self.assertEqual(sender.call_count, 2)
+            self.assertTrue(delivered.wait(2))
+        self.assertEqual(sender.call_args.args[0], 'working')
 
     def test_model_catalog_is_provider_independent_and_reports_installation(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -99,8 +103,8 @@ class ImageGenerationTests(unittest.TestCase):
                 patch.object(server, "wan2gp_status", return_value={"state": "offline"}),
                 patch.object(server, "post_json", return_value={"prompt_id": "job-42"}),
                 patch.object(server, "json_http", return_value=history),
-                patch.object(server, "_comfy_output_bytes", return_value=b"png"),
-                patch.object(server, "configuration_snapshot", return_value={"storage": {"images": str(root / "images")}}),
+                patch.object(server, "_comfy_output_bytes", return_value=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aXcAAAAASUVORK5CYII=')),
+                patch.object(server, "configuration_snapshot", return_value={"storage": {"images": str(root / "images")}, "media_defaults": {"creator":"Warren", "project":""}}),
                 patch.object(server, "IMAGE_GPU_LEASE_ID", "image-test-lease"),
                 patch.object(server, "IMAGE_ENGINE_PROCESS") as process,
                 patch.object(server, "host_verify_gpu_lease_capacity") as verify_capacity,
@@ -114,8 +118,9 @@ class ImageGenerationTests(unittest.TestCase):
             self.assertEqual(result["asset"]["provenance"]["prompt"], "A rainy Bangkok alley")
             self.assertEqual(result["image"]["width"], 1280)
             self.assertEqual(result["image"]["height"], 720)
-            self.assertTrue((store.image_candidate_directory(project["project_id"]) / "ariadne-job-42.png").is_file())
-            self.assertTrue((store.image_candidate_directory(project["project_id"]) / "ariadne-job-42.json").is_file())
+            candidate = store.image_candidate_directory(project['project_id']) / result['image']['filename']
+            self.assertTrue(candidate.is_file())
+            self.assertTrue(candidate.with_suffix('.json').is_file())
 
     def test_generation_rejects_uninstalled_model_before_engine_call(self):
         with tempfile.TemporaryDirectory() as temporary:

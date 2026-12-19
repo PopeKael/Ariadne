@@ -18,6 +18,8 @@
 <article class="production-card"><div class="card-body"><h3>Production controls</h3>
 <div id="media-tools" hidden><form id="video-form" class="image-controls">
 <label class="field-label" for="source">Source image</label><input id="source" name="image" type="file" accept="image/png,image/jpeg,image/webp" required>
+<label class="field-label" for="media-name">Asset name (optional)</label><input id="media-name" name="asset_name" class="ws-input" maxlength="120" placeholder="Inherit source image name">
+<details><summary>Creator and project defaults</summary><label for="media-creator">Creator</label><input id="media-creator" name="creator" class="ws-input" maxlength="120"><label for="media-project-default">Project label</label><input id="media-project-default" name="project" class="ws-input" maxlength="120"><button id="media-save-defaults" type="button" class="ws-button">Save defaults</button><span id="media-default-status" role="status"></span></details>
 <label class="field-label" for="prompt">Motion prompt</label><textarea id="prompt" name="prompt" class="ws-textarea" rows="4" required maxlength="4000"></textarea>
 <label class="field-label" for="negative">Negative prompt</label><input id="negative" name="negative" class="ws-input" maxlength="2000">
 <label class="field-label" for="quality">Output quality</label><select id="quality" name="quality" class="ws-select"><option value="production">Production · 1280 × 720 upscale</option><option value="draft">Draft · 640 × 384 native</option><option value="small">Draft · 576 × 384 native</option></select>
