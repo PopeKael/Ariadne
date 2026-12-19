@@ -1,6 +1,7 @@
 """Client for Rust-owned native ComfyUI process trees."""
 import os
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -26,9 +27,12 @@ def release_comfy_models(endpoint, verify, timeout=45):
 
 
 class HostMediaProcess:
-    def __init__(self, lease_id, endpoint):
+    def __init__(self, lease_id, endpoint, startup_trace=None):
         self.lease_id = lease_id
         self.endpoint = endpoint
+        self.startup_trace = startup_trace
+        self._poll_lock = threading.Lock()
+        self.stopped = False
         self.started_at = time.monotonic()
         self.log_path = Path(os.environ.get('LOCALAPPDATA', '')) / 'Ariadne/logs/native-comfy.log'
         try:
@@ -37,8 +41,17 @@ class HostMediaProcess:
             self.log_offset = 0
         self.exit_detail = ''
         self.startup_stage = 'Launching the managed Python process'
-        self.pid = self._request("start_media_process").get("pid")
-        self.stopped = False
+        if startup_trace:
+            startup_trace.mark('host_spawn_requested', lease_id=lease_id)
+        try:
+            self.pid = self._request("start_media_process").get("pid")
+        except Exception as exc:
+            if startup_trace:
+                startup_trace.mark('host_spawn_failed', error=type(exc).__name__)
+            raise
+        if startup_trace:
+            startup_trace.mark('host_spawn_owned', child_pid=self.pid)
+            startup_trace.observe(self.log_path, self.log_offset)
 
     def startup_progress(self):
         """Summarize this launch's native log without exposing its contents."""
@@ -84,14 +97,18 @@ class HostMediaProcess:
                                    owner_pid=os.getpid(), timeout=30)
 
     def poll(self):
-        if self.stopped:
-            return 0
-        status = self._request("status_media_process")
-        if status.get("state") == "running":
-            return None
-        self.exit_detail = status.get('detail') or 'Native ComfyUI exited.'
-        self.stopped = True
-        return 1
+        with self._poll_lock:
+            if self.stopped:
+                return 0
+            status = self._request("status_media_process")
+            if status.get("state") == "running":
+                return None
+            self.exit_detail = status.get('detail') or 'Native ComfyUI exited.'
+            self.stopped = True
+            if self.startup_trace:
+                self.startup_trace.mark('host_process_exited', child_pid=self.pid, detail=self.exit_detail[:512])
+                self.startup_trace.end_observation()
+            return 1
 
     def wait(self, timeout=None):
         deadline = None if timeout is None else time.monotonic() + timeout

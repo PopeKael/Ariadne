@@ -92,6 +92,7 @@ from coding_agent import (
 )
 from avatar_events import clear_status, emit, emit_say, emit_state, host_status
 from native_media import HostMediaProcess, release_comfy_models
+from image_startup_trace import ImageStartupTrace
 import native_video
 from librarian_events import LibrarianEventStream
 from librarian_harness import (
@@ -4016,8 +4017,12 @@ def image_engine_status() -> dict[str, object]:
         # The lifecycle watcher owns lease release and clears the reference.
         process = None
     models = image_models_payload()
+    trace = process.startup_trace if process is not None else None
+    probe_started = time.monotonic() if trace else None
     try:
         system = json_http(f"{IMAGE_ENGINE_URL}/system_stats")
+        if trace:
+            trace.health_probe((time.monotonic() - probe_started) * 1000)
         busy = IMAGE_GENERATION_ACTIVE
         return {
             "state": "online",
@@ -4031,7 +4036,9 @@ def image_engine_status() -> dict[str, object]:
             "sizes": image_sizes_payload(),
             "gpu": gpu_owner_status(),
         }
-    except (OSError, urllib.error.URLError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, urllib.error.URLError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        if trace:
+            trace.health_probe((time.monotonic() - probe_started) * 1000, exc)
         if process is not None and process.poll() is None:
             return {
                 "state": "starting",
@@ -4079,11 +4086,14 @@ def announce_media_lifecycle(capability: str, lifecycle_state: str, detail: str)
 
 def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, object]:
     global IMAGE_ENGINE_PROCESS, IMAGE_GPU_LEASE_ID, IMAGE_STOP_PENDING, IMAGE_ENGINE_ERROR
+    trace = ImageStartupTrace()
     with IMAGE_ENGINE_LOCK:
         current = image_engine_status()
         if IMAGE_ENGINE_PROCESS is not None and IMAGE_ENGINE_PROCESS.poll() is None and IMAGE_GPU_LEASE_ID:
+            trace.mark('start_skipped', reason='already_owned')
             return {"ok": True, "image": current}
         if current["state"] == "online":
+            trace.mark('start_skipped', reason='unmanaged_listener')
             message = "ComfyUI is responding without an Ariadne-owned process and Rust Host lease; refusing to adopt an unmanaged GPU workload."
             return {"ok": False, "message": message, "image": {**current, "lifecycle_state": "UNMANAGED"}}
         stale_lease_id = IMAGE_GPU_LEASE_ID
@@ -4091,6 +4101,7 @@ def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, obj
             try:
                 host_release_gpu_lease(stale_lease_id, OLLAMA_URL)
             except Exception as exc:
+                trace.mark('start_skipped', reason='previous_lease_release_failed', error=type(exc).__name__)
                 _set_media_gpu_owner("TRANSITION", f"Rust Host could not clear the exited image process lease: {exc}", transition="RELEASE_FAILED")
                 return {"ok": False, "message": f"The previous image process exited, but Rust Host has not confirmed its lease release: {exc}", "image": current}
             IMAGE_GPU_LEASE_ID = None
@@ -4098,8 +4109,10 @@ def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, obj
         delegation_state = str(ARIADNE_DELEGATION.get("state") or "")
         recovery_admission = allow_handoff_recovery and delegation_state == "RECOVERING"
         if delegation_state != "ARIADNE_ACTIVE" and not recovery_admission:
+            trace.mark('start_skipped', reason='gpu_handoff')
             return {"ok": False, "message": "Ariadne is handing GPU ownership to another workload; image startup is paused.", "image": current}
         if not IMAGE_ENGINE_ROOT.is_dir() or not IMAGE_ENGINE_PYTHON.is_file():
+            trace.mark('start_skipped', reason='runtime_missing')
             announce_media_lifecycle("Image", "ERROR", f"The configured ComfyUI runtime is unavailable: {IMAGE_ENGINE_ROOT}")
             return {
                 "ok": False,
@@ -4108,18 +4121,23 @@ def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, obj
             }
         with GPU_ARBITRATION_LOCK:
             if GPU_OWNER != "NONE":
+                trace.mark('start_skipped', reason='gpu_owned')
                 return {"ok": False, "message": f"GPU is owned or transitioning to {GPU_OWNER.lower()}.", "image": current}
             _set_media_gpu_owner("TRANSITION", "Rust Host is admitting the image workspace.", transition="IMAGE_ADMISSION")
         lease_id = ""
         try:
+            trace.mark('host_admission_requested')
             lease_id = host_acquire_gpu_lease("image", OLLAMA_URL)
-            process = HostMediaProcess(lease_id, OLLAMA_URL)
+            trace.mark('host_admission_granted', lease_id=lease_id)
+            process = HostMediaProcess(lease_id, OLLAMA_URL, startup_trace=trace)
             IMAGE_ENGINE_PROCESS = process
             IMAGE_ENGINE_ERROR = None
             IMAGE_GPU_LEASE_ID = lease_id
             IMAGE_STOP_PENDING = False
             _set_media_gpu_owner("IMAGE", "Image workspace owns the GPU through its live Rust Host lease.")
         except (OSError, RuntimeError, ValueError, TypeError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            trace.mark('startup_failed', error=type(exc).__name__)
+            trace.end_observation()
             IMAGE_ENGINE_PROCESS = None
             IMAGE_GPU_LEASE_ID = None
             if lease_id:
@@ -4153,7 +4171,7 @@ def _check_image_startup(process: HostMediaProcess, lease_id: str) -> None:
             time.sleep(5)
     with IMAGE_ENGINE_LOCK:
         if IMAGE_ENGINE_PROCESS is process and IMAGE_GPU_LEASE_ID == lease_id and image_engine_status().get("state") != "online":
-            result = stop_image_engine()
+            result = stop_image_engine(reason='startup_deadline')
             IMAGE_ENGINE_ERROR = f"{reason} Check Local AppData/Ariadne/logs/native-comfy.log, then retry. {result.get('message', '')}"
             announce_media_lifecycle("Image", "ERROR", "ComfyUI did not become ready before the startup deadline. " + str(result.get("message") or ""))
 
@@ -4183,7 +4201,11 @@ def _watch_image_engine(process: HostMediaProcess, lease_id: str) -> None:
         IMAGE_GPU_LEASE_ID = None
     try:
         host_release_gpu_lease(lease_id, OLLAMA_URL)
+        if process.startup_trace:
+            process.startup_trace.mark('gpu_lease_released', reason='process_exit')
     except Exception as exc:
+        if process.startup_trace:
+            process.startup_trace.mark('gpu_lease_release_failed', error=type(exc).__name__)
         with IMAGE_ENGINE_LOCK:
             IMAGE_GPU_LEASE_ID = lease_id
         _set_media_gpu_owner("TRANSITION", f"Rust Host could not confirm image GPU lease release: {exc}", transition="RELEASE_FAILED")
@@ -4193,7 +4215,7 @@ def _watch_image_engine(process: HostMediaProcess, lease_id: str) -> None:
     announce_media_lifecycle("Image", "STOPPED", "Image process exited and Rust Host released its GPU lease.")
 
 
-def stop_image_engine() -> dict[str, object]:
+def stop_image_engine(*, reason: str = 'requested') -> dict[str, object]:
     global IMAGE_ENGINE_PROCESS, IMAGE_GPU_LEASE_ID, IMAGE_ENGINE_STOPPING, IMAGE_STOP_PENDING
     with IMAGE_ENGINE_LOCK:
         if IMAGE_GENERATION_ACTIVE:
@@ -4208,6 +4230,9 @@ def stop_image_engine() -> dict[str, object]:
         IMAGE_ENGINE_STOPPING = True
         _set_media_gpu_owner("TRANSITION", "Stopping ComfyUI before releasing its Rust Host GPU lease.", transition="STOPPING_IMAGE")
         if process is not None:
+            if process.startup_trace:
+                process.startup_trace.mark('stop_requested', reason=reason)
+                process.startup_trace.end_observation()
             _terminate_process(process)
             IMAGE_ENGINE_PROCESS = None
         IMAGE_ENGINE_STOPPING = False
@@ -4220,6 +4245,8 @@ def stop_image_engine() -> dict[str, object]:
         if lease_id:
             try:
                 host_release_gpu_lease(lease_id, OLLAMA_URL)
+                if process is not None and process.startup_trace:
+                    process.startup_trace.mark('gpu_lease_released')
             except Exception as exc:
                 _set_media_gpu_owner("TRANSITION", f"Rust Host could not confirm image GPU lease release: {exc}", transition="RELEASE_FAILED")
                 return {"ok": False, "message": f"Image stopped, but Rust Host could not confirm lease release: {exc}", "image": image_engine_status()}
@@ -4271,7 +4298,7 @@ def _reconcile_media_workspace(workload: str) -> None:
                 IMAGE_STOP_PENDING = True
                 return
             if IMAGE_GPU_LEASE_ID or IMAGE_ENGINE_PROCESS is not None:
-                stop_image_engine()
+                stop_image_engine(reason='workspace_closed')
             return
         if workload == "renderer":
             if renderer_is_busy():
@@ -4485,7 +4512,7 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
         IMAGE_GENERATION_LOCK.release()
         if IMAGE_STOP_PENDING:
             IMAGE_STOP_PENDING = False
-            stop_image_engine()
+            stop_image_engine(reason='generation_completed_with_stop_pending')
 
 
 def generate_native_video(body, on_progress=None):
@@ -4944,7 +4971,7 @@ def release_workloads(force: bool = False, *, terminate_wsl: bool = True) -> Non
         global IMAGE_STOP_PENDING
         IMAGE_STOP_PENDING = True
     elif IMAGE_GPU_LEASE_ID or IMAGE_ENGINE_PROCESS is not None:
-        image_result = stop_image_engine()
+        image_result = stop_image_engine(reason='workload_release')
         if not image_result.get("ok"):
             print(f"[image] lifecycle release needs attention: {image_result.get('message', 'stop failed')}", flush=True)
     stop_interactive_session()
@@ -5120,7 +5147,7 @@ def begin_dungeon_handoff() -> dict[str, object]:
                                   oracle_was_running=oracle_was_running,
                                   interactive_wsl_was_running=interactive_wsl_was_running)
         if image_engine_was_running:
-            image_stop = stop_image_engine()
+            image_stop = stop_image_engine(reason='gpu_handoff')
             if not image_stop.get("ok"):
                 raise RuntimeError(str(image_stop.get("message") or "The image engine could not release its Rust Host lease."))
         release_workloads(force=True, terminate_wsl=interactive_wsl_was_running)
@@ -5473,7 +5500,7 @@ def shutdown_all_workloads(*, stop_server: bool = True) -> None:
         )
         oracle_report = stop_oracle()
         print(f"[shutdown] Oracle cleanup: {oracle_report.get('message', 'no report')}", flush=True)
-        image_result = stop_image_engine()
+        image_result = stop_image_engine(reason='shutdown')
         if not image_result.get("ok"):
             print(f"[shutdown] image lifecycle cleanup needs attention: {image_result.get('message', 'stop failed')}", flush=True)
         try:
@@ -12705,7 +12732,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 self.send_json(result, 200 if result.get("ok") else 409)
                 return
             if path == "/api/image/stop":
-                result = stop_image_engine()
+                result = stop_image_engine(reason='user_stop')
                 self.send_json(result, 200 if result.get("ok") else 409)
                 return
             if path == "/api/image/generate":
