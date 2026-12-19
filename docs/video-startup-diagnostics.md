@@ -1,5 +1,8 @@
 # Video startup diagnostics
 
+See [the shared media startup investigation](media-startup-investigation.md) for
+both engines' measurements and the pending cold-start test.
+
 ## Results, 19 December 2026
 
 The production Video workspace was started and stopped without submitting a

@@ -1,5 +1,8 @@
 # Image startup diagnostics
 
+See [the shared media startup investigation](media-startup-investigation.md) for
+both engines' measurements and the pending cold-start test.
+
 The Image runtime remains at its existing configured location. Rust Host owns
 the GPU lease and native process tree. Startup deadlines, log-idle limits and
 GPU reserves are unchanged. No checkpoint is loaded by this diagnostic.
