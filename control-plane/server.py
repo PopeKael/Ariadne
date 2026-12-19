@@ -659,7 +659,7 @@ RENDERER_STOP_REQUESTED = False
 RENDERER_LIFECYCLE_STATE = "STOPPED"
 RENDERER_GPU_LEASE_ID: str | None = None
 RENDERER_LIFECYCLE_ERROR: str | None = None
-RENDERER_START_DEADLINE_SECONDS = max(60.0, float(os.environ.get("ARIADNE_RENDERER_START_DEADLINE", "180")))
+RENDERER_START_DEADLINE_SECONDS = max(60.0, float(os.environ.get("ARIADNE_RENDERER_START_DEADLINE", "600")))
 RENDERER_MIN_FREE_VRAM_GB = max(1.0, float(os.environ.get("ARIADNE_RENDERER_MIN_FREE_VRAM_GB", "4")))
 RENDERER_POLL_INTERVAL_SECONDS = max(0.5, float(os.environ.get("ARIADNE_RENDERER_POLL_INTERVAL", "1")))
 RENDERER_LIFECYCLE_LOG = ROOT / "runtime" / "renderer-lifecycle.jsonl"
@@ -4405,9 +4405,25 @@ def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, obj
             announce_media_lifecycle("Image", "ERROR", f"Could not start the managed ComfyUI workspace: {exc}")
             return {"ok": False, "message": str(exc), "image": {**current, "state": "error", "lifecycle_state": "ERROR"}}
     threading.Thread(target=_watch_image_engine, args=(process, lease_id), daemon=True, name="ariadne-image-lifecycle").start()
+    threading.Thread(target=_check_image_startup, args=(process, lease_id), daemon=True, name="ariadne-image-startup").start()
     status = image_engine_status()
     announce_media_lifecycle("Image", str(status.get("lifecycle_state") or "STARTING_BACKEND"), str(status.get("detail") or "ComfyUI image process is starting."))
     return {"ok": True, "message": "ComfyUI is starting under a persistent Rust Host GPU lease.", "image": status}
+
+
+def _check_image_startup(process: HostMediaProcess, lease_id: str) -> None:
+    deadline = time.monotonic() + RENDERER_START_DEADLINE_SECONDS
+    while time.monotonic() < deadline:
+        with IMAGE_ENGINE_LOCK:
+            if IMAGE_ENGINE_PROCESS is not process or IMAGE_GPU_LEASE_ID != lease_id:
+                return
+        if image_engine_status().get("state") == "online":
+            return
+        time.sleep(5)
+    with IMAGE_ENGINE_LOCK:
+        if IMAGE_ENGINE_PROCESS is process and IMAGE_GPU_LEASE_ID == lease_id and image_engine_status().get("state") != "online":
+            result = stop_image_engine()
+            announce_media_lifecycle("Image", "ERROR", "ComfyUI did not become ready before the startup deadline. " + str(result.get("message") or ""))
 
 
 def _watch_image_engine(process: HostMediaProcess, lease_id: str) -> None:
@@ -4486,7 +4502,12 @@ def _schedule_media_workspace_reconcile(workload: str, delay_seconds: float) -> 
         previous = MEDIA_WORKSPACE_TIMERS.pop(workload, None)
         if previous is not None:
             previous.cancel()
-        timer = threading.Timer(delay_seconds, _reconcile_media_workspace, args=(workload,))
+        def reconcile_current_timer():
+            with MEDIA_WORKSPACE_LOCK:
+                if MEDIA_WORKSPACE_TIMERS.get(workload) is not timer:
+                    return
+                _reconcile_media_workspace(workload)
+        timer = threading.Timer(delay_seconds, reconcile_current_timer)
         timer.daemon = True
         MEDIA_WORKSPACE_TIMERS[workload] = timer
         timer.start()
@@ -4505,20 +4526,26 @@ def _reconcile_media_workspace(workload: str) -> None:
         if any(session.get("closed_at") is None for session in sessions.values()):
             _schedule_media_workspace_reconcile(workload, MEDIA_WORKSPACE_TIMEOUT_SECONDS)
             return
-    if workload == "image":
-        global IMAGE_STOP_PENDING
-        if IMAGE_GENERATION_ACTIVE:
-            IMAGE_STOP_PENDING = True
+        if sessions:
+            # A close may be followed by a reload or a new workspace during
+            # the grace period. Do not stop its process before that expires.
+            _schedule_media_workspace_reconcile(workload, MEDIA_WORKSPACE_CLOSE_GRACE_SECONDS)
             return
-        if IMAGE_GPU_LEASE_ID or IMAGE_ENGINE_PROCESS is not None:
-            stop_image_engine()
-        return
-    if workload == "renderer":
-        if renderer_is_busy():
-            _schedule_media_workspace_reconcile(workload, 5.0)
+        # Serialize the stop decision with registration of a new workspace.
+        if workload == "image":
+            global IMAGE_STOP_PENDING
+            if IMAGE_GENERATION_ACTIVE:
+                IMAGE_STOP_PENDING = True
+                return
+            if IMAGE_GPU_LEASE_ID or IMAGE_ENGINE_PROCESS is not None:
+                stop_image_engine()
             return
-        if RENDERER_GPU_LEASE_ID or GPU_OWNER == "RENDERER" or RENDERER_START_THREAD and RENDERER_START_THREAD.is_alive():
-            stop_wan2gp(wait=False)
+        if workload == "renderer":
+            if renderer_is_busy():
+                _schedule_media_workspace_reconcile(workload, 5.0)
+                return
+            if RENDERER_GPU_LEASE_ID or GPU_OWNER == "RENDERER" or RENDERER_START_THREAD and RENDERER_START_THREAD.is_alive():
+                stop_wan2gp(wait=False)
 
 
 def update_media_workspace_session(body: dict[str, object]) -> tuple[dict[str, object], int]:
@@ -4539,14 +4566,16 @@ def update_media_workspace_session(body: dict[str, object]) -> tuple[dict[str, o
             if existing is not None:
                 existing["closed_at"] = now
                 existing["last_seen"] = now
-        else:
+        elif action == "open":
             sessions[session_id] = {"last_seen": now, "closed_at": None}
             if workload == "image":
                 global IMAGE_STOP_PENDING
                 IMAGE_STOP_PENDING = False
-            else:
-                global RENDERER_STOP_REQUESTED
-                RENDERER_STOP_REQUESTED = False
+        else:
+            existing = sessions.get(session_id)
+            if existing is None or existing.get("closed_at") is not None:
+                return {"ok": True, "workload": workload, "action": action}, 200
+            existing["last_seen"] = now
     delay = MEDIA_WORKSPACE_CLOSE_GRACE_SECONDS if action == "close" else MEDIA_WORKSPACE_TIMEOUT_SECONDS
     _schedule_media_workspace_reconcile(workload, delay)
     return {"ok": True, "workload": workload, "action": action}, 200
@@ -4877,6 +4906,8 @@ def _renderer_start_worker(operation_id: str) -> None:
             min_free_bytes=int(RENDERER_MIN_FREE_VRAM_GB * 1024**3),
         )
         RENDERER_GPU_LEASE_ID = gpu_lease_id
+        if RENDERER_STOP_REQUESTED:
+            raise RuntimeError("Renderer startup was cancelled.")
 
         with GPU_ARBITRATION_LOCK:
             GPU_TRANSITION_STATE = "STARTING_BACKEND" if NATIVE_VIDEO_ENABLED else "STARTING_WSL"
@@ -4905,6 +4936,8 @@ def _renderer_start_worker(operation_id: str) -> None:
                     OLLAMA_URL,
                 )
                 with GPU_ARBITRATION_LOCK:
+                    if RENDERER_STOP_REQUESTED:
+                        raise RuntimeError("Renderer startup was cancelled.")
                     GPU_OWNER = "RENDERER"
                     GPU_TRANSITION_STATE = "IDLE"
                     GPU_TRANSITION_DETAIL = "Video renderer owns the GPU and is ready."
@@ -4943,9 +4976,12 @@ def _renderer_start_worker(operation_id: str) -> None:
             GPU_TRANSITION_DETAIL = f"Renderer transition failed: {exc}" + (f"; Rust Host lease release failed: {release_error}" if release_error else "")
             GPU_TRANSITION_OPERATION = operation_id if release_error else None
             GPU_TRANSITION_STARTED_AT = time.monotonic() if release_error else None
-            RENDERER_LIFECYCLE_STATE = "ERROR"
-            RENDERER_LIFECYCLE_ERROR = GPU_TRANSITION_DETAIL
-        log_renderer_lifecycle("start_failed", operation_id=operation_id, elapsed_seconds=round(time.monotonic() - started, 2), error=str(exc), lease_release_error=str(release_error) if release_error else None)
+            cancelled = RENDERER_STOP_REQUESTED and not release_error
+            RENDERER_LIFECYCLE_STATE = "STOPPED" if cancelled else "ERROR"
+            RENDERER_LIFECYCLE_ERROR = None if cancelled else GPU_TRANSITION_DETAIL
+            if cancelled:
+                GPU_TRANSITION_DETAIL = "Video startup cancelled and GPU resources released."
+        log_renderer_lifecycle("start_cancelled" if cancelled else "start_failed", operation_id=operation_id, elapsed_seconds=round(time.monotonic() - started, 2), error=str(exc), lease_release_error=str(release_error) if release_error else None)
         announce_media_lifecycle("Video", "ERROR", f"Video renderer startup failed: {exc}" + (f" Rust Host lease release also failed: {release_error}" if release_error else ""))
 
 
@@ -5101,8 +5137,13 @@ def stop_wan2gp(*, wait: bool = False) -> dict[str, object]:
             return {"ok": False, "message": "Video is rendering. Stop the process after the job completes."}
         stop_thread_active = RENDERER_STOP_THREAD is not None and RENDERER_STOP_THREAD.is_alive()
         start_thread_active = RENDERER_START_THREAD is not None and RENDERER_START_THREAD.is_alive()
-        renderer_active = current_state in {"online", "starting"} or stop_thread_active or start_thread_active
-        transition_active = GPU_TRANSITION_STATE != "IDLE" or GPU_OWNER in {"RENDERER", "TRANSITION", "DUNGEON"}
+        if start_thread_active and GPU_TRANSITION_STATE != "IDLE":
+            # Startup owns cleanup until it exits. A second worker could
+            # stop and release the same lease concurrently.
+            RENDERER_STOP_REQUESTED = True
+            return {"ok": True, "message": "Video startup cancellation requested.", "wan2gp": wan2gp_status()}
+        renderer_active = bool(RENDERER_GPU_LEASE_ID) or GPU_OWNER == "RENDERER" or stop_thread_active or start_thread_active
+        transition_active = bool(RENDERER_GPU_LEASE_ID) or GPU_OWNER == "RENDERER"
         if not renderer_active and not transition_active:
             # Session cleanup calls this function defensively.  Do not turn a
             # normal Chat -> Home navigation into a false video lifecycle
@@ -12065,6 +12106,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/model-control":
             self.send_json(model_control_payload())
+            return
+        if path == "/api/video/runtime":
+            self.send_json(wan2gp_status())
             return
         if path == "/api/image/status":
             self.send_json(image_engine_status())

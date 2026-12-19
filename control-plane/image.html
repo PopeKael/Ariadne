@@ -20,13 +20,16 @@
     </header>
 
     <main class="workspace-main">
-      <div class="studio-toolbar"><a class="ws-button" href="/create">← Back to Create</a><span class="lane-note">One image at a time · batch 1</span></div>
+      <div class="studio-toolbar"><a class="ws-button" href="/create">← Back to Create</a><div class="card-actions"><button id="media-start" class="ws-button" type="button">Start process</button><button id="media-stop" class="ws-button" type="button">Stop process</button></div></div>
+      <div class="media-preparation" id="media-preparation" role="status" aria-live="polite">
+        <strong>Preparing the workspace</strong><p id="media-preparation-message">Checking GPU handover and ComfyUI startup…</p>
+      </div>
       <section class="production-grid" aria-label="Image generation workspace">
         <article class="production-card image-card">
           <div class="card-visual"><span class="card-glyph">◇</span><span id="image-state" class="card-status">Checking runtime</span></div>
           <div class="card-body">
             <div class="capability-heading"><div><h3>Text to image</h3><p>Choose the installed checkpoint, describe the scene, and generate a PNG into Ariadne's configured Images folder.</p></div><span class="capability-badge">COMFYUI</span></div>
-            <div class="image-workspace">
+            <div class="image-workspace" id="media-tools" hidden>
               <div class="image-controls">
                 <div class="capability-list image-status-list"><div class="capability-row"><span>Engine</span><strong id="image-engine">Checking ComfyUI…</strong></div><div class="capability-row"><span>Lifecycle</span><strong id="image-lifecycle">Checking…</strong></div><div class="capability-row"><span>GPU ownership</span><strong id="image-gpu">Checking…</strong></div><div class="capability-row"><span>Output location</span><strong id="image-output">Reading setup…</strong></div></div>
                 <label class="field-label" for="image-model">Image model</label>
@@ -44,7 +47,7 @@
                   <optgroup label="Portrait · 9:16"><option value="720x1280">720 × 1280</option><option value="1080x1920">1080 × 1920</option></optgroup>
                   <optgroup label="Landscape · 16:9"><option value="1280x720" selected>1280 × 720 Landscape</option><option value="1920x1080">1920 × 1080</option></optgroup>
                 </select></div><div><label class="field-label" for="image-seed">Seed</label><input id="image-seed" class="ws-input" type="number" placeholder="Random"></div></div>
-                <div class="card-actions image-actions"><button id="image-start" class="ws-button" type="button">Start process</button><button id="image-stop" class="ws-button" type="button">Stop process</button><button id="image-generate" class="ws-button primary" type="button">Generate image</button></div>
+                <div class="card-actions image-actions"><button id="image-generate" class="ws-button primary" type="button">Generate image</button></div>
               </div>
               <div class="image-preview" aria-live="polite"><div id="image-preview-empty" class="image-preview-empty"><span class="preview-mark">◇</span><strong>Your render will appear here</strong><span>PNG output · matching JSON provenance</span></div><img id="image-preview-image" alt="Latest Ariadne image render" hidden><div id="image-preview-meta" class="image-preview-meta" hidden></div><button id="image-accept" class="ws-button primary" type="button" hidden>Accept image into project</button></div>
             </div>

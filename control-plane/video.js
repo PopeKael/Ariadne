@@ -1,5 +1,6 @@
-(function () {
+window.ariadneWorkspaceRuntime.define("video", function (scope) {
   "use strict";
+  const {document, window, fetch} = scope;
   const form = document.querySelector("#video-form");
   const button = document.querySelector("#render");
   const feedback = document.querySelector("#feedback");
@@ -8,14 +9,15 @@
   async function refresh() {
     try {
       const [status, jobs] = await Promise.all([
-        fetch("/api/status", {cache: "no-store"}).then(r => r.json()),
+        fetch("/api/video/runtime", {cache: "no-store"}).then(r => r.json()),
         fetch("/api/video/job", {cache: "no-store"}).then(r => r.json())
       ]);
-      const state = status.interactive_ai?.wan2gp?.state;
+      const runtime = status || {};
       const job = jobs.job;
       busy = ["queued", "running"].includes(job?.state);
-      document.querySelector("#video-state").textContent = state || "Unknown";
-      button.disabled = state !== "online" || busy;
+      document.querySelector("#video-state").textContent = runtime.lifecycle_state || runtime.state || "Unknown";
+      media.render(runtime);
+      button.disabled = runtime.state !== "online" || busy;
       if (job) {
         feedback.textContent = job.result?.message || job.stage;
         if (job.state === "completed" && job.result?.filename) {
@@ -42,10 +44,11 @@
       const payload = await response.json();
       if (!response.ok || !payload.ok) throw new Error(payload.message || "Video request failed.");
       feedback.textContent = payload.job.stage;
-    } catch (error) {
-      feedback.textContent = error.message;
-    } finally { void refresh(); }
+    } catch (error) { feedback.textContent = error.message; }
+    finally { void refresh(); }
   });
-  void refresh();
+  const media = window.ariadneMediaWorkspace.create(scope, "renderer", refresh);
+  media.resume({launch: scope.launch});
   window.setInterval(refresh, 5000);
-})();
+  return {suspend: media.suspend, resume: media.resume, discardOnLeave: () => true};
+});

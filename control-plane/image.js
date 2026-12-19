@@ -1,4 +1,5 @@
-(function () {
+window.ariadneWorkspaceRuntime.define("image", function (scope) {
+  const {document, window, fetch, launch} = scope;
   "use strict";
 
   const imageState = document.querySelector("#image-state");
@@ -13,8 +14,7 @@
   const imageNegative = document.querySelector("#image-negative");
   const imageSize = document.querySelector("#image-size");
   const imageSeed = document.querySelector("#image-seed");
-  const imageStart = document.querySelector("#image-start");
-  const imageStop = document.querySelector("#image-stop");
+
   const imageGenerate = document.querySelector("#image-generate");
   const imageFeedback = document.querySelector("#image-feedback");
   const previewEmpty = document.querySelector("#image-preview-empty");
@@ -48,7 +48,6 @@
     } else if (busy) progressBar.removeAttribute("value");
     else { progressBar.max = 1; progressBar.value = job.state === "completed" ? 1 : 0; }
     imageGenerate.disabled = busy || imagePayload?.state !== "online" || ["RENDERER", "TRANSITION"].includes(imagePayload?.gpu?.current_gpu_owner);
-    imageStop.disabled = busy || !["online", "starting"].includes(imagePayload?.state);
     if (busy) {
       previewEmpty.hidden = false;
       previewImage.hidden = true;
@@ -139,8 +138,7 @@
     updateImageModelDetail();
     const busy = Boolean(activeJob) || ["queued", "running"].includes(imagePayload.job?.state) || imagePayload.lifecycle_state === "BUSY";
     const ready = state === "online" && owner !== "RENDERER" && owner !== "TRANSITION" && !busy;
-    imageStart.disabled = state === "online" || state === "starting";
-    imageStop.disabled = (state !== "online" && state !== "starting") || busy;
+    media.render(imagePayload);
     imageGenerate.disabled = !ready || !imageModel.value;
     if (imagePayload.job) { renderJob(imagePayload.job); return; }
     if (activeJob || terminalJob) return;
@@ -184,33 +182,11 @@
     }
   }
 
-  async function imageAction(action) {
-    imageStart.disabled = true;
-    imageStop.disabled = true;
-    imageGenerate.disabled = true;
-    imageFeedback.className = "card-feedback";
-    imageFeedback.textContent = action === "start" ? "Starting ComfyUI image process…" : "Stopping ComfyUI image process…";
-    try {
-      const response = await fetch(`/api/image/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-      const payload = await response.json();
-      if (!response.ok || payload.ok === false) throw new Error(payload.message || `HTTP ${response.status}`);
-      if (payload.image) renderImageStatus(payload.image);
-      imageFeedback.className = "card-feedback success";
-      imageFeedback.textContent = payload.message || "Image process action accepted.";
-    } catch (error) {
-      imageFeedback.className = "card-feedback error";
-      imageFeedback.textContent = error.message;
-    } finally {
-      window.setTimeout(loadImageStatus, 1000);
-    }
-  }
-
   async function generate() {
     if (activeJob) return;
     saveDraft();
     terminalJob = null;
-    imageStart.disabled = true;
-    imageStop.disabled = true;
+
     imageGenerate.disabled = true;
     imageAccept.hidden = true;
     latestCandidate = null;
@@ -264,8 +240,8 @@
   });
   imageModel.addEventListener("change", updateImageModelDetail);
   imageProject.addEventListener("change", () => localStorage.setItem("ariadne.activeProductionProject", imageProject.value));
-  imageStart.addEventListener("click", () => imageAction("start"));
-  imageStop.addEventListener("click", () => imageAction("stop"));
+
+
   imageGenerate.addEventListener("click", generate);
   imageAccept.addEventListener("click", acceptImage);
   function saveDraft() {
@@ -293,4 +269,7 @@
   window.setInterval(loadImageStatus, 5000);
   pollJob();
   window.setInterval(pollJob, 1000);
-})();
+  const media = window.ariadneMediaWorkspace.create(scope, "image", loadImageStatus);
+  media.resume({launch});
+  return {suspend: media.suspend, resume: media.resume, discardOnLeave: () => true};
+});

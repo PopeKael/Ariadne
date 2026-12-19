@@ -56,3 +56,12 @@ For rollback, stop Ariadne normally and set `ARIADNE_NATIVE_VIDEO=0` before laun
 ## Full-restart review
 
 After a normal restart, check Home, Chat, Vault and the selected chat model against the accepted Phase 1 and 2 baseline. Open Image and Video from Create in the same tab and confirm the shared menu remains visible. Start one media workload and verify the other is denied admission while it owns the GPU. Stop it and confirm ownership returns to NONE. Render a 49-frame clip at 16 fps, inspect the motion, and confirm the configured Videos folder and provenance sidecar. Check Image generation and return to a normal chat afterward.
+
+
+## Create workspace launch repair
+
+The Create buttons now open the Image or Video workspace in the shared tab and register a workspace session before requesting Host admission. Preparation, stop and return controls remain available while ComfyUI starts. Workspace cleanup ignores superseded timers and late heartbeats, observes the close grace period, and leaves cancellation cleanup to the startup worker.
+
+The default cold-start deadline is 600 seconds. Production browser testing observed native imports taking about six minutes on this installation. The existing GPU admission and post-load reserve checks remain in force.
+
+The production browser test generated an SDXL image and a 49-frame, 16 fps Wan video. The video was decoded and its first, middle and last frames inspected. Both workspaces stopped and returned to Create with GPU ownership NONE. Automated lifecycle, native video and workspace shell tests cover the repair. Roll back this UI and lifecycle change with a Git revert of its commit after stopping Ariadne normally.

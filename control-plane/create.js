@@ -233,7 +233,7 @@ const {document, window, fetch, setInterval, clearInterval, setTimeout, clearTim
     renderVideoStatus(event.detail);
     if (event.detail?.interactive_ai?.image) renderImageStatus(event.detail.interactive_ai.image);
   });
-  imageStart.addEventListener("click", () => imageAction("start"));
+  imageStart.addEventListener("click", () => window.ariadneWorkspaceRuntime.open("/image", {launch: true}));
   imageStop.addEventListener("click", () => imageAction("stop"));
   musicProviderSelect.addEventListener("change", () => selectMusicProvider(musicProviderSelect.value));
   musicStart.addEventListener("click", () => {
@@ -243,7 +243,7 @@ const {document, window, fetch, setInterval, clearInterval, setTimeout, clearTim
       else window.open(selectedMusicProvider.launch_url, "_blank", "noopener");
     }
   });
-  videoStart.addEventListener("click", () => rendererAction("start"));
+  videoStart.addEventListener("click", () => window.ariadneWorkspaceRuntime.open("/video", {launch: true}));
   videoStop.addEventListener("click", () => rendererAction("stop"));
   speechStop.addEventListener("click", async () => {
     if (!speechActiveJob?.id) return;

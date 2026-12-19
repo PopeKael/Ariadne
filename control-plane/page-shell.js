@@ -139,6 +139,8 @@
     "/setup": {name: "configuration", scripts: ["/configuration-state.js", "/configuration.js"]},
     "/workshop": {name: "workshop", scripts: ["/workshop.js"]},
     "/create": {name: "create", scripts: ["/create.js"]},
+    "/image": {name: "image", scripts: ["/media-workspace.js", "/image.js"]},
+    "/video": {name: "video", scripts: ["/media-workspace.js", "/video.js"]},
     "/model-lab": {name: "model-lab", scripts: ["/model-lab.js"]}
   };
   const factories = new Map(), instances = new Map(), pages = new Map(), styles = new Map();
@@ -225,10 +227,10 @@
       destroy() { active = false; controller.abort(); timers.forEach(clear); }
     };
   }
-  function mount(key, root) {
+  function mount(key, root, launch = false) {
     const name = routes[new URL(key, location.origin).pathname]?.name;
     const scope = makeScope(root);
-    const lifecycle = factories.get(name)?.(scope.api) || {};
+    const lifecycle = factories.get(name)?.({...scope.api, launch}) || {};
     return {root, scope, lifecycle, key};
   }
   function activateInitial() {
@@ -295,7 +297,7 @@
       if (active) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
     });
   }
-  async function navigate(url, mode, targetIndex) {
+  async function navigate(url, mode, targetIndex, launch = false) {
     cancelNavigation();
     const key = url.pathname + url.search;
     if (key === current?.key) return;
@@ -351,8 +353,8 @@
         index++;
         history.pushState({ariadneIndex: index}, "", url);
       } else index = targetIndex;
-      if (!next.scope) Object.assign(next, mount(key, next.root));
-      else { next.scope.setActive(true); next.scope.resumeReads(); next.lifecycle.resume?.(); }
+      if (!next.scope) Object.assign(next, mount(key, next.root, launch));
+      else { next.scope.setActive(true); next.scope.resumeReads(); next.lifecycle.resume?.({launch}); }
       current = next; instances.set(key, next);
       updateNav();
       next.root.querySelector("main")?.focus({preventScroll: true});
@@ -373,7 +375,11 @@
       }
     }
   }
-  window.ariadneWorkspaceRuntime = {define};
+  window.ariadneWorkspaceRuntime = {define, open(path, {launch = false} = {}) {
+    const url = new URL(path, location.origin);
+    if (url.origin !== location.origin || !routes[url.pathname]) throw new Error("Unsupported workspace");
+    return navigate(url, "push", index + 1, launch);
+  }};
   registerStyles();
   activateInitial();
   const resize = () => document.documentElement.style.setProperty("--ariadne-shell-height", bar.getBoundingClientRect().height + "px");
