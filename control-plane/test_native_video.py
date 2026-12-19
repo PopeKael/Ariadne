@@ -1,6 +1,8 @@
 import io
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -10,6 +12,22 @@ from native_media import HostMediaProcess, release_comfy_models
 
 
 class NativeVideoTests(unittest.TestCase):
+    def test_startup_watchdog_allows_slow_progress_and_bounds_inactivity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            process = object.__new__(HostMediaProcess)
+            process.log_path = Path(directory) / 'comfy.log'
+            process.log_path.write_text('[INFO] Device: cuda:0 AMD Radeon\n', encoding='utf-8')
+            process.log_offset = 0
+            process.started_at = time.monotonic() - 1000
+            process.startup_stage = 'Launching the managed Python process'
+            self.assertEqual(process.startup_progress()['stage'], 'Initializing the AMD GPU backend')
+            self.assertIsNone(process.startup_timeout_reason(1800, 900))
+            old = time.time() - 950
+            os.utime(process.log_path, (old, old))
+            self.assertIn('no startup log activity', process.startup_timeout_reason(1800, 900))
+            process.started_at = time.monotonic() - 1900
+            self.assertIn('startup limit', process.startup_timeout_reason(1800, 900))
+
     def test_graph_validates_geometry(self):
         with self.assertRaises(ValueError):
             native_video.ti2v_workflow('source.png', '', '', 255, 256, 8, 16, 42, 'test')

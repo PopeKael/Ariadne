@@ -140,6 +140,7 @@ const {document, window, fetch, setInterval, clearInterval, setTimeout, clearTim
       if (!response.ok) throw new Error(payload.message || `HTTP ${response.status}`);
       renderImageStatus(payload);
     } catch (error) {
+      if (error.name === "AbortError") return;
       renderImageStatus({ state: "error", detail: error.message });
     }
   }

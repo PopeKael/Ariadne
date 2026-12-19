@@ -22,7 +22,7 @@
     <main class="workspace-main">
       <div class="studio-toolbar"><a class="ws-button" href="/create">← Back to Create</a><div class="card-actions"><button id="media-start" class="ws-button" type="button">Start process</button><button id="media-stop" class="ws-button" type="button">Stop process</button></div></div>
       <div class="media-preparation" id="media-preparation" role="status" aria-live="polite">
-        <strong>Preparing the workspace</strong><p id="media-preparation-message">Checking GPU handover and ComfyUI startup…</p>
+        <strong id="media-preparation-title">Preparing the workspace</strong><p id="media-preparation-message">Checking GPU handover and ComfyUI startup…</p><p id="media-preparation-time" aria-live="off" hidden></p>
       </div>
       <section class="production-grid" aria-label="Image generation workspace">
         <article class="production-card image-card">

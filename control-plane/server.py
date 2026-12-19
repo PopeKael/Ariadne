@@ -545,6 +545,7 @@ ACTIVE_PROFILE = "RUN"
 INTERACTIVE_PROCESS: subprocess.Popen | None = None
 WAN2GP_PROCESS: subprocess.Popen | None = None
 IMAGE_ENGINE_PROCESS: HostMediaProcess | None = None
+IMAGE_ENGINE_ERROR: str | None = None
 IMAGE_GPU_LEASE_ID: str | None = None
 IMAGE_ENGINE_LOCK = threading.RLock()
 IMAGE_ENGINE_STOPPING = False
@@ -569,7 +570,7 @@ MEDIA_WORKSPACE_LOCK = threading.RLock()
 MEDIA_WORKSPACE_SESSIONS: dict[str, dict[str, dict[str, object]]] = {"image": {}, "renderer": {}}
 MEDIA_WORKSPACE_TIMERS: dict[str, threading.Timer] = {}
 MEDIA_WORKSPACE_HEARTBEAT_SECONDS = 5.0
-MEDIA_WORKSPACE_TIMEOUT_SECONDS = 20.0
+MEDIA_WORKSPACE_TIMEOUT_SECONDS = 300.0
 MEDIA_WORKSPACE_CLOSE_GRACE_SECONDS = 3.0
 MUSIC_FLOW_CHUNK_SECONDS = 4.2
 MUSIC_DEFAULT_FLOW_MS = 11_300.0
@@ -659,7 +660,8 @@ RENDERER_STOP_REQUESTED = False
 RENDERER_LIFECYCLE_STATE = "STOPPED"
 RENDERER_GPU_LEASE_ID: str | None = None
 RENDERER_LIFECYCLE_ERROR: str | None = None
-RENDERER_START_DEADLINE_SECONDS = max(60.0, float(os.environ.get("ARIADNE_RENDERER_START_DEADLINE", "600")))
+RENDERER_START_DEADLINE_SECONDS = max(60.0, float(os.environ.get("ARIADNE_RENDERER_START_DEADLINE", "1800")))
+MEDIA_START_LOG_IDLE_SECONDS = max(60.0, float(os.environ.get("ARIADNE_MEDIA_START_LOG_IDLE", "900")))
 RENDERER_MIN_FREE_VRAM_GB = max(1.0, float(os.environ.get("ARIADNE_RENDERER_MIN_FREE_VRAM_GB", "4")))
 RENDERER_POLL_INTERVAL_SECONDS = max(0.5, float(os.environ.get("ARIADNE_RENDERER_POLL_INTERVAL", "1")))
 RENDERER_LIFECYCLE_LOG = ROOT / "runtime" / "renderer-lifecycle.jsonl"
@@ -3487,6 +3489,7 @@ def wan2gp_status(*, ignore_transition: bool = False) -> dict[str, object]:
             "lifecycle_state": RENDERER_LIFECYCLE_STATE,
             "detail": GPU_TRANSITION_DETAIL,
             "gpu": transition,
+            **({"startup": WAN2GP_PROCESS.startup_progress()} if isinstance(WAN2GP_PROCESS, HostMediaProcess) else {}),
         }
     if NATIVE_VIDEO_ENABLED:
         process = WAN2GP_PROCESS
@@ -3498,9 +3501,9 @@ def wan2gp_status(*, ignore_transition: bool = False) -> dict[str, object]:
                 return {"state": "online", "lifecycle_state": "BUSY" if busy else "READY", "detail": "Native Windows ComfyUI video backend ready.",
                         "renderer": {"online": True, "device": system.get("devices"), "system": system}, "gpu": transition}
             except (OSError, ValueError, TypeError, urllib.error.URLError):
-                return {"state": "starting", "lifecycle_state": "WAITING_FOR_HEALTH", "detail": "Native ComfyUI is starting.", "gpu": transition}
+                return {"state": "starting", "lifecycle_state": "WAITING_FOR_HEALTH", "detail": "Native ComfyUI is starting.", "startup": process.startup_progress(), "gpu": transition}
         if process is not None:
-            return {"state": "error", "lifecycle_state": "ERROR", "detail": "Native ComfyUI exited. See the Host native-comfy log.", "gpu": transition}
+            return {"state": "error", "lifecycle_state": "ERROR", "detail": process.exit_detail or "Native ComfyUI exited. Check Local AppData/Ariadne/logs/native-comfy.log.", "gpu": transition}
         if RENDERER_LIFECYCLE_STATE == "ERROR" and RENDERER_LIFECYCLE_ERROR:
             return {"state": "error", "lifecycle_state": "ERROR", "detail": RENDERER_LIFECYCLE_ERROR, "gpu": transition}
         return {"state": "offline", "lifecycle_state": "STOPPED", "detail": "Native Windows ComfyUI video is stopped.", "gpu": transition}
@@ -4314,12 +4317,16 @@ def image_engine_status() -> dict[str, object]:
                 "state": "starting",
                 "lifecycle_state": "STARTING_BACKEND",
                 "detail": "ComfyUI image engine is starting.",
+                "startup": process.startup_progress(),
                 "engine": "ComfyUI",
                 "url": PUBLIC_ORIGIN + "/image",
                 "models": models,
                 "sizes": image_sizes_payload(),
                 "gpu": gpu_owner_status(),
             }
+        if IMAGE_ENGINE_ERROR:
+            return {"state": "error", "lifecycle_state": "ERROR", "detail": IMAGE_ENGINE_ERROR,
+                    "gpu": gpu_owner_status(), "models": models, "sizes": image_sizes_payload()}
         return {
             "state": "offline",
             "lifecycle_state": "STOPPED",
@@ -4351,7 +4358,7 @@ def announce_media_lifecycle(capability: str, lifecycle_state: str, detail: str)
 
 
 def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, object]:
-    global IMAGE_ENGINE_PROCESS, IMAGE_GPU_LEASE_ID, IMAGE_STOP_PENDING
+    global IMAGE_ENGINE_PROCESS, IMAGE_GPU_LEASE_ID, IMAGE_STOP_PENDING, IMAGE_ENGINE_ERROR
     with IMAGE_ENGINE_LOCK:
         current = image_engine_status()
         if IMAGE_ENGINE_PROCESS is not None and IMAGE_ENGINE_PROCESS.poll() is None and IMAGE_GPU_LEASE_ID:
@@ -4388,6 +4395,7 @@ def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, obj
             lease_id = host_acquire_gpu_lease("image", OLLAMA_URL)
             process = HostMediaProcess(lease_id, OLLAMA_URL)
             IMAGE_ENGINE_PROCESS = process
+            IMAGE_ENGINE_ERROR = None
             IMAGE_GPU_LEASE_ID = lease_id
             IMAGE_STOP_PENDING = False
             _set_media_gpu_owner("IMAGE", "Image workspace owns the GPU through its live Rust Host lease.")
@@ -4412,22 +4420,26 @@ def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, obj
 
 
 def _check_image_startup(process: HostMediaProcess, lease_id: str) -> None:
-    deadline = time.monotonic() + RENDERER_START_DEADLINE_SECONDS
-    while time.monotonic() < deadline:
+    global IMAGE_ENGINE_ERROR
+    reason = None
+    while not reason:
         with IMAGE_ENGINE_LOCK:
             if IMAGE_ENGINE_PROCESS is not process or IMAGE_GPU_LEASE_ID != lease_id:
                 return
         if image_engine_status().get("state") == "online":
             return
-        time.sleep(5)
+        reason = process.startup_timeout_reason(RENDERER_START_DEADLINE_SECONDS, MEDIA_START_LOG_IDLE_SECONDS)
+        if not reason:
+            time.sleep(5)
     with IMAGE_ENGINE_LOCK:
         if IMAGE_ENGINE_PROCESS is process and IMAGE_GPU_LEASE_ID == lease_id and image_engine_status().get("state") != "online":
             result = stop_image_engine()
+            IMAGE_ENGINE_ERROR = f"{reason} Check Local AppData/Ariadne/logs/native-comfy.log, then retry. {result.get('message', '')}"
             announce_media_lifecycle("Image", "ERROR", "ComfyUI did not become ready before the startup deadline. " + str(result.get("message") or ""))
 
 
 def _watch_image_engine(process: HostMediaProcess, lease_id: str) -> None:
-    global IMAGE_ENGINE_PROCESS, IMAGE_GPU_LEASE_ID
+    global IMAGE_ENGINE_PROCESS, IMAGE_GPU_LEASE_ID, IMAGE_ENGINE_ERROR
     process.wait()
     with IMAGE_ENGINE_LOCK:
         if IMAGE_ENGINE_STOPPING:
@@ -4435,6 +4447,7 @@ def _watch_image_engine(process: HostMediaProcess, lease_id: str) -> None:
         if IMAGE_ENGINE_PROCESS is not process or IMAGE_GPU_LEASE_ID != lease_id:
             return
         IMAGE_ENGINE_PROCESS = None
+        IMAGE_ENGINE_ERROR = process.exit_detail or "ComfyUI exited unexpectedly. Check Local AppData/Ariadne/logs/native-comfy.log."
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         if image_engine_status().get("state") != "online":
@@ -4574,7 +4587,7 @@ def update_media_workspace_session(body: dict[str, object]) -> tuple[dict[str, o
         else:
             existing = sessions.get(session_id)
             if existing is None or existing.get("closed_at") is not None:
-                return {"ok": True, "workload": workload, "action": action}, 200
+                return {"ok": False, "message": "Workspace session expired or closed."}, 409
             existing["last_seen"] = now
     delay = MEDIA_WORKSPACE_CLOSE_GRACE_SECONDS if action == "close" else MEDIA_WORKSPACE_TIMEOUT_SECONDS
     _schedule_media_workspace_reconcile(workload, delay)
@@ -4953,6 +4966,10 @@ def _renderer_start_worker(operation_id: str) -> None:
                 return
             if status.get("state") == "error":
                 raise RuntimeError(str(status.get("detail") or "Renderer health check failed."))
+            if isinstance(WAN2GP_PROCESS, HostMediaProcess):
+                reason = WAN2GP_PROCESS.startup_timeout_reason(RENDERER_START_DEADLINE_SECONDS, MEDIA_START_LOG_IDLE_SECONDS)
+                if reason:
+                    raise TimeoutError(f"{reason} Check Local AppData/Ariadne/logs/native-comfy.log, then retry.")
             time.sleep(RENDERER_POLL_INTERVAL_SECONDS)
         raise TimeoutError(f"Renderer did not become ready within {RENDERER_START_DEADLINE_SECONDS:g} seconds.")
     except Exception as exc:

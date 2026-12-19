@@ -196,10 +196,15 @@ impl OllamaSupervisor {
             return RuntimeResponse { v: 1, ok: true, state: "stopped".into(), detail: "Native ComfyUI process tree stopped.".into(), pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
         }
         if let Some(media) = state.media.as_mut() {
-            if media.child.try_wait().ok().flatten().is_none() {
-                return RuntimeResponse { v: 1, ok: true, state: "running".into(), detail: "Native ComfyUI process is running.".into(), pid: Some(media.child.id()), version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
+            match media.child.try_wait() {
+                Ok(None) => return RuntimeResponse { v: 1, ok: true, state: "running".into(), detail: "Native ComfyUI process is running.".into(), pid: Some(media.child.id()), version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None },
+                Ok(Some(status)) => {
+                    let detail = format!("Native ComfyUI exited with {status}. Check Ariadne/logs/native-comfy.log in Local AppData.");
+                    state.media = None;
+                    return RuntimeResponse { v: 1, ok: true, state: "stopped".into(), detail, pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
+                }
+                Err(error) => return RuntimeResponse::error(format!("Cannot inspect native ComfyUI process: {error}")),
             }
-            state.media = None;
         }
         if action == "status" {
             return RuntimeResponse { v: 1, ok: true, state: "stopped".into(), detail: "Native ComfyUI has exited.".into(), pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };

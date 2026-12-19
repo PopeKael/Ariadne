@@ -46,6 +46,16 @@ class MediaWorkspaceLifecycleTests(unittest.TestCase):
                 server.update_media_workspace_session({**body, "action": action})
             self.assertIsNotNone(server.MEDIA_WORKSPACE_SESSIONS["image"]["a" * 32]["closed_at"])
 
+    def test_expired_heartbeat_requests_reregistration(self):
+        with patch.dict(server.MEDIA_WORKSPACE_SESSIONS, {"image": {}}, clear=True), \
+             patch.object(server, "_schedule_media_workspace_reconcile"):
+            body = {"workload": "image", "session_id": "a" * 32}
+            result, status = server.update_media_workspace_session({**body, "action": "heartbeat"})
+            self.assertEqual(status, 409)
+            self.assertFalse(result["ok"])
+            server.update_media_workspace_session({**body, "action": "open"})
+            self.assertEqual(server.update_media_workspace_session({**body, "action": "heartbeat"})[1], 200)
+
     def test_stop_during_video_start_leaves_cleanup_to_start_worker(self):
         with patch.object(server, "NATIVE_VIDEO_ENABLED", True), \
              patch.object(server, "RENDERER_START_THREAD", Mock(is_alive=Mock(return_value=True))), \

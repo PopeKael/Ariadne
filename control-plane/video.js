@@ -27,7 +27,9 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
         }
       }
     } catch (error) {
+      if (error.name === "AbortError") return;
       button.disabled = true;
+      media.render({state: "error", detail: `Cannot read Video runtime status. Check Ariadne connectivity and retry. ${error.message}`});
       feedback.textContent = error.message;
     }
   }

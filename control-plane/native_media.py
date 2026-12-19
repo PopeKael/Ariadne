@@ -3,6 +3,7 @@ import os
 import subprocess
 import time
 import urllib.request
+from pathlib import Path
 
 from ollama_runtime import _request_host_model
 
@@ -28,8 +29,55 @@ class HostMediaProcess:
     def __init__(self, lease_id, endpoint):
         self.lease_id = lease_id
         self.endpoint = endpoint
+        self.started_at = time.monotonic()
+        self.log_path = Path(os.environ.get('LOCALAPPDATA', '')) / 'Ariadne/logs/native-comfy.log'
+        try:
+            self.log_offset = self.log_path.stat().st_size
+        except OSError:
+            self.log_offset = 0
+        self.exit_detail = ''
+        self.startup_stage = 'Launching the managed Python process'
         self.pid = self._request("start_media_process").get("pid")
         self.stopped = False
+
+    def startup_progress(self):
+        """Summarize this launch's native log without exposing its contents."""
+        elapsed = max(0, int(time.monotonic() - self.started_at))
+        stage = self.startup_stage
+        idle = None
+        try:
+            stat = self.log_path.stat()
+            if stat.st_size > self.log_offset:
+                idle = max(0, int(time.time() - stat.st_mtime))
+                with self.log_path.open('rb') as log:
+                    log.seek(max(self.log_offset, stat.st_size - 65536))
+                    lines = log.read(65536).decode('utf-8', errors='replace').lower().splitlines()
+                if stage == 'Launching the managed Python process':
+                    stage = 'Loading Python and ComfyUI dependencies'
+                for line in lines:
+                    if 'device: ' in line or 'total vram' in line:
+                        stage = 'Initializing the AMD GPU backend'
+                    elif 'import times for custom nodes' in line:
+                        stage = 'Finishing ComfyUI initialization'
+                    elif 'starting server' in line or 'to see the gui' in line:
+                        stage = 'Starting the ComfyUI HTTP listener'
+        except OSError:
+            pass
+        self.startup_stage = stage
+        return {'stage': stage, 'elapsed_seconds': elapsed, 'log_idle_seconds': idle}
+
+    def startup_timeout_reason(self, maximum_seconds, idle_seconds):
+        """Bound startup while allowing slow native imports and GPU initialization."""
+        progress = self.startup_progress()
+        elapsed = time.monotonic() - self.started_at
+        idle = progress['log_idle_seconds']
+        if idle is None:
+            idle = elapsed
+        if elapsed >= maximum_seconds:
+            return f'ComfyUI exceeded the {maximum_seconds:g}-second startup limit.'
+        if idle >= idle_seconds:
+            return f'ComfyUI produced no startup log activity for {idle_seconds:g} seconds.'
+        return None
 
     def _request(self, kind):
         return _request_host_model(kind, endpoint=self.endpoint, lease_id=self.lease_id,
@@ -38,8 +86,10 @@ class HostMediaProcess:
     def poll(self):
         if self.stopped:
             return 0
-        if self._request("status_media_process").get("state") == "running":
+        status = self._request("status_media_process")
+        if status.get("state") == "running":
             return None
+        self.exit_detail = status.get('detail') or 'Native ComfyUI exited.'
         self.stopped = True
         return 1
 
