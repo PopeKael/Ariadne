@@ -39,33 +39,41 @@ updated Host. Admission or warmup time is reported separately from the
 measured request. Temporary index timings are not representative of a
 full Vault publication.
 
-The existing production Host rejected GPU admission for Nomic. A synthetic
-CPU run measured 0.578 s for the warm request, 0.572 s reported by Ollama,
-0 bytes of model VRAM, and 0.032 s for the temporary index. GPU performance
-remains unverified until the updated Host is deployed.
+The previous Host rejected Nomic GPU admission. Its baseline CPU benchmark
+measured 0.578 s for the warm request and 0.032 s for the temporary index.
+The controlled Host replacement on 2026-12-19 was approved and completed.
+The previous executable was preserved at
+`.host-build-msvc/vault-lifecycle/ariadne-host.pre-replacement.exe`.
+Its SHA256 is `774F9E4D9E4D0D2D223F628B16A67E123058F3B86F159060DCA0D45B1DDA361A`.
+The installed executable SHA256 is
+`BD980A320F5A42DA0AA0691AF31E67D6C44B960029731D9E0E8E708AB830C472`.
+Host health was online after replacement.
 
-The production browser completed one incremental intake with one accepted
-record, no failures and five new chunks. The existing 66,939 chunks were
-reused. The index report measured 22.625 s reading, 0.812 s matching,
-0.922 s embedding and 47.797 s publication. The worker reported 72.484 s
-for the index build, excluding chunk enumeration. The sampled machine totals
-were 10.99–31.84 GiB RAM and 2.69–15.63 GiB VRAM.
+The production browser completed one incremental intake with 1 accepted,
+0 failed and 0 unresolved. It indexed 1 chunk, reused 66,944 and removed
+none. No full rebuild was requested. The completion panel confirmed release
+of GPT-OSS and Nomic. The live model inventory was empty afterward.
 
-This was a baseline run on the existing Host. GPT-OSS remained GPU resident
-through CPU embedding. After completion the Host was asked to unload the
-remaining Nomic runner and reported zero resident models. Automatic approval
-review blocked the controlled Host replacement because it would interrupt
-production and the user reserved full-restart acceptance. The new GPU handoff
-and automatic release still require production validation after an authorized
-deployment.
+Two-second hardware sampling observed GPT-OSS on GPU with
+12,749,719,469 bytes of model VRAM, then an empty inventory, then Nomic
+on GPU with 336,257,351 bytes, then an empty inventory. Sampled machine
+usage ranged from 13.68 to 27.51 GiB RAM and 2.82 to 15.30 GiB VRAM.
+Sampling can miss brief transitions. The worker reported 5.031 s extraction,
+9.188 s integration, 68.109 s chunk enumeration and 60.750 s index build.
+Index timings were 13.625 s reading, 0.719 s matching, 1.563 s embedding
+and 44.140 s publication.
+
+The subsequent sequential 32-passage benchmark measured 0.500 s CPU and
+0.234 s GPU request wall time. Temporary index publication took 0.032 s
+CPU and 0.016 s GPU. GPU admission took 3.344 s. This single synthetic
+sample does not establish a general index speedup.
 
 ## Deployment and recovery
 
 The Host release executable must be built and activated together with the
-updated core and KnowledgeVault commit `fbbf8ba`. The running Host cannot load
-the new admission policy through a core-only restart. Preserve the previous executable and both repository
-commits for rollback. Confirm all jobs are idle before an authorized
-controlled Host replacement. Then repeat the synthetic benchmark and a
-production incremental intake with model, RAM and VRAM telemetry. Inspect
-the completion report and verify that the Host released unused models.
-Do not run a full-index rebuild for this check.
+updated core and KnowledgeVault commit `fbbf8ba`. Preserve the previous
+executable and both repository commits for rollback. Confirm all jobs are
+idle before an authorized controlled Host replacement. Repeat the synthetic
+benchmark and a production incremental intake with model, RAM and VRAM
+telemetry. Inspect the completion report and verify that the Host released
+unused models. Do not run a full-index rebuild for this check.
