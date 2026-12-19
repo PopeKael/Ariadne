@@ -51,7 +51,7 @@ class HostMediaProcess:
             raise
         if startup_trace:
             startup_trace.mark('host_spawn_owned', child_pid=self.pid)
-            startup_trace.observe(self.log_path, self.log_offset)
+            startup_trace.observe(self.log_path, self.log_offset, self.pid)
 
     def startup_progress(self):
         """Summarize this launch's native log without exposing its contents."""

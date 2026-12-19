@@ -92,7 +92,7 @@ from coding_agent import (
 )
 from avatar_events import clear_status, emit, emit_say, emit_state, host_status
 from native_media import HostMediaProcess, release_comfy_models
-from image_startup_trace import ImageStartupTrace
+from media_startup_trace import ImageStartupTrace, VideoStartupTrace
 import native_video
 from librarian_events import LibrarianEventStream
 from librarian_harness import (
@@ -653,6 +653,7 @@ ARIADNE_DELEGATION: dict[str, object] = {"state": "ARIADNE_ACTIVE", "operation_i
 GPU_VAULT_RESERVATION: str | None = None
 GPU_ADMISSION_WAIT_SECONDS = max(5.0, float(os.environ.get("ARIADNE_GPU_ADMISSION_WAIT", "45")))
 RENDERER_START_THREAD: threading.Thread | None = None
+RENDERER_START_TRACE: VideoStartupTrace | None = None
 RENDERER_STOP_THREAD: threading.Thread | None = None
 RENDERER_OPERATION_ID: str | None = None
 RENDERER_STOP_REQUESTED = False
@@ -3210,19 +3211,29 @@ def wan2gp_status(*, ignore_transition: bool = False) -> dict[str, object]:
             "lifecycle_state": RENDERER_LIFECYCLE_STATE,
             "detail": GPU_TRANSITION_DETAIL,
             "gpu": transition,
-            **({"startup": WAN2GP_PROCESS.startup_progress()} if isinstance(WAN2GP_PROCESS, HostMediaProcess) else {}),
+            **({"startup": RENDERER_START_TRACE.progress()} if RENDERER_START_TRACE and transition["transition_state"] in {"HOST_GPU_ADMISSION", "STARTING_BACKEND", "WAITING_FOR_HEALTH"} else {}),
         }
     if NATIVE_VIDEO_ENABLED:
         process = WAN2GP_PROCESS
         if process is not None and process.poll() is None:
+            trace = process.startup_trace
+            probe_started = time.monotonic() if trace else None
             try:
                 system = json_http(f"{IMAGE_ENGINE_URL}/system_stats")
+                if trace:
+                    trace.health_probe((time.monotonic() - probe_started) * 1000)
+                    devices = system.get('devices') or []
+                    trace.once('backend_devices_reported', devices=[{
+                        'type': str(device.get('type', ''))[:32], 'vram_total': device.get('vram_total')
+                    } for device in devices if isinstance(device, dict)][:8])
                 job = VIDEO_JOBS.snapshot() or {}
                 busy = job.get("state") in {"queued", "running"}
                 return {"state": "online", "lifecycle_state": "BUSY" if busy else "READY", "detail": "Native Windows ComfyUI video backend ready.",
                         "renderer": {"online": True, "device": system.get("devices"), "system": system}, "gpu": transition}
-            except (OSError, ValueError, TypeError, urllib.error.URLError):
-                return {"state": "starting", "lifecycle_state": "WAITING_FOR_HEALTH", "detail": "Native ComfyUI is starting.", "startup": process.startup_progress(), "gpu": transition}
+            except (OSError, ValueError, TypeError, urllib.error.URLError) as exc:
+                if trace:
+                    trace.health_probe((time.monotonic() - probe_started) * 1000, exc)
+                return {"state": "starting", "lifecycle_state": "WAITING_FOR_HEALTH", "detail": "Native ComfyUI is starting.", "startup": trace.progress() if trace else process.startup_progress(), "gpu": transition}
         if process is not None:
             return {"state": "error", "lifecycle_state": "ERROR", "detail": process.exit_detail or "Native ComfyUI exited. Check Local AppData/Ariadne/logs/native-comfy.log.", "gpu": transition}
         if RENDERER_LIFECYCLE_STATE == "ERROR" and RENDERER_LIFECYCLE_ERROR:
@@ -4551,13 +4562,13 @@ def generate_native_video(body, on_progress=None):
         return {"ok": False, "message": str(exc)}, 500
 
 
-def _start_wan2gp_backend() -> dict[str, object]:
+def _start_wan2gp_backend(startup_trace=None) -> dict[str, object]:
     global WAN2GP_PROCESS
     if NATIVE_VIDEO_ENABLED:
         if not RENDERER_GPU_LEASE_ID:
             return {"ok": False, "message": "Native video requires a Host GPU lease."}
         try:
-            WAN2GP_PROCESS = HostMediaProcess(RENDERER_GPU_LEASE_ID, OLLAMA_URL)
+            WAN2GP_PROCESS = HostMediaProcess(RENDERER_GPU_LEASE_ID, OLLAMA_URL, startup_trace=startup_trace)
         except RuntimeError as exc:
             return {"ok": False, "message": str(exc)}
         return {"ok": True, "wan2gp": {"state": "starting"}}
@@ -4643,7 +4654,7 @@ def _start_wan2gp_backend() -> dict[str, object]:
         return start_renderer_backend()
 
 
-def _renderer_start_worker(operation_id: str) -> None:
+def _renderer_start_worker(operation_id: str, trace=None) -> None:
     global GPU_OWNER, GPU_TRANSITION_STATE, GPU_TRANSITION_DETAIL, GPU_TRANSITION_OPERATION
     global GPU_TRANSITION_STARTED_AT, RENDERER_LIFECYCLE_STATE, RENDERER_LIFECYCLE_ERROR
     global RENDERER_GPU_LEASE_ID
@@ -4661,10 +4672,14 @@ def _renderer_start_worker(operation_id: str) -> None:
             raise RuntimeError("Renderer startup was cancelled.")
         # Rust Host performs the exclusive-lease check against active model and
         # GPU-workload leases. Python counters remain diagnostic only.
+        if trace:
+            trace.mark('host_admission_requested', operation_id=operation_id)
         gpu_lease_id = host_acquire_gpu_lease(
             "renderer", OLLAMA_URL,
             min_free_bytes=int(RENDERER_MIN_FREE_VRAM_GB * 1024**3),
         )
+        if trace:
+            trace.mark('host_admission_granted', lease_id=gpu_lease_id)
         RENDERER_GPU_LEASE_ID = gpu_lease_id
         if RENDERER_STOP_REQUESTED:
             raise RuntimeError("Renderer startup was cancelled.")
@@ -4674,7 +4689,7 @@ def _renderer_start_worker(operation_id: str) -> None:
             GPU_TRANSITION_DETAIL = "Starting native ComfyUI for Video." if NATIVE_VIDEO_ENABLED else "Starting or adopting Ubuntu 24.04 for the renderer."
             RENDERER_LIFECYCLE_STATE = GPU_TRANSITION_STATE
         backend_start_attempted = True
-        result = _start_wan2gp_backend()
+        result = _start_wan2gp_backend(trace) if trace else _start_wan2gp_backend()
         if not result.get("ok"):
             raise RuntimeError(str(result.get("message") or "Renderer backend start failed."))
 
@@ -4695,6 +4710,8 @@ def _renderer_start_worker(operation_id: str) -> None:
                     int(RENDERER_MIN_FREE_VRAM_GB * 1024**3),
                     OLLAMA_URL,
                 )
+                if trace:
+                    trace.mark('gpu_reserve_verified')
                 with GPU_ARBITRATION_LOCK:
                     if RENDERER_STOP_REQUESTED:
                         raise RuntimeError("Renderer startup was cancelled.")
@@ -4705,6 +4722,8 @@ def _renderer_start_worker(operation_id: str) -> None:
                     GPU_TRANSITION_STARTED_AT = None
                     RENDERER_LIFECYCLE_STATE = status.get("lifecycle_state", "READY")
                     RENDERER_LIFECYCLE_ERROR = None
+                if trace:
+                    trace.mark('workspace_ready')
                 log_renderer_lifecycle("start_complete", operation_id=operation_id, elapsed_seconds=round(time.monotonic() - started, 2), final=status)
                 announce_media_lifecycle("Video", str(status.get("lifecycle_state") or "READY"), str(status.get("detail") or "Video renderer is ready."))
                 if NATIVE_VIDEO_ENABLED and isinstance(WAN2GP_PROCESS, HostMediaProcess):
@@ -4720,6 +4739,9 @@ def _renderer_start_worker(operation_id: str) -> None:
             time.sleep(RENDERER_POLL_INTERVAL_SECONDS)
         raise TimeoutError(f"Renderer did not become ready within {RENDERER_START_DEADLINE_SECONDS:g} seconds.")
     except Exception as exc:
+        if trace:
+            trace.mark('startup_failed', error=type(exc).__name__, cancelled=RENDERER_STOP_REQUESTED)
+            trace.end_observation()
         # A failed post-load reserve check (or startup health check) must not
         # leave an unleased renderer consuming GPU memory.
         if backend_start_attempted:
@@ -4731,8 +4753,12 @@ def _renderer_start_worker(operation_id: str) -> None:
         if gpu_lease_id:
             try:
                 host_release_gpu_lease(gpu_lease_id, OLLAMA_URL)
+                if trace:
+                    trace.mark('gpu_lease_released', reason='startup_cleanup')
             except Exception as lease_exc:
                 release_error = lease_exc
+                if trace:
+                    trace.mark('gpu_lease_release_failed', error=type(lease_exc).__name__)
         RENDERER_GPU_LEASE_ID = gpu_lease_id if release_error else None
         with GPU_ARBITRATION_LOCK:
             GPU_OWNER = "TRANSITION" if release_error else "NONE"
@@ -4753,7 +4779,7 @@ def _watch_native_video(process: HostMediaProcess) -> None:
     process.wait()
     while WAN2GP_PROCESS is process:
         if not renderer_is_busy():
-            stop_wan2gp()
+            stop_wan2gp(reason='process_exit')
             return
         time.sleep(1)
 
@@ -4761,6 +4787,7 @@ def _watch_native_video(process: HostMediaProcess) -> None:
 def start_wan2gp(*, allow_handoff_recovery: bool = False) -> dict[str, object]:
     global GPU_OWNER, GPU_TRANSITION_STATE, GPU_TRANSITION_DETAIL, GPU_TRANSITION_OPERATION
     global GPU_TRANSITION_STARTED_AT, RENDERER_START_THREAD, RENDERER_OPERATION_ID
+    global RENDERER_START_TRACE
     global RENDERER_LIFECYCLE_STATE, RENDERER_LIFECYCLE_ERROR, RENDERER_STOP_REQUESTED
     with GPU_ARBITRATION_LOCK:
         delegation_state = str(ARIADNE_DELEGATION.get("state") or "")
@@ -4777,6 +4804,7 @@ def start_wan2gp(*, allow_handoff_recovery: bool = False) -> dict[str, object]:
         if GPU_OWNER != "NONE":
             return {"ok": False, "message": f"GPU is owned or transitioning to {GPU_OWNER.lower()}.", "wan2gp": current}
         operation_id = uuid.uuid4().hex
+        RENDERER_START_TRACE = VideoStartupTrace() if NATIVE_VIDEO_ENABLED else None
         GPU_OWNER = "TRANSITION"
         GPU_TRANSITION_STATE = "HOST_GPU_ADMISSION"
         GPU_TRANSITION_DETAIL = "Preparing an exclusive GPU lease for video rendering."
@@ -4787,7 +4815,7 @@ def start_wan2gp(*, allow_handoff_recovery: bool = False) -> dict[str, object]:
         RENDERER_LIFECYCLE_STATE = "STARTING_BACKEND" if NATIVE_VIDEO_ENABLED else "STARTING_WSL"
         RENDERER_LIFECYCLE_ERROR = None
         log_renderer_lifecycle("start_requested", operation_id=operation_id, prior=current)
-        RENDERER_START_THREAD = threading.Thread(target=_renderer_start_worker, args=(operation_id,), daemon=True, name="ariadne-renderer-start")
+        RENDERER_START_THREAD = threading.Thread(target=_renderer_start_worker, args=(operation_id, RENDERER_START_TRACE), daemon=True, name="ariadne-renderer-start")
         RENDERER_START_THREAD.start()
         announce_media_lifecycle("Video", RENDERER_LIFECYCLE_STATE, "Preparing the video renderer and shared GPU.")
         return {"ok": True, "operation_id": operation_id, "wan2gp": wan2gp_status()}
@@ -4850,6 +4878,8 @@ def _renderer_stop_worker(operation_id: str) -> None:
                 gpu_lease_id = RENDERER_GPU_LEASE_ID
                 if gpu_lease_id:
                     host_release_gpu_lease(gpu_lease_id, OLLAMA_URL)
+                    if RENDERER_START_TRACE:
+                        RENDERER_START_TRACE.mark('gpu_lease_released', reason='stop')
                 RENDERER_GPU_LEASE_ID = None
                 with GPU_ARBITRATION_LOCK:
                     GPU_OWNER = "NONE"
@@ -4889,7 +4919,7 @@ def _renderer_stop_worker(operation_id: str) -> None:
         announce_media_lifecycle("Video", "ERROR", f"Video renderer shutdown failed: {exc}")
 
 
-def stop_wan2gp(*, wait: bool = False) -> dict[str, object]:
+def stop_wan2gp(*, wait: bool = False, reason: str = 'requested') -> dict[str, object]:
     global GPU_OWNER, GPU_TRANSITION_STATE, GPU_TRANSITION_DETAIL, GPU_TRANSITION_OPERATION
     global GPU_TRANSITION_STARTED_AT, RENDERER_STOP_THREAD, RENDERER_OPERATION_ID, RENDERER_STOP_REQUESTED
     if NATIVE_VIDEO_ENABLED and (VIDEO_JOBS.snapshot() or {}).get("state") in {"queued", "running"}:
@@ -4905,6 +4935,9 @@ def stop_wan2gp(*, wait: bool = False) -> dict[str, object]:
             # Startup owns cleanup until it exits. A second worker could
             # stop and release the same lease concurrently.
             RENDERER_STOP_REQUESTED = True
+            if RENDERER_START_TRACE:
+                RENDERER_START_TRACE.mark('stop_requested', reason=reason, during_start=True)
+                RENDERER_START_TRACE.end_observation()
             return {"ok": True, "message": "Video startup cancellation requested.", "wan2gp": wan2gp_status()}
         renderer_active = bool(RENDERER_GPU_LEASE_ID) or GPU_OWNER == "RENDERER" or stop_thread_active or start_thread_active
         transition_active = bool(RENDERER_GPU_LEASE_ID) or GPU_OWNER == "RENDERER"
@@ -4917,6 +4950,9 @@ def stop_wan2gp(*, wait: bool = False) -> dict[str, object]:
                 GPU_OWNER = "NONE"
             return {"ok": True, "wan2gp": current}
         RENDERER_STOP_REQUESTED = True
+        if RENDERER_START_TRACE:
+            RENDERER_START_TRACE.mark('stop_requested', reason=reason, during_start=False)
+            RENDERER_START_TRACE.end_observation()
         if stop_thread_active:
             result = {"ok": True, "wan2gp": wan2gp_status()}
         else:

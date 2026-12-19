@@ -97,7 +97,7 @@ struct ManagedMedia {
     started_at: Instant,
 }
 
-struct ImageExit {
+struct MediaExit {
     lease_id: String,
     owner_pid: u32,
     detail: String,
@@ -165,7 +165,8 @@ impl Drop for ManagedRuntime {
 struct State {
     runtime: Option<ManagedRuntime>,
     media: Option<ManagedMedia>,
-    last_image_exit: Option<ImageExit>,
+    last_image_exit: Option<MediaExit>,
+    last_video_exit: Option<MediaExit>,
     desired: Option<(String, String, Vec<String>)>,
     last_reconcile: Option<Instant>,
     reconcile_failures: u32,
@@ -200,10 +201,9 @@ impl OllamaSupervisor {
             return RuntimeResponse::error("Another client owns native ComfyUI.");
         }
         if action == "stop" {
-            if !video {
-                if let Some(media) = state.media.as_ref() {
-                    log_line(&format!("Image process stop requested: PID {}, lease {lease_id}, elapsed_ms {:.1}.", media.child.id(), media.started_at.elapsed().as_secs_f64() * 1000.0));
-                }
+            if let Some(media) = state.media.as_ref() {
+                let kind = if video { "Video" } else { "Image" };
+                log_line(&format!("{kind} process stop requested: PID {}, lease {lease_id}, elapsed_ms {:.1}.", media.child.id(), media.started_at.elapsed().as_secs_f64() * 1000.0));
             }
             state.media = None; // Closing the job stops the complete process tree.
             return RuntimeResponse { v: 1, ok: true, state: "stopped".into(), detail: "Native ComfyUI process tree stopped.".into(), pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
@@ -213,14 +213,14 @@ impl OllamaSupervisor {
                 Ok(None) => return RuntimeResponse { v: 1, ok: true, state: "running".into(), detail: "Native ComfyUI process is running.".into(), pid: Some(media.child.id()), version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None },
                 Ok(Some(status)) => {
                     let mut detail = format!("Native ComfyUI exited with {status}. Check Ariadne/logs/native-comfy.log in Local AppData.");
-                    if !video {
-                        let pid = media.child.id();
-                        let elapsed = media.started_at.elapsed().as_secs_f64() * 1000.0;
-                        let code = status.code().map(|c| format!("0x{:08X}", c as u32)).unwrap_or_else(|| "unavailable".into());
-                        log_line(&format!("Image process exited: PID {pid}, lease {lease_id}, code {code}, elapsed_ms {elapsed:.1}."));
-                        detail = format!("{detail} PID {pid}, code {code}, elapsed {elapsed:.1} ms.");
-                        state.last_image_exit = Some(ImageExit { lease_id: lease_id.into(), owner_pid, detail: detail.clone() });
-                    }
+                    let pid = media.child.id();
+                    let elapsed = media.started_at.elapsed().as_secs_f64() * 1000.0;
+                    let code = status.code().map(|c| format!("0x{:08X}", c as u32)).unwrap_or_else(|| "unavailable".into());
+                    let kind = if video { "Video" } else { "Image" };
+                    log_line(&format!("{kind} process exited: PID {pid}, lease {lease_id}, code {code}, elapsed_ms {elapsed:.1}."));
+                    detail = format!("{detail} PID {pid}, code {code}, elapsed {elapsed:.1} ms.");
+                    let exit = Some(MediaExit { lease_id: lease_id.into(), owner_pid, detail: detail.clone() });
+                    if video { state.last_video_exit = exit; } else { state.last_image_exit = exit; }
                     state.media = None;
                     return RuntimeResponse { v: 1, ok: true, state: "stopped".into(), detail, pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
                 }
@@ -228,8 +228,9 @@ impl OllamaSupervisor {
             }
         }
         if action == "status" {
-            if !video {
-                if let Some(exit) = state.last_image_exit.as_ref().filter(|exit| exit.lease_id == lease_id && exit.owner_pid == owner_pid) {
+            {
+                let last_exit = if video { &state.last_video_exit } else { &state.last_image_exit };
+                if let Some(exit) = last_exit.as_ref().filter(|exit| exit.lease_id == lease_id && exit.owner_pid == owner_pid) {
                     return RuntimeResponse { v: 1, ok: true, state: "stopped".into(), detail: exit.detail.clone(), pid: None, version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None };
                 }
             }
@@ -296,10 +297,9 @@ impl OllamaSupervisor {
             }
         };
         let pid = child.id();
-        if !video {
-            state.last_image_exit = None;
-            log_line(&format!("Image process launch owned: PID {pid}, lease {lease_id}, spawn_and_job_ms {:.1}.", spawn_started.elapsed().as_secs_f64() * 1000.0));
-        }
+        let kind = if video { "Video" } else { "Image" };
+        if video { state.last_video_exit = None; } else { state.last_image_exit = None; }
+        log_line(&format!("{kind} process launch owned: PID {pid}, lease {lease_id}, spawn_and_job_ms {:.1}.", spawn_started.elapsed().as_secs_f64() * 1000.0));
         state.media = Some(ManagedMedia { child, job: job.0 as isize, lease_id: lease_id.into(), owner_pid, started_at: spawn_started });
         log_line(&format!("Started native ComfyUI PID {pid} under media lease {lease_id}."));
         RuntimeResponse { v: 1, ok: true, state: "running".into(), detail: "Native ComfyUI process started.".into(), pid: Some(pid), version: None, models: Vec::new(), lease_id: Some(lease_id.into()), residency: None }

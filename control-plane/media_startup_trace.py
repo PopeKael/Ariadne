@@ -1,4 +1,4 @@
-"""Best-effort, Image-only startup evidence. No extra health or GPU requests."""
+"""Best-effort media startup evidence. No extra health or GPU requests."""
 import json
 import os
 from pathlib import Path
@@ -7,11 +7,14 @@ import time
 import uuid
 
 
-class ImageStartupTrace:
-    def __init__(self):
+class MediaStartupTrace:
+    def __init__(self, workload):
+        if workload not in ('image', 'video'):
+            raise ValueError('Unsupported media workload')
+        self.workload = workload
         self.origin = time.monotonic()
         self.run_id = uuid.uuid4().hex
-        self.path = Path(os.environ.get('LOCALAPPDATA', '')) / 'Ariadne/logs/image-startup' / (self.run_id + '.jsonl')
+        self.path = Path(os.environ.get('LOCALAPPDATA', '')) / ('Ariadne/logs/' + workload + '-startup') / (self.run_id + '.jsonl')
         self.lock = threading.RLock()
         self.seen = set()
         self.done = threading.Event()
@@ -21,11 +24,30 @@ class ImageStartupTrace:
         self.log_path = None
         self.offset = 0
         self.pending = b''
+        self.last_output_at = None
+        self.root_pid = None
+        self.next_sample_at = None
+        self.stage = 'Preparing the workspace'
         self.mark('start_requested')
 
     def mark(self, phase, **detail):
         # Diagnostics must never prevent startup or resource release.
         with self.lock:
+            stages = {
+                'host_admission_requested': 'Requesting Rust Host GPU admission',
+                'host_admission_granted': 'Launching the managed ComfyUI process',
+                'host_spawn_owned': 'Loading Python and ComfyUI dependencies',
+                'pytorch_version_reported': 'Initializing ComfyUI and the GPU backend',
+                'gpu_device_reported': 'GPU detected, loading ComfyUI components',
+                'comfyui_version_reported': 'Loading ComfyUI components',
+                'custom_nodes_reported': 'Finishing custom-node initialization',
+                'http_server_starting': 'Starting the ComfyUI HTTP listener',
+                'http_listener_announced': 'Checking backend readiness',
+                'health_ready': 'Verifying the GPU reserve',
+                'workspace_ready': 'Ready',
+            }
+            if self.workload == 'video' and phase in stages:
+                self.stage = stages[phase]
             row = {'run_id': self.run_id, 'pid': os.getpid(), 'wall_time_unix_ms': int(time.time() * 1000),
                    'elapsed_ms': round((time.monotonic() - self.origin) * 1000, 3),
                    'phase': phase, 'detail': detail}
@@ -42,13 +64,29 @@ class ImageStartupTrace:
                 self.seen.add(phase)
                 self.mark(phase, **detail)
 
-    def observe(self, path, offset):
+    def observe(self, path, offset, root_pid=None):
         self.log_path, self.offset = path, offset
-        threading.Thread(target=self._observe_loop, daemon=True, name='ariadne-image-startup-log').start()
+        self.root_pid = root_pid
+        self.next_sample_at = time.monotonic() + 5
+        threading.Thread(target=self._observe_loop, daemon=True, name=f'ariadne-{self.workload}-startup-log').start()
+
+    def progress(self):
+        with self.lock:
+            return {'stage': self.stage, 'elapsed_seconds': max(0, time.monotonic() - self.origin),
+                    'log_idle_seconds': None if self.last_output_at is None else max(0, int(time.monotonic() - self.last_output_at))}
 
     def _observe_loop(self):
         while not self.done.is_set():
             self.observe_log()
+            if self.workload == 'video' and self.next_sample_at is not None and time.monotonic() >= self.next_sample_at:
+                self.next_sample_at = time.monotonic() + 15
+                try:
+                    from media_startup_metrics import process_tree_sample
+                    counters = process_tree_sample(self.root_pid)
+                except Exception:
+                    counters = {}
+                self.mark('startup_sample', log_idle_seconds=round(time.monotonic() - (self.last_output_at or self.origin), 1),
+                          **counters)
             self.done.wait(0.5)
 
     def observe_log(self):
@@ -68,6 +106,7 @@ class ImageStartupTrace:
                 return
             if not data:
                 return
+            self.last_output_at = time.monotonic()
             self.once('native_log_first_output', observed=True)
             lines = (self.pending + data).split(b'\n')
             self.pending = lines.pop()[-4096:]
@@ -103,3 +142,13 @@ class ImageStartupTrace:
     def end_observation(self):
         self.observe_log()
         self.done.set()
+
+
+class ImageStartupTrace(MediaStartupTrace):
+    def __init__(self):
+        super().__init__('image')
+
+
+class VideoStartupTrace(MediaStartupTrace):
+    def __init__(self):
+        super().__init__('video')

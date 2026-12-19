@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from image_startup_trace import ImageStartupTrace
+from media_startup_trace import ImageStartupTrace
 from native_media import HostMediaProcess
 
 
