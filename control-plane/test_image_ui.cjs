@@ -17,9 +17,12 @@ const context = {
   localStorage: { setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) },
   Date,
 };
+context.window = {ariadneWorkspaceRuntime: {define(_name, factory) {
+  factory({document: context.document, window: context.window, fetch: () => new Promise(() => {})});
+}}};
 // Exercise the real rendering code with responses arriving out of order.
 vm.runInNewContext(source.slice(0, source.indexOf('  window.addEventListener')) +
-  '\nglobalThis.renderJob = renderJob;\n})();', context);
+  '\nglobalThis.renderJob = renderJob;\nreturn {};\n});', context);
 const completed = { id: 'job', state: 'completed', stage: 'Complete', result: {
   ok: true, message: 'Saved', model: 'SDXL', seed: 42,
   image: { url: '/api/sequence/projects/test/assets/image/content', width: 1280, height: 720 },
@@ -44,16 +47,18 @@ function page() {
     });
     return fields.get(key);
   }
-  vm.runInNewContext(source, {
+  const sandbox = {
     document: { querySelector: field },
     localStorage: {
       getItem: k => storage.get(k) || null,
       setItem: (k, v) => storage.set(k, v),
       removeItem: k => storage.delete(k),
     },
-    window: { addEventListener() {}, setInterval() {} },
+    window: { addEventListener() {}, setInterval() {}, ariadneMediaWorkspace: {create: () => ({resume() {}, render() {}, suspend() {}})} },
     fetch: () => new Promise(() => {}),
-  });
+  };
+  sandbox.window.ariadneWorkspaceRuntime = {define(_name, factory) { factory({...sandbox}); }};
+  vm.runInNewContext(source, sandbox);
   return field;
 }
 const beforeRefresh = page();

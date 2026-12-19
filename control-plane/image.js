@@ -31,6 +31,7 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
   const progressBar = document.querySelector("#image-progress-bar");
   const progressStage = document.querySelector("#image-stage");
   const progressElapsed = document.querySelector("#image-elapsed");
+  const monitor = window.ariadneJobMonitor?.(document.querySelector('#image-job-monitor'), window, fetch, 'image');
 
   function renderJob(job) {
     if (!job) return;
@@ -38,6 +39,7 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
     // A cached runtime snapshot must never roll a terminal job back to running,
     // or replace a newly submitted job with the previous completed render.
     if ((terminalJob === job.id && busy) || (activeJob && activeJob !== job.id)) return;
+    monitor?.render(job);
     activeJob = busy ? job.id : null;
     progressPanel.hidden = false;
     progressStage.textContent = `${job.stage}${job.step != null ? ` · step ${job.step} of ${job.total_steps}` : ""}`;

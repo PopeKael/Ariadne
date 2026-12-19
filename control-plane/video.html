@@ -1,48 +1,40 @@
 <!doctype html>
 <html lang="en" class="ariadne-page">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Video Studio · Ariadne</title>
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/workspace.css">
-  <link rel="stylesheet" href="/page-shell.css">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video Studio · Ariadne</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/page-shell.css">
+
 </head>
 <body class="ariadne-page video-page">
-  <div class="workspace-shell">
-    <header class="workspace-hero">
-      <div><span class="workspace-kicker">VIDEO STUDIO</span><h1>Animate a source image.</h1>
-      <p>Generate a local Wan 2.2 clip with native Windows ComfyUI. Outputs are saved in your configured Videos folder.</p></div>
-      <aside class="workspace-hero-aside"><strong>Shared GPU</strong><br>Image and Video share Host admission, one workload at a time.</aside>
-    </header>
-    <main class="workspace-main">
-      <div class="studio-toolbar"><a class="ws-button" href="/create">← Back to Create</a><span id="video-state" role="status">Checking runtime</span><div class="card-actions"><button id="media-start" class="ws-button" type="button">Start process</button><button id="media-stop" class="ws-button" type="button">Stop process</button></div></div>
-      <div class="media-preparation" id="media-preparation" role="status" aria-live="polite">
-        <strong id="media-preparation-title">Preparing the workspace</strong><p id="media-preparation-message">Checking GPU handover and ComfyUI startup…</p><p id="media-preparation-time" aria-live="off" hidden></p>
-      </div>
-      <section class="production-grid">
-        <article class="production-card"><div class="card-body">
-          <h3>Image to video</h3>
-          <div id="media-tools" hidden><form id="video-form" class="image-controls">
-            <label class="field-label" for="source">Source image</label><input id="source" name="image" type="file" accept="image/png,image/jpeg,image/webp" required>
-            <label class="field-label" for="prompt">Motion prompt</label><textarea id="prompt" name="prompt" class="ws-textarea" rows="4" required maxlength="4000"></textarea>
-            <label class="field-label" for="negative">Negative prompt</label><input id="negative" name="negative" class="ws-input" maxlength="2000">
-            <div class="image-options">
-              <div><label class="field-label" for="size">Size</label><select id="size" class="ws-select">
-                <option value="576x384">576 × 384</option><option value="384x576">384 × 576</option><option value="640x384">640 × 384</option><option value="384x640">384 × 640</option><option value="512x512">512 × 512</option><option value="256x256">256 × 256</option>
-              </select></div>
-              <div><label class="field-label" for="frames">Frames</label><select id="frames" name="frames" class="ws-select"><option>49</option><option>25</option><option>81</option><option>9</option></select></div>
-              <div><label class="field-label" for="fps">FPS</label><input id="fps" name="fps" type="number" value="16" min="1" max="30" required class="ws-input"></div>
-              <div><label class="field-label" for="seed">Seed</label><input id="seed" name="seed" type="number" value="42" min="0" required class="ws-input"></div>
-            </div>
-            <label class="field-label" for="audio">Audio track (optional)</label><input id="audio" name="audio" type="file" accept=".wav,.mp3,.flac,.m4a">
-            <button id="render" class="ws-button primary" type="submit" disabled>Generate video</button>
-          </form></div>
-          <p id="feedback" role="status"></p><video id="result" controls hidden style="max-width:100%"></video>
-        </div></article>
-      </section>
-    </main>
-  </div>
-  <script src="/page-shell.js"></script><script src="/media-workspace.js"></script><script src="/video.js"></script>
-</body>
-</html>
+<div class="workspace-shell">
+<header class="workspace-hero"><div><span class="workspace-kicker">VIDEO STUDIO</span><h1>Animate a source image.</h1><p>Local Wan 2.2 image-to-video generation.</p></div>
+<aside class="workspace-hero-aside"><strong>Shared GPU</strong><br>Image and Video share Host admission.</aside></header>
+<main class="workspace-main">
+<div class="studio-toolbar"><a class="ws-button" href="/create">← Back to Create</a><span id="video-state" role="status">Checking runtime</span><div class="card-actions"><button id="media-start" class="ws-button" type="button">Start process</button><button id="media-stop" class="ws-button" type="button">Stop process</button></div></div>
+<div class="media-preparation" id="media-preparation" role="status"><strong id="media-preparation-title">Preparing the workspace</strong><p id="media-preparation-message">Checking GPU handover and ComfyUI startup…</p><p id="media-preparation-time" hidden></p></div>
+<section class="studio-layout">
+<article class="production-card"><div class="card-body"><h3>Production controls</h3>
+<div id="media-tools" hidden><form id="video-form" class="image-controls">
+<label class="field-label" for="source">Source image</label><input id="source" name="image" type="file" accept="image/png,image/jpeg,image/webp" required>
+<label class="field-label" for="prompt">Motion prompt</label><textarea id="prompt" name="prompt" class="ws-textarea" rows="4" required maxlength="4000"></textarea>
+<label class="field-label" for="negative">Negative prompt</label><input id="negative" name="negative" class="ws-input" maxlength="2000">
+<label class="field-label" for="quality">Output quality</label><select id="quality" name="quality" class="ws-select"><option value="production">Production · 1280 × 720 upscale</option><option value="draft">Draft · 640 × 384 native</option><option value="small">Draft · 576 × 384 native</option></select>
+<p id="quality-note" class="field-hint">Production generates 640 × 384, crops to 16:9 and upscales with Lanczos. Native 720p is unverified.</p>
+<div class="image-options"><div><label class="field-label" for="duration">Duration (seconds)</label><input id="duration" name="duration" class="ws-input" type="number" min="1" max="5" step=".25" value="5" required></div>
+<div><label class="field-label" for="fps">Playback FPS</label><input id="fps" name="fps" class="ws-input" type="number" min="1" max="30" value="16" required></div>
+<div><label class="field-label" for="seed">Seed</label><input id="seed" name="seed" class="ws-input" type="number" min="0" value="42" required></div></div>
+<p id="frame-info" class="field-hint"></p>
+<label class="field-label" for="audio">Attach existing soundtrack (optional)</label><input id="audio" name="audio" type="file" accept=".wav,.mp3,.flac,.m4a">
+<p class="field-hint">Generation is silent. Soundtrack attachment does not animate speech or provide lip-sync.</p>
+<button id="render" class="ws-button primary" type="submit" disabled>Generate video</button>
+</form></div></div></article>
+<article class="production-card studio-preview"><div class="card-body"><h3>Preview and job status</h3>
+<img id="source-preview" alt="Selected source image" hidden><video id="result" controls hidden></video>
+<div class="card-actions"><a id="download" class="ws-button" download hidden>Download</a><button id="location" class="ws-button" type="button" hidden>Copy output path</button><button id="cancel" class="ws-button" type="button" hidden>Cancel render</button></div>
+<p id="feedback" role="status"></p><section id="video-monitor" hidden></section><p id="summary" style="white-space:pre-wrap"></p>
+</div></article>
+</section></main></div>
+<script src="/page-shell.js"></script><script src="/media-workspace.js"></script><script src="/media-job-monitor.js"></script><script src="/video.js"></script>
+</body></html>

@@ -11,6 +11,29 @@ import uuid
 from pathlib import Path
 
 MIN_FREE_COMMIT = 2 * 1024**3
+NATIVE_FPS = 16
+
+
+def frames_for_duration(seconds):
+    import math
+    return 4 * math.ceil(max(0, math.ceil(seconds * NATIVE_FPS) - 1) / 4) + 1
+
+
+def probe(path):
+    executable = shutil.which('ffprobe')
+    if not executable:
+        raise RuntimeError('FFprobe is required to verify video output.')
+    result = subprocess.run([executable, '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
+                            check=True, capture_output=True, text=True)
+    data = json.loads(result.stdout)
+    video = next(s for s in data['streams'] if s['codec_type'] == 'video')
+    from fractions import Fraction
+    from math import gcd
+    w, h = video['width'], video['height']
+    divisor = gcd(w, h)
+    return dict(width=w, height=h, aspect_ratio=f'{w//divisor}:{h//divisor}',
+                fps=float(Fraction(video['avg_frame_rate'])), frames=int(video['nb_frames']),
+                duration=float(video['duration']), audio_present=any(s['codec_type']=='audio' for s in data['streams']))
 
 
 def windows_free_commit():
@@ -115,7 +138,8 @@ def upload_image(base, payload, suffix):
 
 
 def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw: None, audio=None, alive=lambda: True,
-           before_save=lambda: None, on_memory_pressure=lambda: None):
+           before_save=lambda: None, on_memory_pressure=lambda: None, client_id=None, cancelled=lambda: False,
+           upscale=False):
     def check_commit():
         available = windows_free_commit()
         if available is not None and available < MIN_FREE_COMMIT:
@@ -123,20 +147,30 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
             raise RuntimeError('Video stopped because Windows commit headroom fell below 2 GiB.')
 
     check_commit()
+    if cancelled():
+        raise RuntimeError('Video cancelled before submission.')
     image = upload_image(base, image_bytes, suffix)
     prefix = "ariadne-video/" + uuid.uuid4().hex
     graph = i2v_workflow(image, options["prompt"], options.get("negative", ""), options["width"],
-                     options["height"], options["frames"], options["fps"], options["seed"], prefix)
-    request = urllib.request.Request(base + "/prompt", data=json.dumps({"prompt": graph}).encode(),
+                     options["height"], options["frames"], NATIVE_FPS, options["seed"], prefix)
+    request = urllib.request.Request(base + "/prompt", data=json.dumps({"prompt": graph, "client_id": client_id,
+                                     "prompt_id": client_id or str(uuid.uuid4())}).encode(),
                                      headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=30) as response:
         submitted = json.load(response)
     prompt_id = submitted.get("prompt_id")
     if not prompt_id:
         raise RuntimeError(f"ComfyUI rejected video workflow: {submitted}")
-    progress(stage="Rendering video")
     deadline = time.monotonic() + 3600
     while time.monotonic() < deadline:
+        if cancelled():
+            # The engine is exclusively owned by this admitted media workload.
+            interrupt = urllib.request.Request(base + '/interrupt', data=b'{}', headers={'Content-Type': 'application/json'})
+            try:
+                urllib.request.urlopen(interrupt, timeout=10).close()
+            finally:
+                on_memory_pressure()
+            raise RuntimeError('Video cancelled; managed engine stopped.')
         check_commit()
         if not alive():
             raise RuntimeError("ComfyUI exited during video generation.")
@@ -159,7 +193,10 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                 for item in items:
                     if not isinstance(item, dict) or not str(item.get("filename", "")).lower().endswith(".mp4"):
                         continue
+                    progress(stage='Releasing models and saving video', step=None, total_steps=None)
                     before_save()
+                    if cancelled():
+                        raise RuntimeError('Video cancelled before saving.')
                     query = urllib.parse.urlencode({key: item.get(key, "") for key in ("filename", "subfolder", "type")})
                     output_dir = Path(output_dir)
                     output_dir.mkdir(parents=True, exist_ok=True)
@@ -167,6 +204,19 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                     with urllib.request.urlopen(base + "/view?" + query, timeout=60) as response:
                         with target.open("xb") as stream:
                             shutil.copyfileobj(response, stream)
+                    if upscale or options['fps'] != NATIVE_FPS:
+                        progress(stage='Upscaling to 720p' if upscale else 'Converting playback frame rate', step=None, total_steps=None)
+                        ffmpeg = shutil.which('ffmpeg')
+                        if not ffmpeg:
+                            raise RuntimeError('FFmpeg is required for production upscaling.')
+                        scaled = target.with_suffix('.scaled.mp4')
+                        try:
+                            subprocess.run([ffmpeg, '-v', 'error', '-y', '-i', str(target),
+                                '-vf', (('crop=640:360,scale=1280:720:flags=lanczos,setsar=1,' if upscale else '') + f"fps={options['fps']}"),
+                                '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(scaled)], check=True, capture_output=True)
+                            os.replace(scaled, target)
+                        finally:
+                            scaled.unlink(missing_ok=True)
                     if audio:
                         audio_name, audio_bytes = audio
                         ffmpeg = shutil.which("ffmpeg")
@@ -179,7 +229,7 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                             try:
                                 subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(target), "-i", str(source),
                                                 "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-                                                "-c:a", "aac", "-shortest", str(muxed)], check=True, capture_output=True)
+                                                "-c:a", "aac", "-af", "apad", "-shortest", str(muxed)], check=True, capture_output=True)
                                 os.replace(muxed, target)
                             finally:
                                 muxed.unlink(missing_ok=True)

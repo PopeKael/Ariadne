@@ -139,8 +139,8 @@
     "/setup": {name: "configuration", scripts: ["/configuration-state.js", "/configuration.js"]},
     "/workshop": {name: "workshop", scripts: ["/workshop.js"]},
     "/create": {name: "create", scripts: ["/create.js"]},
-    "/image": {name: "image", scripts: ["/media-workspace.js", "/image.js"]},
-    "/video": {name: "video", scripts: ["/media-workspace.js", "/video.js"]},
+    "/image": {name: "image", scripts: ["/media-workspace.js", "/media-job-monitor.js", "/image.js"]},
+    "/video": {name: "video", scripts: ["/media-workspace.js", "/media-job-monitor.js", "/video.js"]},
     "/model-lab": {name: "model-lab", scripts: ["/model-lab.js"]}
   };
   const factories = new Map(), instances = new Map(), pages = new Map(), styles = new Map();

@@ -52,6 +52,7 @@
               <div class="image-preview" aria-live="polite"><div id="image-preview-empty" class="image-preview-empty"><span class="preview-mark">◇</span><strong>Your render will appear here</strong><span>PNG output · matching JSON provenance</span></div><img id="image-preview-image" alt="Latest Ariadne image render" hidden><div id="image-preview-meta" class="image-preview-meta" hidden></div><button id="image-accept" class="ws-button primary" type="button" hidden>Accept image into project</button></div>
             </div>
             <div id="image-progress" hidden><strong id="image-stage" role="status"></strong><progress id="image-progress-bar" max="24" style="width:100%"></progress><span id="image-elapsed" class="field-hint"></span></div>
+            <section id="image-job-monitor" hidden></section>
             <span id="image-feedback" class="card-feedback" role="status">Reading the image process lifecycle…</span>
           </div>
         </article>
@@ -59,6 +60,6 @@
     </main>
     <footer class="workspace-footer">Private · Local · Provider-independent by design</footer>
   </div>
-  <script src="/page-shell.js"></script><script src="/media-workspace.js"></script><script src="/image.js"></script>
+  <script src="/page-shell.js"></script><script src="/media-workspace.js"></script><script src="/media-job-monitor.js"></script><script src="/image.js"></script>
 </body>
 </html>

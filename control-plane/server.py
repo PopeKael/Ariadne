@@ -561,8 +561,8 @@ ORACLE_GENERATION_LOCK = threading.Lock()
 ORACLE_GENERATIONS: dict[str, dict[str, object]] = {}
 IMAGE_GENERATION_LOCK = threading.Lock()
 IMAGE_GENERATION_ACTIVE = False
-IMAGE_JOBS = ImageJobs()
-VIDEO_JOBS = ImageJobs("video")
+IMAGE_JOBS = ImageJobs(archive=ROOT / 'runtime/media-jobs/image')
+VIDEO_JOBS = ImageJobs("video", archive=ROOT / 'runtime/media-jobs/video')
 MUSIC_GENERATION_LOCK = threading.Lock()
 MUSIC_GENERATION_ACTIVE = False
 MUSIC_JOBS_LOCK = threading.RLock()
@@ -4514,6 +4514,7 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
                 "job_id": prompt_id,
                 "model": model["name"],
                 "seed": seed,
+                "resource_status": "Models unloaded; Host reserve verified. Process lease remains until stopped.",
                 "project": project_id or None,
                 "asset": asset,
                 "image": {"filename": target.name, "url": output_url, "path": str(target), "width": width, "height": height},
@@ -4534,12 +4535,22 @@ def generate_native_video(body, on_progress=None):
     try:
         width, height = int(fields.get("width", 576)), int(fields.get("height", 384))
         frames, fps = int(fields.get("frames", 49)), int(fields.get("fps", 16))
+        if fields.get('duration'):
+            duration = float(fields['duration'])
+            if not 1 <= duration <= 5:
+                raise ValueError('Duration must be between one and five seconds.')
+            frames = native_video.frames_for_duration(duration)
         seed = int(fields.get("seed", 42))
         prompt = str(fields.get("prompt", "")).strip()
         if not prompt or len(prompt) > 4000 or len(fields.get("negative", "")) > 2000:
             raise ValueError("Enter a prompt of up to 4000 characters.")
+        production = fields.get('quality') == 'production'
         if width not in (256, 384, 512, 576, 640) or height not in (256, 384, 512, 576, 640):
             raise ValueError("Choose supported dimensions.")
+        if production and (width, height) != (640, 384):
+            raise ValueError('Production uses 640 × 384 generation with explicit 720p upscaling.')
+        if production and frames < 81:
+            raise ValueError('Production requires at least five seconds at native 16 fps.')
         if not 1 <= frames <= 81 or (frames - 1) % 4 or not 1 <= fps <= 30 or not 0 <= seed < 2**63:
             raise ValueError("Frames must be 4n+1 up to 81, with a valid FPS and seed.")
         image_name, image = body["image"]
@@ -4552,12 +4563,24 @@ def generate_native_video(body, on_progress=None):
         options = dict(prompt=prompt, negative=fields.get("negative", ""), width=width, height=height,
                        frames=frames, fps=fps, seed=seed)
         output = Path(configuration_snapshot()["storage"]["videos"])
-        target = native_video.render(IMAGE_ENGINE_URL, image, suffix, options, output,
+        client_id = str(uuid.uuid4())
+        if on_progress:
+            on_progress(stage='Submitting video workflow', step=None, total_steps=None)
+        with comfy_progress(IMAGE_ENGINE_URL, client_id, on_progress or (lambda **_: None), 'video'):
+            target = native_video.render(IMAGE_ENGINE_URL, image, suffix, options, output,
                                      progress=on_progress or (lambda **_: None), audio=audio,
+                                     client_id=client_id, upscale=production,
+                                     cancelled=body.get('_cancel_event', threading.Event()).is_set,
                                      alive=lambda: WAN2GP_PROCESS is not None and WAN2GP_PROCESS.poll() is None,
                                      on_memory_pressure=lambda: WAN2GP_PROCESS.terminate() if WAN2GP_PROCESS else None,
                                      before_save=lambda: release_comfy_models(IMAGE_ENGINE_URL, lambda: host_verify_gpu_lease_capacity(lease, 0, OLLAMA_URL)))
-        return {"ok": True, "message": "Video candidate rendered.", "filename": target.name}, 200
+        metadata = native_video.probe(target)
+        if production and (metadata['width'] != 1280 or metadata['height'] != 720 or metadata['duration'] < 5):
+            raise RuntimeError('Saved output did not meet 720p and five-second requirements. Check the Videos folder.')
+        return {"ok": True, "message": "Video saved.", "filename": target.name, "path": str(target),
+                "model": "Wan 2.2 A14B Q4_K_M", "seed": seed, "upscaled": production,
+                "resource_status": 'Models unloaded; Host reserve verified. Process lease remains until stopped.',
+                **metadata}, 200
     except (ValueError, OSError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
         return {"ok": False, "message": str(exc)}, 500
 
@@ -11345,7 +11368,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
             data = part.get_payload(decode=True) or b""
             if key in {"image", "audio"} and filename and data:
                 result[key] = (Path(filename).name, data)
-            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id"}:
+            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id", "quality", "duration"}:
                 result["fields"][key] = data.decode("utf-8")
         if "image" not in result:
             raise ValueError("A source image is required.")
@@ -11849,6 +11872,15 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if path == "/api/video/job":
             self.send_json({"ok": True, "job": VIDEO_JOBS.snapshot()})
             return
+        if path in {'/api/image/job-history', '/api/video/job-history'}:
+            jobs = IMAGE_JOBS if path.startswith('/api/image/') else VIDEO_JOBS
+            self.send_json({'ok': True, 'jobs': jobs.history()})
+            return
+        video_job_match = re.fullmatch(r'/api/video/job/([a-f0-9]{32})', path)
+        if video_job_match:
+            job = VIDEO_JOBS.snapshot(video_job_match.group(1))
+            self.send_json({'ok': job is not None, 'job': job}, 200 if job else 404)
+            return
         if path == "/api/video/output":
             filename = parse_qs(parsed.query).get("filename", [""])[0]
             if not re.fullmatch(r"ariadne-video-[a-f0-9-]+\.mp4", filename):
@@ -12147,6 +12179,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if path == "/media-workspace.js":
             self.send_asset("media-workspace.js", "text/javascript; charset=utf-8")
             return
+        if path == '/media-job-monitor.js':
+            self.send_asset('media-job-monitor.js', 'text/javascript; charset=utf-8')
+            return
         if path == "/music.js":
             self.send_asset("music.js", "text/javascript; charset=utf-8")
             return
@@ -12188,6 +12223,11 @@ class AriadneHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         global IDLE_SHUTDOWN_DONE, HOME_MODEL_PRELOAD_STATUS
         path = urlparse(self.path).path
+        cancel = re.fullmatch(r'/api/video/job/([a-f0-9]{32})/cancel', path)
+        if cancel:
+            ok = VIDEO_JOBS.cancel(cancel.group(1))
+            self.send_json({'ok': ok, 'message': 'Cancellation requested.' if ok else 'Job is no longer active.'}, 202 if ok else 409)
+            return
         if SHUTDOWN_REQUESTED and path != "/api/system/shutdown":
             self.send_json({"ok": False, "state": "stopping", "message": "Ariadne is shutting down; new work is not being accepted."}, 503)
             return
