@@ -144,7 +144,7 @@ def classify_request(query: str, planner_result: dict[str, Any] | None = None) -
     conversational_greeting = bool(re.search(r"\bhow\s+(are|is)\s+you\b|\bhow'?s\s+it\s+going\b", query.casefold()))
     current = (
         bool(word_set.intersection(CURRENT_WORDS))
-        or bool(re.search(r"\b20\d{2}\b|\bthis\s+(month|week|year)\b|\bright\s+now\b", query.casefold()))
+        or bool(re.search(r"\bthis\s+(month|week|year)\b|\bright\s+now\b", query.casefold()))
     ) and not conversational_greeting and (
         query.strip().endswith("?") or explicit
         or bool(re.match(r"\s*(?:what|which|where|when|who|how|is|are|does|do|can|tell|show|give|summarize|summarise)\b", query, re.I))

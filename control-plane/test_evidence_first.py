@@ -14,6 +14,17 @@ from home_chat_store import ChatStore  # noqa: E402
 
 
 class EvidenceFirstTests(unittest.TestCase):
+    def test_historical_date_range_does_not_imply_live_research(self):
+        decision = decide(
+            "What did we work on from 2026-12-14 to 2026-12-19?",
+            planner_result={"semantic": {"needs_personal_history": True,
+                                         "needs_current_information": False}},
+            vault_mode="always", vault_available=True, search_available=True,
+        )
+        self.assertTrue(decision.use_vault)
+        self.assertFalse(decision.current_information)
+        self.assertFalse(decision.external_search)
+
     def test_hornsby_question_is_automatically_verification_required(self):
         result = classify_request("Is the Hornsby Water Clock at Hornsby still there, and does it still work?")
         self.assertTrue(result["verification_required"])

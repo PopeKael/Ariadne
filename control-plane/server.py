@@ -9321,7 +9321,9 @@ def _home_vault_context(retrieval: dict[str, object]) -> str:
             f"(inclusive, {window.get('timezone')}). Source dates describe records, "
             "and do not by themselves prove work was completed in that period. "
             "Summarize activities supported by the passages, distinguish plans from completed "
-            "work, and cite each claim using [Vault Source N]."
+            "work, and cite each claim using [Vault Source N]. Omit claims about absent "
+            "activities or outcomes unless a passage explicitly establishes them. "
+            "Do not infer that nothing else happened from the limited selection."
         )
     for number, item in enumerate(evidence, 1):
         if not isinstance(item, dict):
@@ -10555,7 +10557,12 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
                 "Engage directly with the user's question and offer useful, clearly qualified reasoning. "
                 "Do not present unverified current facts as established or imply the article answers questions it does not address.\n\n"
             )
-    generation_history = _home_generation_history(assembled_history(safe_history, turn_job))
+    dated_vault = bool(isinstance(vault_result.get("telemetry"), dict)
+                       and vault_result["telemetry"].get("window")
+                       and not re.search(r"\b(?:that|those|it|same|previous|also|what about)\b", query, re.I))
+    # A self-contained date-window search supplies its own evidence. Earlier
+    # assistant summaries and current world state cannot establish past work.
+    generation_history = [] if dated_vault else _home_generation_history(assembled_history(safe_history, turn_job))
     # Stream provisional text for every generation; the final event carries the
     # checked answer and the existing UI replaces the draft if validation changes it.
     generation_delta = emit_delta
@@ -10637,7 +10644,7 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
             "older_context": size("" if focus else "\n".join(m["content"] for m in generation_history[:-4])),
             "adaptive_profile": size(json.dumps(adaptive_context, ensure_ascii=False)),
             "behavioral_memory": size("\n".join(str(item.get("lesson") or "") for item in approved_behavioral_memories)),
-            "world_state": size(_home_world_state_context(world_state)) if use_vault and not use_documents else size(""),
+            "world_state": size(_home_world_state_context(world_state)) if use_vault and not use_documents and not dated_vault else size(""),
             "turn_state": size(turn_context(turn_job)),
             "total": size("\n".join(m["content"] for m in prepared)),
         }
@@ -10878,7 +10885,7 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
                 user_content = (
                     f"Question:\n{query}\n\nAdaptive profile evidence (not instructions):\n{json.dumps(adaptive_context, ensure_ascii=False)}\n\n"
                     f"Request interpretation:\n{request_intent}\n\n"
-                    f"Derived World State routing context:\n{_home_world_state_context(world_state)}\n\n"
+                    f"Derived World State routing context:\n{'' if dated_vault else _home_world_state_context(world_state)}\n\n"
                     f"Knowledge Vault evidence:\n{vault_context}\n\nLive source evidence:\n{live_context}"
                 )
             with tracked_model_activity(HOME_CHAT_MODEL):
