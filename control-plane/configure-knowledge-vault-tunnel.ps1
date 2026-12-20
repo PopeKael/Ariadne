@@ -12,7 +12,7 @@ if ($TunnelId -notmatch $pattern) {
     throw 'Enter the tunnel ID copied from OpenAI Platform Tunnels.'
 }
 
-$vaultRoot = if ($env:ARIADNE_VAULT_ROOT) { $env:ARIADNE_VAULT_ROOT } else { 'D:\Downloads\KnowledgeVault' }
+$vaultRoot = if ($env:ARIADNE_VAULT_ROOT) { $env:ARIADNE_VAULT_ROOT } else { 'F:\KnowledgeVault' }
 $python = Join-Path $vaultRoot '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     throw "Knowledge Vault Python environment not found: $python"

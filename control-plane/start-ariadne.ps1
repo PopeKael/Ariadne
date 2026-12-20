@@ -17,7 +17,7 @@ if (-not $explicitVaultRoot -and (Test-Path -LiteralPath $configPath -PathType L
     }
     catch { $savedVaultRoot = $null }
 }
-$vaultRoot = if ($explicitVaultRoot) { (Resolve-Path -LiteralPath $explicitVaultRoot).Path } elseif ($savedVaultRoot) { (Resolve-Path -LiteralPath $savedVaultRoot).Path } else { 'D:\Downloads\KnowledgeVault' }
+$vaultRoot = if ($explicitVaultRoot) { (Resolve-Path -LiteralPath $explicitVaultRoot).Path } elseif ($savedVaultRoot) { (Resolve-Path -LiteralPath $savedVaultRoot).Path } else { 'F:\KnowledgeVault' }
 $vaultSystem = Join-Path $vaultRoot '00_System'
 if (-not (Test-Path -LiteralPath $vaultSystem -PathType Container)) {
     throw "Configured Ariadne Vault root is unavailable: $vaultRoot"

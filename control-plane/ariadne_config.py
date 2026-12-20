@@ -63,7 +63,7 @@ CANONICAL_AVATAR_STATES = (
     "offline",
 )
 DEFAULT_STORAGE = {
-    "knowledge_vault": r"D:\Downloads\KnowledgeVault",
+    "knowledge_vault": r"F:\KnowledgeVault",
     "documents": r"D:\Downloads\Docs",
     "images": r"D:\Downloads\Images",
     "music": r"D:\Downloads\Music",

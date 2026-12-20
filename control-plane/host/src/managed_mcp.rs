@@ -256,7 +256,7 @@ fn service_config(project_root: &Path) -> Result<ServiceConfig, String> {
                 .and_then(Value::as_str)
                 .map(PathBuf::from)
         })
-        .unwrap_or_else(|| PathBuf::from(r"D:\Downloads\KnowledgeVault"));
+        .unwrap_or_else(|| PathBuf::from(r"F:\KnowledgeVault"));
     let framework_root = framework_root_from_config(&saved, env::var_os("ARIADNE_VAULT_FRAMEWORK_ROOT"))
         .unwrap_or_else(|| vault_root.clone());
     let mcp_script = framework_root.join("00_System").join("ariadne_mcp_http.py");
