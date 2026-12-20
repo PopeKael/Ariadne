@@ -478,7 +478,9 @@ HOME_ACTIVITY_STREAM = ActivityStateStream(
 )
 VAULT_SYSTEM = VAULT_ROOT / "00_System"
 VAULT_CODE_SYSTEM = Path(os.environ.get("ARIADNE_VAULT_FRAMEWORK_ROOT", str(VAULT_ROOT))) / "00_System"
-MCP_MODULE_PATH = VAULT_CODE_SYSTEM / "ariadne_mcp.py"
+# Home uses the application’s chat adapter. The configured framework may be
+# an independently deployed MCP server with a different chat API.
+MCP_MODULE_PATH = PROJECT_ROOT / "00_System" / "ariadne_mcp.py"
 WORLD_STATE_MODULE_PATH = PROJECT_ROOT / "00_System" / "world_state.py"
 VAULT_JOB_ROOT = ROOT / "runtime" / "vault_jobs"
 VIDEO_RENDERER_DISTRO = "Ubuntu-24.04"
@@ -704,7 +706,7 @@ def apply_runtime_configuration() -> dict[str, object]:
     VAULT_ROOT_SOURCE = str(snapshot["sources"]["knowledge_vault"])
     VAULT_SYSTEM = VAULT_ROOT / "00_System"
     VAULT_CODE_SYSTEM = Path(os.environ.get("ARIADNE_VAULT_FRAMEWORK_ROOT", str(VAULT_ROOT))) / "00_System"
-    MCP_MODULE_PATH = VAULT_CODE_SYSTEM / "ariadne_mcp.py"
+    MCP_MODULE_PATH = PROJECT_ROOT / "00_System" / "ariadne_mcp.py"
     sys.modules.pop("ariadne_mcp_active_vault", None)
     HOME_EVENTS_PATH = VAULT_ROOT / "Journal" / "Ariadne Home Events.md"
     HOME_CHAT_STORE = ChatStore(VAULT_ROOT)
