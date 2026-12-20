@@ -476,7 +476,8 @@ HOME_ACTIVITY_STREAM = ActivityStateStream(
     emit_avatar_state=emit_state,
 )
 VAULT_SYSTEM = VAULT_ROOT / "00_System"
-MCP_MODULE_PATH = PROJECT_ROOT / "00_System" / "ariadne_mcp.py"
+VAULT_CODE_SYSTEM = Path(os.environ.get("ARIADNE_VAULT_FRAMEWORK_ROOT", str(VAULT_ROOT))) / "00_System"
+MCP_MODULE_PATH = VAULT_CODE_SYSTEM / "ariadne_mcp.py"
 WORLD_STATE_MODULE_PATH = PROJECT_ROOT / "00_System" / "world_state.py"
 VAULT_JOB_ROOT = ROOT / "runtime" / "vault_jobs"
 VIDEO_RENDERER_DISTRO = "Ubuntu-24.04"
@@ -690,7 +691,7 @@ VAULT_ACTIONS = {
 
 def apply_runtime_configuration() -> dict[str, object]:
     """Refresh safe path consumers after a saved configuration change."""
-    global VAULT_ROOT, VAULT_ROOT_SOURCE, VAULT_SYSTEM, HOME_EVENTS_PATH, HOME_CHAT_STORE, HOME_CHAT_MODEL, PLANNER_MODEL
+    global VAULT_ROOT, VAULT_ROOT_SOURCE, VAULT_SYSTEM, VAULT_CODE_SYSTEM, MCP_MODULE_PATH, HOME_EVENTS_PATH, HOME_CHAT_STORE, HOME_CHAT_MODEL, PLANNER_MODEL
     global VAULT_RUNTIME, VAULT_INGESTION_MODEL, VAULT_INGESTION_CONTEXT_TOKENS
     snapshot = configuration_snapshot()
     VAULT_RUNTIME = {**DEFAULT_VAULT_RUNTIME, **snapshot.get("vault_runtime", {})}
@@ -701,6 +702,9 @@ def apply_runtime_configuration() -> dict[str, object]:
     VAULT_ROOT = Path(str(snapshot["storage"]["knowledge_vault"]))
     VAULT_ROOT_SOURCE = str(snapshot["sources"]["knowledge_vault"])
     VAULT_SYSTEM = VAULT_ROOT / "00_System"
+    VAULT_CODE_SYSTEM = Path(os.environ.get("ARIADNE_VAULT_FRAMEWORK_ROOT", str(VAULT_ROOT))) / "00_System"
+    MCP_MODULE_PATH = VAULT_CODE_SYSTEM / "ariadne_mcp.py"
+    sys.modules.pop("ariadne_mcp_active_vault", None)
     HOME_EVENTS_PATH = VAULT_ROOT / "Journal" / "Ariadne Home Events.md"
     HOME_CHAT_STORE = ChatStore(VAULT_ROOT)
     INFERENCE_REGISTRY.reload()
@@ -5491,7 +5495,7 @@ def post_json(url: str, payload: dict[str, object], timeout: float = 10.0) -> di
 
 
 def vault_control_available() -> bool:
-    required = (VAULT_ROOT, VAULT_SYSTEM / "ariadne_mcp.py", VAULT_SYSTEM / "Ariadne-Control.html")
+    required = (VAULT_ROOT, VAULT_CODE_SYSTEM / "ariadne_mcp.py", VAULT_CODE_SYSTEM / "Ariadne-Control.html")
     return all(path.exists() for path in required)
 
 
@@ -6224,7 +6228,7 @@ def _timeout_job(job_id: str) -> None:
 
 def _vault_current_ingest_plan() -> dict | None:
     """Read the same Inbox snapshot the ingestion worker will select."""
-    script = VAULT_SYSTEM / "daily_rebuild_ingest.py"
+    script = VAULT_CODE_SYSTEM / "daily_rebuild_ingest.py"
     if not script.is_file():
         return None
     try:
@@ -6519,7 +6523,7 @@ def _start_vault_action_locked(session_id: str, action: str, *, resume_run: Path
         if not session or session.get("closing"):
             raise RuntimeError("The Knowledge Vault workspace is finishing and no longer accepts jobs.")
     script_name, arguments = VAULT_ACTIONS[action]
-    script_path = VAULT_SYSTEM / script_name
+    script_path = VAULT_CODE_SYSTEM / script_name
     if not script_path.is_file():
         raise FileNotFoundError(f"Knowledge Vault workflow not found: {script_path}")
     shell = shutil.which("pwsh.exe") or shutil.which("powershell.exe")
@@ -7748,7 +7752,7 @@ def home_health_payload() -> dict[str, object]:
          f"{counts['embedding_documents']:,} embedding documents / "
          f"{counts['embedding_chunks']:,} chunks; root={counts['root']}") if vault_ready else "Vault files are not available.",
     )
-    retrieval_ready = (VAULT_SYSTEM / "ariadne_mcp.py").is_file() and (VAULT_SYSTEM / "library.json").is_file()
+    retrieval_ready = (VAULT_CODE_SYSTEM / "ariadne_mcp.py").is_file() and (VAULT_SYSTEM / "library.json").is_file()
     add(
         "MCP / retrieval",
         "healthy" if retrieval_ready else "offline",
@@ -8054,7 +8058,7 @@ def _home_mcp():
     # same import names with a different API contract (for example,
     # ariadne_embeddings.host_inference_lease).
     source_system = str(module_path.resolve().parent)
-    vault_system = str(VAULT_SYSTEM.resolve())
+    vault_system = str(VAULT_CODE_SYSTEM.resolve())
     for search_path in (source_system, vault_system):
         while search_path in sys.path:
             sys.path.remove(search_path)

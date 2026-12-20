@@ -230,6 +230,22 @@ fn read_config() -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn framework_root_from_config(saved: &Value, explicit: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    explicit
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            saved.pointer("/knowledge_vault_mcp/framework_root")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+pub(crate) fn framework_root_override() -> Option<PathBuf> {
+    framework_root_from_config(&read_config(), env::var_os("ARIADNE_VAULT_FRAMEWORK_ROOT"))
+}
+
 fn service_config(project_root: &Path) -> Result<ServiceConfig, String> {
     let saved = read_config();
     let vault_root = env::var_os("ARIADNE_VAULT_ROOT")
@@ -241,7 +257,9 @@ fn service_config(project_root: &Path) -> Result<ServiceConfig, String> {
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| PathBuf::from(r"D:\Downloads\KnowledgeVault"));
-    let mcp_script = vault_root.join("00_System").join("ariadne_mcp_http.py");
+    let framework_root = framework_root_from_config(&saved, env::var_os("ARIADNE_VAULT_FRAMEWORK_ROOT"))
+        .unwrap_or_else(|| vault_root.clone());
+    let mcp_script = framework_root.join("00_System").join("ariadne_mcp_http.py");
     let python = env::var_os("ARIADNE_MCP_PYTHON")
         .map(PathBuf::from)
         .unwrap_or_else(|| vault_root.join(".venv").join("Scripts").join("python.exe"));
@@ -522,6 +540,7 @@ fn spawn_mcp(config: &ServiceConfig, bearer: &str) -> Result<ProcessSlot, String
     command
         .arg(&config.mcp_script)
         .current_dir(&config.vault_root)
+        .env("ARIADNE_VAULT_ROOT", &config.vault_root)
         .env("ARIADNE_MCP_HOST", "127.0.0.1")
         .env("ARIADNE_MCP_PORT", mcp_port().to_string())
         .env("ARIADNE_MCP_PATH", "/mcp")
@@ -923,6 +942,49 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn framework_root_respects_explicit_override_and_saved_configuration() {
+        let saved = json!({"knowledge_vault_mcp": {"framework_root": "configured"}});
+        assert_eq!(super::framework_root_from_config(&saved, None), Some(PathBuf::from("configured")));
+        assert_eq!(super::framework_root_from_config(&saved, Some("override".into())), Some(PathBuf::from("override")));
+        assert_eq!(super::framework_root_from_config(&json!({}), None), None);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated synthetic vault and framework paths"]
+    fn managed_mcp_uses_separate_framework_and_private_vault() {
+        let framework = PathBuf::from(env::var_os("ARIADNE_TEST_FRAMEWORK_ROOT").unwrap());
+        let vault = PathBuf::from(env::var_os("ARIADNE_TEST_VAULT_ROOT").unwrap());
+        let project = PathBuf::from(env::var_os("ARIADNE_TEST_PROJECT_ROOT").unwrap());
+        let python = PathBuf::from(env::var_os("ARIADNE_TEST_PYTHON").unwrap());
+        env::remove_var("ARIADNE_VAULT_FRAMEWORK_ROOT");
+        env::set_var("ARIADNE_VAULT_ROOT", &vault);
+        env::set_var("ARIADNE_MCP_PYTHON", &python);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        env::set_var("ARIADNE_TEST_MCP_PORT", port.to_string());
+        assert_eq!(super::framework_root_override(), Some(framework.clone()));
+        let config = super::service_config(&project).unwrap();
+        assert_eq!(config.mcp_script, framework.join("00_System").join("ariadne_mcp_http.py"));
+        assert_eq!(config.vault_root, vault);
+        let bearer = "synthetic-isolated-mcp-test-token-with-sufficient-length";
+        let mut slot = Some(super::spawn_mcp(&config, bearer).unwrap());
+        let address = format!("127.0.0.1:{port}");
+        let ready = wait_until(Duration::from_secs(40), super::mcp_liveness_check);
+        let denied = http_post_status_code(&address, "/mcp", "{}", None);
+        let authorization = format!("Bearer {bearer}");
+        let query = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_knowledge_chunks","arguments":{"query":"basil watering"}}}"#;
+        let result = http_post_response(&address, query, Some(&authorization));
+        super::stop_slot(&mut slot, "isolated routing test complete");
+        assert!(ready, "isolated MCP did not become ready");
+        assert_eq!(denied, Some(401));
+        let (status, body) = result.expect("isolated MCP query failed");
+        assert_eq!(status, 200);
+        assert!(body.to_lowercase().contains("basil"));
+        assert!(!body.contains(r#""isError":true"#));
+    }
 
     #[test]
     fn retry_backoff_is_bounded_and_exponential() {

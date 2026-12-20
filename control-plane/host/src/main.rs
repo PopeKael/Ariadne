@@ -412,6 +412,9 @@ fn spawn_core(
     startup_trace::mark("core_spawn_start", "started", serde_json::json!({}));
     let mut command = Command::new(&launcher);
     command.env("ARIADNE_RUNTIME_SUPERVISOR", "1");
+    if let Some(root) = managed_mcp::framework_root_override() {
+        command.env("ARIADNE_VAULT_FRAMEWORK_ROOT", root);
+    }
     if let Some(run_id) = startup_trace::run_id() {
         command.env("ARIADNE_STARTUP_RUN_ID", run_id);
     }
