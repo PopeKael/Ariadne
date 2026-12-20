@@ -13,7 +13,7 @@ local control-plane interface that presents and operates those capabilities.
   starting guide for somebody building their own local Ariadne.
 - [`docs/NETWORKING-AND-HTTPS.md`](docs/NETWORKING-AND-HTTPS.md) — local HTTP,
   private HTTPS and independent deployment choices, with current portability gaps.
-- Knowledge folders — the user-owned Markdown knowledge store, with private content excluded by [`.gitignore`](.gitignore).
+- [KnowledgeVault](https://github.com/PopeKael/KnowledgeVault) — standalone open-source knowledge framework. Keep personal Markdown, catalogue and indexes in a separate private Vault; see the [configuration audit](docs/knowledge-vault-nvme-configuration-audit.md).
 
 ## Four architectural parcels
 
@@ -27,8 +27,10 @@ and [`docs/CHECKPOINT-2026-08-15.md`](docs/CHECKPOINT-2026-08-15.md) for the
 current system state. The concise [handover](docs/HANDOVER-2026-08-15.md)
 records the consolidation decisions and earlier rabbit holes.
 
-The latest accepted production baseline is the
-[18 December navigation checkpoint](docs/checkpoint-2026-12-18-navigation.md).
+Recent production checkpoints include the
+[18 December navigation checkpoint](docs/checkpoint-2026-12-18-navigation.md),
+the [Vault configuration audit](docs/knowledge-vault-nvme-configuration-audit.md)
+and the [20 December temporal retrieval acceptance](docs/temporal-vault-retrieval-2026-12-20.md).
 
 ## Local generated data
 
