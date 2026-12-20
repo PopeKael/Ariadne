@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ariadne_embeddings import DEFAULT_MODEL, DEFAULT_OLLAMA_URL, chunk_hash, cosine, host_inference_lease, load_index, ollama_embed
+from temporal_retrieval import resolve_window, source_date, strip_window
 
 
 # MCP stdio transport is UTF-8 JSON; Windows PowerShell may otherwise select a
@@ -331,6 +332,9 @@ def entity_score(record: dict[str, Any], query: str) -> float:
 
 
 def metadata_date(record: dict[str, Any]) -> str | None:
+    dated, _ = source_date(record)
+    if dated:
+        return dated.isoformat()
     value = record.get("publication_date")
     if value:
         return str(value)
@@ -716,6 +720,114 @@ def search(arguments: dict[str, Any]) -> dict[str, Any]:
     return {"query": query, "match_count": len(results), "results": results}
 
 
+_HISTORY_FILLER = frozenset({
+    "work", "worked", "working", "happen", "happened", "happening", "on",
+    "done", "doing", "did", "we", "our", "summarize", "summary", "summarise",
+    "during", "between", "through", "until", "since", "date", "dates",
+    "period", "from", "to", "tell", "about", "everything", "anything",
+})
+_ACTIVITY_TERMS = re.compile(
+    r"\b(?:project|design|build|built|develop\w*|implement\w*|test\w*|"
+    r"review\w*|plan\w*|fix\w*|release\w*|workflow|architecture|prototype|"
+    r"setup|configure\w*|deploy\w*|integrat\w*|capture|production|"
+    r"analys\w*|feasibility|consolidat\w*|handover|make|staged)\b", re.I)
+_WORK_EVIDENCE = re.compile(
+    r"\b(?:project|prototype|workflow|production|architecture|implementation|"
+    r"repository|validation|handover|pipeline|design|consolidation|"
+    r"deployment|configuration|tests?|staging|development)\b", re.I)
+
+
+def retrieve_temporal_evidence(query: str, window: dict, limit: int) -> dict[str, Any]:
+    """Filter by source dates before ranking bounded passages. No index writes."""
+    started = time.perf_counter()
+    subject = strip_window(query, window)
+    terms = meaningful_tokens(subject) - _HISTORY_FILLER
+    broad = not terms
+    eligible = []
+    for record in load_library():
+        dated, provenance = source_date(record)
+        if not dated or not window["start"] <= dated.isoformat() <= window["end"]:
+            continue
+        title = str(record.get("page_title") or record.get("source_name") or "")
+        metadata = " ".join((title, str(record.get("summary") or ""),
+                             string_list(record.get("subtopics")), string_list(record.get("tags"))))
+        overlap = terms.intersection(meaningful_tokens(metadata))
+        activity = len(set(x.casefold() for x in _ACTIVITY_TERMS.findall(title)))
+        source_type = str(record.get("source_type") or "").casefold()
+        personal = source_type in {"markdown", "chatgpt", "note", "quick-capture", "conversation"}
+        # Broad work-history requests favour personal records over external articles.
+        if broad and not personal:
+            continue
+        rank = (4 * len(overlap) + (2 if personal else 0) +
+                (4 * min(activity, 2) if broad else 0))
+        eligible.append((rank, str(record.get("document_id") or ""), record, dated, provenance))
+    eligible.sort(key=lambda item: (-item[0], item[1]))
+    passages = []
+    for rank, document_id, record, dated, provenance in eligible[:max(80, limit * 12)]:
+        path = processed_path(record)
+        if not path or not path.is_file():
+            continue
+        try:
+            chunks = markdown_chunks(path.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            continue
+        title = str(record.get("page_title") or record.get("source_name") or "")
+        title_overlap = terms.intersection(meaningful_tokens(title))
+        for index, chunk in enumerate(chunks):
+            content = str(chunk.get("content") or "")
+            if content.startswith("---"):
+                closing = content.find("\n---", 3)
+                if closing >= 0:
+                    content = content[closing + 4:].strip()
+                    chunk = {**chunk, "content": content}
+            text = str(chunk.get("heading") or "") + "\n" + content
+            matches = terms.intersection(meaningful_tokens(text))
+            activity = len(set(x.casefold() for x in _ACTIVITY_TERMS.findall(text)))
+            work_evidence = len(set(x.casefold() for x in _WORK_EVIDENCE.findall(text)))
+            if not content.strip() or (not broad and not (matches or title_overlap)):
+                continue
+            if broad and not work_evidence:
+                continue
+            title_terms = meaningful_tokens(title) - _HISTORY_FILLER - {
+                "project", "review", "build", "design", "development", "analysis", "analyse",
+            }
+            title_match = len(title_terms.intersection(meaningful_tokens(text)))
+            score = (rank + 3 * len(matches) + min(activity, 2) + 3 * min(title_match, 4)
+                     + min(work_evidence, 3) - index * 0.0001)
+            passages.append((score, document_id, index, record, dated, provenance, path, chunk))
+    passages.sort(key=lambda item: (-item[0], item[1], item[2]))
+    results = []
+    seen = set()
+    for score, document_id, index, record, dated, provenance, path, chunk in passages:
+        if document_id in seen:
+            continue
+        if any(chunk_redundant({"content": chunk["content"]}, result)
+               for result in results):
+            continue
+        seen.add(document_id)
+        chunk_id = f"{document_id}#chunk-{index}"
+        relative = path.relative_to(ROOT).as_posix()
+        citation = build_citation(record, relative, chunk["heading"], chunk_id,
+                                chunk["line_start"], chunk["line_end"])
+        content = str(chunk["content"])[:MAX_CHUNK_CHARS]
+        results.append({"chunk_id": chunk_id, "document_id": document_id,
+                        "path": relative, "source_path": relative,
+                        "title": record.get("page_title") or record.get("source_name"),
+                        "date": dated.isoformat(), "date_provenance": provenance,
+                        "citation": citation, "citation_text": format_citation(citation),
+                        "heading": chunk["heading"], "score": score, "combined_score": score,
+                        "retrieval_method": "source_date+lexical", "content": content,
+                        "excerpt": content, "reason": "Source date within requested window"})
+        if len(results) >= limit:
+            break
+    return {"query": query, "match_count": len(results), "selected_count": len(results),
+            "candidate_count": len(eligible), "results": results,
+            "telemetry": {"pipeline": "dated_source_v1", "window": window,
+                          "subject_query": subject, "candidate_count": len(eligible),
+                          "selected_count": len(results), "methods": ["source_date", "lexical"],
+                          "total_ms": round((time.perf_counter() - started) * 1000, 1)}}
+
+
 def retrieve_evidence(arguments: dict[str, Any]) -> dict[str, Any]:
     """Return a bounded, deterministic Evidence Set for one Vault question.
 
@@ -734,6 +846,9 @@ def retrieve_evidence(arguments: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(limit, int) or isinstance(limit, bool):
         raise ValueError("'limit' must be an integer.")
     limit = max(1, min(limit, MAX_RESULT_LIMIT))
+    window = resolve_window(original_query)
+    if window:
+        return retrieve_temporal_evidence(original_query, window, limit)
     semantic_context = arguments.get("semantic_context")
     if not isinstance(semantic_context, dict):
         semantic_context = {}

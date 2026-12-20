@@ -9249,6 +9249,7 @@ def _home_vault_retrieval(mcp, query: str, planner_result: dict[str, object], *,
             latency_ms=telemetry.get("total_ms") or round((time.perf_counter() - started) * 1000),
             data={
                 "candidate_count": result.get("candidate_count", telemetry.get("candidate_count")),
+                "window": telemetry.get("window"),
                 "selected_count": result.get("selected_count", len(results)),
                 "match_count": result.get("match_count", len(results)),
                 "evidence_chars": telemetry.get("evidence_chars"),
@@ -9312,14 +9313,25 @@ def _home_vault_sources(retrieval: dict[str, object]) -> list[dict[str, object]]
 def _home_vault_context(retrieval: dict[str, object]) -> str:
     evidence = retrieval.get("results") if isinstance(retrieval.get("results"), list) else []
     blocks = []
+    telemetry = retrieval.get("telemetry") if isinstance(retrieval.get("telemetry"), dict) else {}
+    window = telemetry.get("window") if isinstance(telemetry.get("window"), dict) else None
+    if window:
+        blocks.append(
+            f"Requested source-date window: {window.get('start')} through {window.get('end')} "
+            f"(inclusive, {window.get('timezone')}). Source dates describe records, "
+            "and do not by themselves prove work was completed in that period. "
+            "Summarize activities supported by the passages, distinguish plans from completed "
+            "work, and cite each claim using [Vault Source N]."
+        )
     for number, item in enumerate(evidence, 1):
         if not isinstance(item, dict):
             continue
         blocks.append(
-            f"[Vault Source {number}] {item.get('citation_text') or item.get('path') or item.get('title')}\n"
+            f"[Vault Source {number}] {item.get('citation_text') or item.get('path') or item.get('title')} "
+            f"{' · source date ' + str(item['date']) if item.get('date') else ''}\n"
             f"{str(item.get('content') or item.get('excerpt') or '')[:2400]}"
         )
-    if blocks:
+    if evidence and blocks:
         return "\n\n".join(blocks)
     legacy_summary = retrieval.get("legacy_summary")
     if isinstance(legacy_summary, str) and legacy_summary.strip():
