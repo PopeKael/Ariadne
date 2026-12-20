@@ -29,6 +29,7 @@ import subprocess
 import ssl
 import sys
 import threading
+import traceback
 import time
 import uuid
 import urllib.error
@@ -8088,12 +8089,29 @@ def _home_mcp():
     return module
 
 
+_identity_failure_lock = threading.Lock()
+_identity_failure_signature: tuple | None = None
+
+
 def home_identity_kernel_metadata() -> dict[str, object]:
+    global _identity_failure_signature
     try:
         _, metadata = _home_mcp().identity_system_prefix()
-        return metadata
-    except (OSError, RuntimeError, ImportError, ValueError, AttributeError):
+    except Exception as exc:
+        # The GUI-hosted core may have no stdout or stderr. Record the failure
+        # in the local startup trace without including exception message data.
+        frames = traceback.extract_tb(exc.__traceback__)
+        location = tuple((Path(frame.filename).name, frame.name, frame.lineno) for frame in frames[-4:])
+        signature = (type(exc).__name__, location)
+        with _identity_failure_lock:
+            if signature != _identity_failure_signature:
+                STARTUP_TRACE.event("identity_kernel_verification_failed", "error",
+                                    error_type=type(exc).__name__, location=location)
+                _identity_failure_signature = signature
         return {"id": "ariadne", "version": "unknown", "source": None, "scope": "user"}
+    with _identity_failure_lock:
+        _identity_failure_signature = None
+    return metadata
 
 
 def home_identity_kernel_status() -> dict[str, object]:
