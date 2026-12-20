@@ -9343,6 +9343,25 @@ def _home_vault_context(retrieval: dict[str, object]) -> str:
     return "No relevant Vault evidence was found for this request."
 
 
+def _home_ground_dated_answer(answer: str, retrieval: dict[str, object]) -> str:
+    """Remove unsupported blanket negatives from date-window summaries."""
+    telemetry = retrieval.get("telemetry") or {}
+    if not isinstance(telemetry, dict) or not telemetry.get("window"):
+        return answer
+    evidence = [str(item.get("content") or "") for item in retrieval.get("results", [])
+                if isinstance(item, dict)]
+    negative = re.compile(r"\b(?:no|none|nothing|never|not|without)\b", re.I)
+    sentences = [sentence for content in evidence
+                 for sentence in re.split(r"(?<=[.!?])\s+|\n", content) if negative.search(sentence)]
+    def check(match):
+        claim = match.group()
+        terms = set(re.findall(r"[a-z]{4,}", claim.casefold())) - {"nothing", "there", "none", "never"}
+        if any(len(terms.intersection(re.findall(r"[a-z]{4,}", s.casefold()))) >= 2 for s in sentences):
+            return claim
+        return ""
+    return re.sub(r"(?im)^\s*(?:No\b|Nothing\b|Nobody\b|None\b)[^\n.!?]*[.!?]?", check, answer).strip()
+
+
 def _home_live_sources(search_result: dict[str, object]) -> list[dict[str, object]]:
     values = search_result.get("results") if isinstance(search_result, dict) and isinstance(search_result.get("results"), list) else []
     sources: list[dict[str, object]] = []
@@ -10947,9 +10966,13 @@ def _home_chat_payload_impl(query: str, history: object, vault_mode: str = "all"
         checked_answer = _home_current_source_answer(
             answer, len(live_sources), bool(external_needed), live_result,
         )
-        source_guard_rejected = checked_answer != answer
         if checked_answer != answer:
             record_home_event("unsupported_live_citation_blocked", "Current turn had zero live sources; the checked final answer replaces unsupported provisional output.")
+        dated_answer = _home_ground_dated_answer(checked_answer, vault_result)
+        if dated_answer != checked_answer:
+            record_home_event("unsupported_dated_claim_blocked", "An unsupported blanket negative was removed from a dated summary.")
+        checked_answer = dated_answer
+        source_guard_rejected = checked_answer != answer
         answer = checked_answer
         if not first_delta_logged:
             emit_delta(answer)

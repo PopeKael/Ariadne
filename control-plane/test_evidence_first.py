@@ -14,6 +14,12 @@ from home_chat_store import ChatStore  # noqa: E402
 
 
 class EvidenceFirstTests(unittest.TestCase):
+    def test_dated_summary_drops_unsubstantiated_blanket_negative(self):
+        retrieval = {"telemetry": {"window": {"start": "2026-12-14"}},
+                     "results": [{"content": "The team tested the video pipeline."}]}
+        answer = "We tested the pipeline.\n\nNo hardware was purchased."
+        self.assertEqual(server._home_ground_dated_answer(answer, retrieval), "We tested the pipeline.")
+
     def test_historical_date_range_does_not_imply_live_research(self):
         decision = decide(
             "What did we work on from 2026-12-14 to 2026-12-19?",
