@@ -30,7 +30,7 @@ if getattr(sys, "stdout", None) is not None and hasattr(sys.stdout, "reconfigure
     sys.stdout.reconfigure(encoding="utf-8")
 
 
-DEFAULT_VAULT_ROOT = Path(r"D:\Downloads\KnowledgeVault")
+DEFAULT_VAULT_ROOT = Path(r"F:\KnowledgeVault")
 ROOT = Path(os.environ.get("ARIADNE_VAULT_ROOT", str(DEFAULT_VAULT_ROOT))).expanduser().resolve()
 LIBRARY_PATH = ROOT / "00_System" / "library.json"
 IDENTITY_KERNEL_PATH = ROOT / "Ariadne Identity Kernel v1.1.0.md"

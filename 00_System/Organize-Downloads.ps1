@@ -9,6 +9,23 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Resolve-KnowledgeVaultRoot {
+    $value = $env:ARIADNE_VAULT_ROOT
+    if (-not $value) {
+        $config = $env:ARIADNE_CONFIG_PATH
+        if (-not $config) { $config = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Ariadne/configuration.json' }
+        if (Test-Path -LiteralPath $config -PathType Leaf) {
+            $value = (Get-Content -LiteralPath $config -Raw | ConvertFrom-Json).storage.knowledge_vault
+        }
+    }
+    if (-not $value -or -not [IO.Path]::IsPathRooted($value) -or -not (Test-Path -LiteralPath $value -PathType Container)) {
+        throw 'Configure an existing absolute Knowledge Vault root before filing Markdown.'
+    }
+    return [IO.Path]::GetFullPath($value)
+}
+
+
 $configuration = $null
 if ($ConfigPath) {
     if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { throw "Cleanup configuration file does not exist: $ConfigPath" }
@@ -76,7 +93,7 @@ if ($configuration) {
     $sourceRoots = @(Get-NormalizedPath $Root)
     if (-not (Test-Path -LiteralPath $Root -PathType Container)) { throw "Root folder does not exist: $Root" }
     $destinations = [ordered]@{
-        Markdown = Join-Path $Root 'KnowledgeVault\Inbox'; Email = Join-Path $Root 'Docs'; Screenshot = Join-Path $Root 'screenshots'; Image = Join-Path $Root 'Images'; Video = Join-Path $Root 'Videos'
+        Markdown = Join-Path (Resolve-KnowledgeVaultRoot) 'Inbox'; Email = Join-Path $Root 'Docs'; Screenshot = Join-Path $Root 'screenshots'; Image = Join-Path $Root 'Images'; Video = Join-Path $Root 'Videos'
     }
     foreach ($key in $destinations.Keys) { $counts[$key] = 0 }
     foreach ($file in @(Get-ChildItem -LiteralPath $Root -File)) {
