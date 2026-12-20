@@ -11,10 +11,42 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ariadne_config import configuration_snapshot, save_configuration
-from plugins.cleanup.cleanup import build_command, default_configuration, normalize_configuration
+from plugins.cleanup.cleanup import build_command, default_configuration, effective_configuration, normalize_configuration
+from home_chat_store import ChatStore
 
 
 class CleanupPluginTests(unittest.TestCase):
+    def test_chat_save_preview_and_filing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            storage = self.storage(root)
+            (root / "Downloads").mkdir()
+            local = root / "Ariadne" / "Inbox"
+            vault_inbox = root / "Vault" / "Inbox"
+            store = ChatStore(root / "Vault", inbox_root=local)
+            chat = store.create()
+            turn, _ = store.begin_turn(chat["chat_id"], "Filing test", "test", {})
+            store.complete_turn(chat["chat_id"], turn, "Answer", model="test", used_vault=False,
+                                sources=[], retrieval={}, timing={}, identity_kernel={})
+            _, relative = store.save_to_inbox(chat["chat_id"])
+            filename = Path(relative).name
+            original = (local / filename).read_bytes()
+            self.assertFalse(vault_inbox.exists())
+            with patch("plugins.cleanup.cleanup.CHAT_INBOX", local.resolve()):
+                config, error = effective_configuration({}, storage)
+            self.assertIsNone(error)
+            preview = self.run_organiser(root, config, "preview")
+            self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
+            self.assertTrue((local / filename).exists())
+            self.assertFalse((vault_inbox / filename).exists())
+            applied = self.run_organiser(root, config, "apply")
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            self.assertFalse((local / filename).exists())
+            self.assertEqual((vault_inbox / filename).read_bytes(), original)
+            store.save_to_inbox(chat["chat_id"])
+            self.assertTrue((local / filename).exists())
+            self.assertEqual((vault_inbox / filename).read_bytes(), original)
+
     def test_filing_cannot_launch_twice_after_navigation(self):
         import server
         active = {"existing": {"plugin_id": "cleanup", "state": "running", "session_id": "old"}}
@@ -236,6 +268,7 @@ class CleanupPluginTests(unittest.TestCase):
                     request_obj = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"} if data else {})
                     with urllib.request.urlopen(request_obj, timeout=10) as response: return response.status, json.loads(response.read().decode("utf-8"))
                 with patch.object(server, "configuration_snapshot", return_value=snapshot), \
+                     patch("plugins.cleanup.cleanup.CHAT_INBOX", root / "isolated-chat-inbox"), \
                      patch.object(server, "host_acquire_model_lease", return_value="test-home-model-lease"), \
                      patch.object(server, "host_release_model_lease"):
                     _, session = request("/api/session/start", {}); session_id = session["session_id"]

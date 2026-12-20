@@ -20,6 +20,7 @@ EXTENSION_RE = re.compile(r"^\.[A-Za-z0-9][A-Za-z0-9._+-]*$")
 DEFAULT_IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".svg", ".heic", ".avif"]
 DEFAULT_VIDEO_EXTENSIONS = [".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".wmv", ".flv", ".mpeg", ".mpg"]
 DEFAULT_MUSIC_EXTENSIONS = [".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus"]
+CHAT_INBOX = Path(__file__).resolve().parents[3] / "Inbox"
 
 
 def default_configuration(storage: dict[str, object]) -> dict[str, object]:
@@ -193,7 +194,11 @@ def normalize_configuration(value: object, storage: dict[str, object]) -> dict[s
 def effective_configuration(saved_plugins: object, storage: dict[str, object]) -> tuple[dict[str, object], str | None]:
     saved = saved_plugins.get(PLUGIN_ID) if isinstance(saved_plugins, dict) else None
     try:
-        return normalize_configuration(saved, storage), None
+        config = normalize_configuration(saved, storage)
+        # Include the chat output folder in the existing filing workflow.
+        if CHAT_INBOX.is_dir() and not any(Path(str(item["path"])).resolve() == CHAT_INBOX for item in config["sources"]):
+            config["sources"].append({"path": str(CHAT_INBOX), "enabled": True})
+        return config, None
     except ValueError as exc:
         return default_configuration(storage), str(exc)
 

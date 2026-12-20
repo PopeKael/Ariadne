@@ -213,8 +213,10 @@ def _process_lock(path: Path) -> Iterator[None]:
 class ChatStore:
     """Own HomeSessions JSON and Archive/Chats Markdown for one vault root."""
 
-    def __init__(self, vault_root: Path, now_fn: Callable[[], datetime] = utc_now) -> None:
+    def __init__(self, vault_root: Path, now_fn: Callable[[], datetime] = utc_now,
+                 inbox_root: Path | None = None) -> None:
         self.vault_root = Path(vault_root).resolve()
+        self.inbox_root = Path(inbox_root).resolve() if inbox_root is not None else self.vault_root / "Inbox"
         self.root = (self.vault_root / "00_System" / "Data" / "HomeSessions").resolve()
         self.archive_root = (self.vault_root / "Archive" / "Chats").resolve()
         self.lock_path = self.root / ".chats.lock"
@@ -1062,13 +1064,15 @@ class ChatStore:
             return record
 
     def _inbox_path(self, record: dict[str, Any]) -> Path:
-        directory = (self.vault_root / "Inbox").resolve()
+        directory = self.inbox_root.resolve()
         existing = record.get("inbox_path")
         if isinstance(existing, str) and existing:
-            existing_path = (self.vault_root / existing).resolve()
-            if existing_path.parent == directory and existing_path.suffix == ".md":
+            relative = Path(existing)
+            existing_path = (directory / relative.name).resolve()
+            if (not relative.is_absolute() and relative.parts == ("Inbox", relative.name)
+                    and existing_path.parent == directory and existing_path.suffix == ".md"):
                 return existing_path
-            raise ValueError("Stored Inbox path escaped the vault Inbox directory.")
+            raise ValueError("Stored Inbox path escaped the chat Inbox directory.")
         started = parse_time(record.get("started_at")) or self.now_fn()
         filename = f"{started.astimezone().strftime('%Y-%m-%d_%H%M')}_{_safe_filename(str(record.get('title') or 'chat'))}_{record['chat_id'][:8]}.md"
         path = (directory / filename).resolve()
@@ -1086,7 +1090,7 @@ class ChatStore:
             now = self.now_fn()
             path = self._inbox_path(record)
             _atomic_bytes(path, self._format_markdown(record, now, saved_to_inbox=True).encode("utf-8"))
-            record["inbox_path"] = path.relative_to(self.vault_root).as_posix()
+            record["inbox_path"] = "Inbox/" + path.name
             record["inbox_saved_at"] = isoformat(now)
             self._write_locked(record)
             return record, record["inbox_path"]

@@ -464,7 +464,7 @@ WATCHLIST = Watchlist(
     lambda watch: collect_evidence(watch, SEARCH_PROVIDER_REGISTRY.search),
 )
 HOME_EVENTS_PATH = VAULT_ROOT / "Journal" / "Ariadne Home Events.md"
-HOME_CHAT_STORE = ChatStore(VAULT_ROOT)
+HOME_CHAT_STORE = ChatStore(VAULT_ROOT, inbox_root=PROJECT_ROOT / "Inbox")
 DOCUMENT_WORK_ROOT = ROOT / 'runtime' / 'document_contexts'
 SIGNAL_ARTICLE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="signal-article")
 SIGNAL_ARTICLE_LOCK = threading.RLock()
@@ -709,7 +709,7 @@ def apply_runtime_configuration() -> dict[str, object]:
     MCP_MODULE_PATH = PROJECT_ROOT / "00_System" / "ariadne_mcp.py"
     sys.modules.pop("ariadne_mcp_active_vault", None)
     HOME_EVENTS_PATH = VAULT_ROOT / "Journal" / "Ariadne Home Events.md"
-    HOME_CHAT_STORE = ChatStore(VAULT_ROOT)
+    HOME_CHAT_STORE = ChatStore(VAULT_ROOT, inbox_root=PROJECT_ROOT / "Inbox")
     INFERENCE_REGISTRY.reload()
     home_route = INFERENCE_REGISTRY.route("home_chat")
     planner_route = INFERENCE_REGISTRY.route("planner")
