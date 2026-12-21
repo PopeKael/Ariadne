@@ -20,3 +20,5 @@ blocker if it prevents completion.
 Use the framework checkout's `00_System/Commit.ps1` for framework-only
 checkpointing after reviewing its behavior. Do not run the historical private
 vault checkpoint script or publish through an Ariadne workaround branch.
+
+The private Vault checkout tracks its frozen archive revision for status comparison only. Its superseded local commits are preserved on the named `private-vault-history` branch. Never publish that branch or private history. Framework development belongs in the separate framework checkout.
