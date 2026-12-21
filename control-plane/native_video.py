@@ -1,5 +1,6 @@
 """Wan 2.2 I2V API workflow, based on the installed ComfyUI blueprint."""
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -16,8 +17,17 @@ LTX_FPS = 24
 
 
 def frames_for_duration(seconds):
-    import math
     return 4 * math.ceil(max(0, math.ceil(seconds * NATIVE_FPS) - 1) / 4) + 1
+
+
+def frames_for_playback(seconds, fps):
+    """Smallest Wan 4n+1 frame count covering the requested playback time."""
+    if not math.isfinite(seconds) or not 1 <= seconds <= 5 or not 1 <= fps <= 30:
+        raise ValueError('Choose 1–5 seconds and 1–30 playback fps.')
+    frames = 4 * math.ceil(max(0, math.ceil(seconds * fps) - 1) / 4) + 1
+    if frames > 81:
+        raise ValueError('This duration and FPS require more than 81 frames. Reduce either setting.')
+    return frames
 
 
 def probe(path):

@@ -21,24 +21,24 @@
 <div id="conditioning-options"><label class="field-label" for="conditioning">Frame conditioning</label>
 <select id="conditioning" name="conditioning" class="ws-select"><option value="start">Start Frame Only</option><option value="start_end">Start and End Frames</option><option value="loop">Loop</option></select>
 <div id="end-frame-field" hidden><label class="field-label" for="end-image">End frame image</label><input id="end-image" name="end_image" type="file" accept="image/png,image/jpeg,image/webp" disabled></div>
+<p id="conditioning-error" class="field-hint" role="alert"></p>
 <p id="conditioning-note" class="field-hint">Uses the source image as the starting frame.</p></div>
 <label class="field-label" for="media-name">Asset name (optional)</label><input id="media-name" name="asset_name" class="ws-input" maxlength="120" placeholder="Inherit source image name">
 <details><summary>Creator and project defaults</summary><label for="media-creator">Creator</label><input id="media-creator" name="creator" class="ws-input" maxlength="120"><label for="media-project-default">Project label</label><input id="media-project-default" name="project" class="ws-input" maxlength="120"><button id="media-save-defaults" type="button" class="ws-button">Save defaults</button><span id="media-default-status" role="status"></span></details>
 <label class="field-label" for="prompt">Motion prompt</label><textarea id="prompt" name="prompt" class="ws-textarea" rows="4" required maxlength="4000"></textarea>
 <label class="field-label" for="negative">Negative prompt</label><input id="negative" name="negative" class="ws-input" maxlength="2000">
-<label class="field-label" for="quality">Mode</label><select id="quality" name="quality" class="ws-select"><option value="production">Production · Wan 2.2</option><option value="draft">Draft · Wan 2.2</option><option value="quick">Quick Preview · LTX Video 2B</option></select>
-<label id="native-controls-label" class="field-label"><input id="native-controls" type="checkbox"> Choose Wan quality tier and output</label>
+<details><summary>Alternative workflow</summary><label class="field-label" for="quality">Engine</label><select id="quality" name="quality" class="ws-select"><option value="production">Wan 2.2</option><option value="draft">Wan 2.2 · Draft workflow</option><option value="quick">Quick Preview · LTX Video 2B</option></select></details>
 <div class="image-options"><div><label class="field-label" for="video-ratio">Aspect ratio</label><select id="video-ratio" name="aspect" class="ws-select"><option>16:9</option><option>3:2</option><option>4:3</option><option>1:1</option><option>9:16</option><option>2:3</option><option>3:4</option></select></div>
-<div><label id="video-size-label" class="field-label" for="video-size">Resolution</label><select id="video-size" class="ws-select"></select></div></div>
-<div id="native-options" hidden><label class="field-label" for="output-mode">Final output</label><select id="output-mode" class="ws-select"><option value="native">Native · no crop or scaling</option><option value="crop">Native · crop to aspect ratio</option><option value="standard">Crop to aspect ratio and scale to 720 short edge</option></select>
-<label class="field-label" for="native-frames">Generated frames</label><select id="native-frames" class="ws-select"></select>
-<p class="field-hint">Experimental sizes may exceed GPU memory. Lab evidence applies only to the stated size and frame count.</p></div>
+<div><label id="video-size-label" class="field-label" for="video-size">Native quality</label><select id="video-size" class="ws-select"></select></div></div>
+<div id="native-options"><label class="field-label" for="output-mode">Output resolution</label><select id="output-mode" class="ws-select"><option value="native">Native · no crop or scaling</option><option value="crop">Cropped native · exact aspect ratio</option><option value="standard" selected>Scaled · 720 short edge</option></select>
+<details><summary>Advanced frame override</summary><label class="field-label"><input id="manual-frames" type="checkbox"> Override calculated frame count</label><label class="field-label" for="native-frames">Generated frames</label><select id="native-frames" class="ws-select" disabled></select></details></div>
 <div id="quick-length" hidden><label class="field-label" for="quick-frames">Native preview length</label><select id="quick-frames" class="ws-select"></select></div>
 <p id="quality-note" class="field-hint">Production generates 640 × 384, crops to 16:9 and upscales with Lanczos. Native 720p is unverified.</p>
-<div class="image-options"><div><label class="field-label" for="duration">Duration (seconds)</label><input id="duration" name="duration" class="ws-input" type="number" min="1" max="5" step=".25" value="5" required></div>
-<div><label class="field-label" for="fps">Playback FPS</label><input id="fps" name="fps" class="ws-input" type="number" min="1" max="30" value="16" required></div>
+<div class="image-options"><div><label class="field-label" for="duration">Duration (seconds)</label><input id="duration" name="duration" class="ws-input" type="number" min="1" max="5" step=".25" value="5" aria-describedby="timing-error" required></div>
+<div><label class="field-label" for="fps">Playback FPS</label><input id="fps" name="fps" class="ws-input" type="number" min="1" max="30" value="16" aria-describedby="timing-error" required><p id="timing-error" class="field-hint" role="alert"></p></div>
 <div><label class="field-label" for="seed">Seed</label><input id="seed" name="seed" class="ws-input" type="number" min="0" value="42" required></div></div>
 <p id="frame-info" class="field-hint"></p>
+<p id="validation" class="field-hint" role="alert"></p>
 <label class="field-label" for="audio">Attach existing soundtrack (optional)</label><input id="audio" name="audio" type="file" accept=".wav,.mp3,.flac,.m4a">
 <p class="field-hint">Generation is silent. Soundtrack attachment does not animate speech or provide lip-sync.</p>
 <button id="render" class="ws-button primary" type="submit" disabled>Generate video</button>

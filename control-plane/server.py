@@ -4564,6 +4564,25 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
 
 
 def generate_native_video(body, on_progress=None):
+    lease = RENDERER_GPU_LEASE_ID
+    try:
+        result, status = _generate_native_video(body, on_progress)
+    except Exception as exc:
+        result, status = {'ok': False, 'message': f'Video generation failed: {exc}'}, 500
+    if body['fields'].get('timing_mode') and lease and RENDERER_GPU_LEASE_ID == lease:
+        if on_progress:
+            on_progress(stage='Releasing GPU resources', step=None, total_steps=None)
+        stopped = stop_wan2gp(wait=True, reason='video_job_finished',
+                               finished_job_id=body.get('request_id'), expected_lease=lease)
+        released = not RENDERER_GPU_LEASE_ID and GPU_OWNER == 'NONE'
+        result['resource_status'] = ('Video process stopped and Host GPU lease released.' if released
+                                     else 'GPU release needs attention: ' + str(stopped.get('message') or GPU_TRANSITION_DETAIL))
+        if not released and result.get('ok'):
+            result.update(ok=False, message='Video saved, but GPU release could not be confirmed.')
+    return result, status
+
+
+def _generate_native_video(body, on_progress=None):
     if not NATIVE_VIDEO_ENABLED or not RENDERER_GPU_LEASE_ID or wan2gp_status(ignore_transition=True).get("state") != "online":
         return {"ok": False, "message": "Start the native Video process first."}, 409
     lease = RENDERER_GPU_LEASE_ID
@@ -4575,7 +4594,12 @@ def generate_native_video(body, on_progress=None):
             raise ValueError('Native controls require the Wan workflow.')
         width, height = int(fields.get("width", 576)), int(fields.get("height", 384))
         frames, fps = int(fields.get("frames", 49)), int(fields.get("fps", 16))
-        if not advanced and fields.get('duration'):
+        timing_mode = fields.get('timing_mode')
+        if timing_mode not in (None, 'duration', 'frames') or (timing_mode and not advanced):
+            raise ValueError('Invalid Wan timing mode.')
+        if timing_mode == 'duration':
+            frames = native_video.frames_for_playback(float(fields.get('duration', 5)), fps)
+        elif not advanced and fields.get('duration'):
             duration = float(fields['duration'])
             if not 1 <= duration <= 5:
                 raise ValueError('Duration must be between one and five seconds.')
@@ -5044,15 +5068,17 @@ def _renderer_stop_worker(operation_id: str) -> None:
         announce_media_lifecycle("Video", "ERROR", f"Video renderer shutdown failed: {exc}")
 
 
-def stop_wan2gp(*, wait: bool = False, reason: str = 'requested') -> dict[str, object]:
+def stop_wan2gp(*, wait: bool = False, reason: str = 'requested',
+               finished_job_id=None, expected_lease=None) -> dict[str, object]:
     global GPU_OWNER, GPU_TRANSITION_STATE, GPU_TRANSITION_DETAIL, GPU_TRANSITION_OPERATION
     global GPU_TRANSITION_STARTED_AT, RENDERER_STOP_THREAD, RENDERER_OPERATION_ID, RENDERER_STOP_REQUESTED
-    if NATIVE_VIDEO_ENABLED and (VIDEO_JOBS.snapshot() or {}).get("state") in {"queued", "running"}:
-        return {"ok": False, "message": "Video is rendering. Stop the process after the job completes."}
     current = wan2gp_status(ignore_transition=True)
     current_state = str(current.get("state") or "")
     with GPU_ARBITRATION_LOCK:
-        if NATIVE_VIDEO_ENABLED and (VIDEO_JOBS.snapshot() or {}).get("state") in {"queued", "running"}:
+        job = VIDEO_JOBS.snapshot() or {}
+        own_finished_job = bool(finished_job_id and job.get('id') == finished_job_id
+                                and expected_lease and RENDERER_GPU_LEASE_ID == expected_lease)
+        if NATIVE_VIDEO_ENABLED and job.get("state") in {"queued", "running"} and not own_finished_job:
             return {"ok": False, "message": "Video is rendering. Stop the process after the job completes."}
         stop_thread_active = RENDERER_STOP_THREAD is not None and RENDERER_STOP_THREAD.is_alive()
         start_thread_active = RENDERER_START_THREAD is not None and RENDERER_START_THREAD.is_alive()
@@ -11533,7 +11559,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
             data = part.get_payload(decode=True) or b""
             if key in {"image", "end_image", "audio"} and filename and data:
                 result[key] = (Path(filename).name, data)
-            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id", "quality", "duration", "asset_name", "creator", "project", "aspect", "size_index", "native_controls", "tier", "output_mode", "conditioning"}:
+            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id", "quality", "duration", "asset_name", "creator", "project", "aspect", "size_index", "native_controls", "tier", "output_mode", "conditioning", "timing_mode"}:
                 result["fields"][key] = data.decode("utf-8")
         if "image" not in result:
             raise ValueError("A source image is required.")

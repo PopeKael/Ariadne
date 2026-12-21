@@ -141,7 +141,7 @@ def ltx_available(root=None):
 
 
 def catalogue():
-    return {'ratios': list(RATIOS), 'images': {m: image_options(m) for m in ('sdxl-base-1.0', 'pony-v6-xl')},
+    return {'video_controls_version': 2, 'ratios': list(RATIOS), 'images': {m: image_options(m) for m in ('sdxl-base-1.0', 'pony-v6-xl')},
             'video': {m: video_options(m) for m in ('production', 'draft', 'quick')},
             'wan_native': wan_native_options(),
             'wan_tiers': wan_tier_options(),
