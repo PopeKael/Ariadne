@@ -113,8 +113,9 @@ background embedding requests do not interfere with GPU model unloading or
 switching. Admission uses verified runtime residency profiles stored at
 `%LOCALAPPDATA%\Ariadne\host\residency-profiles.json`. A profile is keyed by
 the exact Ollama model digest, Ollama API version, requested context length and
-effective `OLLAMA_NUM_PARALLEL`. A missing profile blocks ordinary inference.
-An explicit model preload may calibrate it: Rust releases competing GPU-resident
+effective `OLLAMA_NUM_PARALLEL`. Chat requests calibration on demand when no
+matching profile or verified warm residency exists. Other callers must enable
+calibration explicitly. Rust releases competing GPU-resident
 models, samples WDDM, preloads without a Vault prompt, then verifies the
 requested context and full GPU residency through `/api/ps` (`size_vram == size`).
 It records the WDDM total-memory increase and the before/after snapshots. A
