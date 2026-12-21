@@ -6439,6 +6439,10 @@ def _attach_saved_vault_job(session_id: str) -> dict | None:
     saved = _saved_vault_job()
     if not saved:
         return None
+    # A historical completion must not present itself as the current Inbox
+    # result when new documents are waiting. Live jobs still display normally.
+    if saved.get("state") == "complete" and (saved.get("result") or {}).get("currently_queued"):
+        return None
     with SESSION_LOCK:
         key = saved["job_id"]
         JOBS[key] = {**saved, "session_id": session_id, "kind": "action",

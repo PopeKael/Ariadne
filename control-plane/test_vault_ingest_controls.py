@@ -9,6 +9,11 @@ import server
 
 
 class VaultIngestControlTests(unittest.TestCase):
+    def test_saved_completion_does_not_mask_new_inbox_work(self):
+        saved = {"state": "complete", "result": {"currently_queued": ["new.md"]}}
+        with patch.object(server, "_saved_vault_job", return_value=saved):
+            self.assertIsNone(server._attach_saved_vault_job("session"))
+
     def test_recovery_prefers_full_checkpoint_when_plan_contains_only_its_pending_sources(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
