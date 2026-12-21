@@ -1,25 +1,22 @@
 # Ariadne project checkpoint
 
-`CHECKPOINT` means that the desktop remains authoritative while the latest
-intentional shareable project work is committed and mirrored to GitHub.
+The active development repositories are independent:
 
-The canonical implementation is:
+- Ariadne: `D:/Downloads/Ariadne`, `main`, `PopeKael/Ariadne`
+- KnowledgeVault framework: `D:/Downloads/KnowledgeVault-Framework`, `main`, `PopeKael/KnowledgeVault`
 
-```powershell
-& 'D:\Downloads\KnowledgeVault\00_System\Commit.ps1'
-```
+The private `F:/KnowledgeVault` tree holds data and historical Git history.
+Its archive remote is read-only and is never a development destination.
+Do not stage or publish private documents, runtime state or private history.
 
-It operates on both independent repositories:
+Inspect each affected worktree, review intended changes, run relevant tests
+and the framework privacy check, then commit and push to the correct remote.
+Fetch and compare exact local and remote commits. Require a clean index and
+working tree for each affected development repository. Check the private
+archive status without publishing it. Refresh Git status and investigate any
+remaining displayed changes. Preserve unrelated work and report a verified
+blocker if it prevents completion.
 
-- Ariadne: `main` -> `PopeKael/Ariadne`
-- KnowledgeVault: `knowledge-vault` -> `PopeKael/KnowledgeVault`
-
-The checkpoint classifies local changes, commits only shareable work, and
-preserves ignored, private, generated, and machine-local material. A dirty
-tree is acceptable only when every remaining change is explicitly classified
-as local-only. Completion requires a fresh fetch and exact local/remote HEAD,
-ahead, and behind verification for both repositories.
-
-`REMOTE COMMITS PUSHED` describes a transport result. `PROJECT CHECKPOINT
-COMPLETE` is the stronger result that makes the GitHub mirror safe for the
-Browser ChatGPT handoff.
+Use the framework checkout's `00_System/Commit.ps1` for framework-only
+checkpointing after reviewing its behavior. Do not run the historical private
+vault checkpoint script or publish through an Ariadne workaround branch.

@@ -90,3 +90,13 @@ refs, or publish private Vault data to make a status indicator green. If a
 destination is read-only or synchronization is otherwise blocked, report the
 verified blocker and the exact local and published commits. Do not claim
 completion while intended changes remain uncommitted or unsynchronized.
+
+## KnowledgeVault repository authority
+
+Develop and publish KnowledgeVault framework changes only from
+`D:/Downloads/KnowledgeVault-Framework` to the writable
+`PopeKael/KnowledgeVault` repository. The private vault at
+`F:/KnowledgeVault` is the data and historical archive. Never publish its
+history or use the archived remote for development. Ariadne's
+`knowledge_vault_mcp.framework_root` and `storage.knowledge_vault` must
+remain separate. Verify both paths and the actual remote before checkpointing.
