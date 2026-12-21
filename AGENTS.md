@@ -76,3 +76,17 @@ and database together, and never run two instances against its same SQLite data.
 
 See [the maintenance record](docs/nas-maintenance-2026-10-07.md) for actual results
 and archive locations. Do not put full Docker environment values into Git or chat.
+
+## Git completion verification
+
+For every development task, check every affected repository before reporting
+completion. Commit all intended changes and synchronize them with the correct
+GitHub destination. Verify the working tree and index are clean, compare the
+local commit with the actual remote branch, and refresh Git status.
+
+Investigate discrepancies between the displayed change count and Git itself.
+Preserve unrelated and private changes. Never discard work, fabricate tracking
+refs, or publish private Vault data to make a status indicator green. If a
+destination is read-only or synchronization is otherwise blocked, report the
+verified blocker and the exact local and published commits. Do not claim
+completion while intended changes remain uncommitted or unsynchronized.
