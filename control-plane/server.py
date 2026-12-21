@@ -6505,6 +6505,16 @@ def _vault_completion_result(run_dir: object) -> dict | None:
         return None
 
 
+def _completed_vault_checkpoint(job: dict, status: dict | None = None) -> dict | None:
+    """Reconcile an obsolete checkpoint with the committed result for its exact run."""
+    if job.get("action") != "ingest":
+        return None
+    run_dir = (status or {}).get("run_dir") or job.get("run_dir")
+    if not run_dir:
+        return None
+    return _vault_completion_result(run_dir)
+
+
 def _saved_vault_job() -> dict | None:
     """The last durable worker status is evidence, not proof of a live process."""
     try:
@@ -6530,7 +6540,7 @@ def _saved_vault_job() -> dict | None:
             continue
         state = status.get("state")
         result = _vault_completion_result(run) if action == "ingest" else None
-        if result and state in {"running", "complete", "interrupted"}:
+        if result and state in {"running", "complete", "interrupted", "stopped", "paused", "pausing", "stopping"}:
             state = "complete"
         if state in {"running", "paused", "pausing", "stopping"}:
             state = "interrupted"
@@ -6595,6 +6605,8 @@ def control_vault_action(session_id: str, job_id: str, command: str) -> dict:
         process = job.get("process")
         exited = process is None or process.poll() is not None
         if exited:
+            if _completed_vault_checkpoint(job, status):
+                raise RuntimeError("This ingest is already complete. No resume is needed.")
             if command != "resume" or status.get("state") not in {"stopped", "paused", "interrupted"}:
                 raise RuntimeError("This ingest has already ended.")
             run_dir = Path(status["run_dir"]).resolve()
@@ -7021,6 +7033,11 @@ def job_payload(job_id: str) -> dict[str, object] | None:
                 result.update(worker_status)
             except (OSError, ValueError, json.JSONDecodeError):
                 pass
+        if result.get("state") in {"interrupted", "stopped"}:
+            completed = _completed_vault_checkpoint(job, result)
+            if completed:
+                result.update(state="complete", controllable=False, result=completed,
+                              message="Ingestion and embedding publication complete.")
         result["job_id"] = job_id
         result.pop("started", None)
         return result
@@ -11389,6 +11406,11 @@ def _refresh_operational_jobs() -> None:
                 except (OSError, ValueError):
                     pass
             state = (worker.get("state") if job.get("state") == "running" else None) or job.get("state")
+            # A previous worker can retain its interrupted status after a
+            # resumed worker commits the same run. Only a verified result for
+            # that exact checkpoint can supersede the historical status.
+            if state in {"interrupted", "stopped"} and _completed_vault_checkpoint(job, worker):
+                state = "complete"
             if state == "complete" and job.get("state") == "running":
                 state = "releasing"
             if job.get("control_requested") == "pause" and state == "running":
