@@ -91,7 +91,7 @@ from coding_agent import (
     record_coding_verification,
     run_qwen_code_task,
 )
-from avatar_events import clear_status, emit, emit_say, emit_state, host_status
+from avatar_events import clear_status, emit, emit_say, emit_state as emit_host_state, host_status
 from native_media import HostMediaProcess, release_comfy_models
 from media_startup_trace import ImageStartupTrace, VideoStartupTrace
 import native_video
@@ -126,6 +126,18 @@ from ollama_runtime import (
     stop_owned_ollama,
 )
 from tls_transport import client_context, server_context
+
+
+def emit_state(state, status=None):
+    """Keep navigation's idle events from clearing an active video stage."""
+    lock = globals().get('MEDIA_AVATAR_LOCK')
+    if state == 'idle' and lock is not None:
+        with lock:
+            current = globals().get('VIDEO_ACTIVITY_STATUS')
+            if globals().get('VIDEO_ACTIVITY_ACTIVE') and current:
+                queue_media_avatar('working', current)
+                return True
+    return emit_host_state(state, status)
 from https_gateway import EMBED_CONTEXT_TOKENS, load_gateway, start_gateway
 from evidence_router import decide as decide_evidence, external_search_needed
 from conversation_orchestration import (validate_focus, personality_mode, normalize_intensity,
@@ -4091,9 +4103,28 @@ def image_engine_status() -> dict[str, object]:
         }
 
 
-MEDIA_AVATAR_LOCK = threading.Lock()
+MEDIA_AVATAR_LOCK = threading.RLock()
 MEDIA_AVATAR_SEND_LOCK = threading.Lock()
 MEDIA_AVATAR_REVISION = 0
+VIDEO_ACTIVITY_ACTIVE = False
+VIDEO_ACTIVITY_STATUS = None
+
+
+def queue_media_avatar(state: str, message: str | None, *, lifecycle_capability=None) -> None:
+    """Coalesce presentation hints while preserving their delivery order."""
+    global MEDIA_AVATAR_REVISION
+    with MEDIA_AVATAR_LOCK:
+        if lifecycle_capability == 'Video' and VIDEO_ACTIVITY_ACTIVE:
+            return
+        MEDIA_AVATAR_REVISION += 1
+        revision = MEDIA_AVATAR_REVISION
+    def deliver():
+        with MEDIA_AVATAR_SEND_LOCK:
+            with MEDIA_AVATAR_LOCK:
+                if revision != MEDIA_AVATAR_REVISION:
+                    return
+            _send_avatar_event_with_retry(lambda: emit_state(state, message))
+    threading.Thread(target=deliver, name='media-avatar-event', daemon=True).start()
 
 
 def announce_media_lifecycle(capability: str, lifecycle_state: str, detail: str) -> None:
@@ -4110,17 +4141,7 @@ def announce_media_lifecycle(capability: str, lifecycle_state: str, detail: str)
         "ERROR": "warning",
     }.get(state, "working")
     message = None if avatar_state == 'idle' else f"{capability} process: {detail}"[:500]
-    global MEDIA_AVATAR_REVISION
-    with MEDIA_AVATAR_LOCK:
-        MEDIA_AVATAR_REVISION += 1
-        revision = MEDIA_AVATAR_REVISION
-    def deliver():
-        with MEDIA_AVATAR_SEND_LOCK:
-            with MEDIA_AVATAR_LOCK:
-                if revision != MEDIA_AVATAR_REVISION:
-                    return
-            _send_avatar_event_with_retry(lambda: emit_state(avatar_state, message))
-    threading.Thread(target=deliver, name='media-avatar-event', daemon=True).start()
+    queue_media_avatar(avatar_state, message, lifecycle_capability=capability)
 
 
 def start_image_engine(*, allow_handoff_recovery: bool = False) -> dict[str, object]:
@@ -4564,6 +4585,55 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
 
 
 def generate_native_video(body, on_progress=None):
+    """Mirror actual job events to the companion without blocking the renderer."""
+    global VIDEO_ACTIVITY_ACTIVE, VIDEO_ACTIVITY_STATUS
+    if on_progress is None:
+        return _generate_video_with_release(body, on_progress)
+    with MEDIA_AVATAR_LOCK:
+        VIDEO_ACTIVITY_ACTIVE = True
+    last_stage, last_step, last_sent = None, None, 0.0
+
+    def progress(**values):
+        nonlocal last_stage, last_step, last_sent
+        on_progress(**values)
+        stage, step, total = values.get('stage'), values.get('step'), values.get('total_steps')
+        if not stage:
+            return
+        now = time.monotonic()
+        changed = stage != last_stage
+        if not changed and (step == last_step or (now - last_sent < 1 and step != total)):
+            return
+        label = {
+            'Cropping and scaling video': 'Cropping and upscaling video',
+            'Scaling video': 'Upscaling video',
+            'Releasing models and saving video': 'Saving video',
+            'Saving engine output': 'Saving video',
+        }.get(stage, stage)
+        detail = f' · {step}/{total}' if isinstance(step, int) and isinstance(total, int) and total > 0 else ''
+        with MEDIA_AVATAR_LOCK:
+            VIDEO_ACTIVITY_STATUS = f'Video · {label}{detail}'[:200]
+            queue_media_avatar('working', VIDEO_ACTIVITY_STATUS)
+        last_stage, last_step, last_sent = stage, step, now
+
+    result = None
+    try:
+        progress(stage='Checking video engine', step=None, total_steps=None)
+        result, status = _generate_video_with_release(body, progress)
+        return result, status
+    finally:
+        cancelled = bool(body.get('_cancel_event') and body['_cancel_event'].is_set())
+        with MEDIA_AVATAR_LOCK:
+            VIDEO_ACTIVITY_ACTIVE = False
+            VIDEO_ACTIVITY_STATUS = None
+        if result and result.get('ok'):
+            queue_media_avatar('success', 'Video complete')
+        elif cancelled:
+            queue_media_avatar('warning', 'Video cancelled')
+        else:
+            queue_media_avatar('error', 'Video failed')
+
+
+def _generate_video_with_release(body, on_progress=None):
     lease = RENDERER_GPU_LEASE_ID
     try:
         result, status = _generate_native_video(body, on_progress)
@@ -11373,10 +11443,12 @@ class AriadneHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         print(f"[{datetime.now().strftime('%H:%M:%S')}] {format % args}")
 
-    def send_bytes(self, payload: bytes, content_type: str, status: int = 200) -> None:
+    def send_bytes(self, payload: bytes, content_type: str, status: int = 200, *, filename=None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
+        if filename:
+            self.send_header("Content-Disposition", media_assets.attachment_disposition(filename))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(payload)
@@ -11414,7 +11486,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         if download:
-            self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+            self.send_header("Content-Disposition", media_assets.attachment_disposition(path.name))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         with path.open("rb") as handle:
@@ -12087,7 +12159,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
             if not candidate.is_file():
                 self.send_json({"ok": False, "message": "Video not found."}, 404)
                 return
-            self.send_audio_file(candidate)
+            self.send_audio_file(candidate, download=bool(parse_qs(parsed.query).get("download")))
             return
         if path == "/api/speech/status":
             self.send_json(SPEECH_STUDIO.status())
@@ -12181,7 +12253,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 candidate.relative_to(project_root)
                 if not candidate.is_file() or candidate.suffix.casefold() != ".png":
                     raise FileNotFoundError(asset_id)
-                self.send_bytes(candidate.read_bytes(), "image/png")
+                self.send_bytes(candidate.read_bytes(), "image/png",
+                                filename=candidate.name if parse_qs(parsed.query).get("download") else None)
             except (FileNotFoundError, OSError, ValueError, TypeError):
                 self.send_bytes(b"Project image output is unavailable.", "text/plain; charset=utf-8", 404)
             return
@@ -12202,7 +12275,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 candidate.relative_to(root)
                 if not candidate.is_file() or candidate.suffix.casefold() != ".png":
                     raise FileNotFoundError(filename)
-                self.send_bytes(candidate.read_bytes(), "image/png")
+                self.send_bytes(candidate.read_bytes(), "image/png",
+                                filename=candidate.name if parse_qs(parsed.query).get("download") else None)
             except (FileNotFoundError, OSError, ValueError, KeyError, TypeError):
                 self.send_bytes(b"Image output is unavailable.", "text/plain; charset=utf-8", 404)
             return
@@ -12449,7 +12523,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
                         self.send_json({"ok": False, "message": "Start Video first."}, 409)
                         return
                     body["request_id"] = request_id or uuid.uuid4().hex
-                    result, status = VIDEO_JOBS.start(body, generate_native_video)
+                    result, status = VIDEO_JOBS.start(body, generate_native_video,
+                        on_queued=lambda: queue_media_avatar('waiting', 'Video · Waiting for GPU'))
                 self.send_json(result, status)
             except (ValueError, OSError, UnicodeError) as exc:
                 self.send_json({"ok": False, "message": str(exc)}, 400)

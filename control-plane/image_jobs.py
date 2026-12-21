@@ -76,7 +76,7 @@ class ImageJobs:
                 result['generation_seconds'] = round(max(0, end-start), 2)
             return result
 
-    def start(self, body, generate):
+    def start(self, body, generate, *, on_queued=None):
         with self.lock:
             request_id = str(body.get('request_id') or uuid.uuid4().hex)
             if not re.fullmatch(r'[a-f0-9]{32}', request_id):
@@ -97,6 +97,8 @@ class ImageJobs:
             # Bound retained results without discarding the current job.
             while len(self.jobs) > 32:
                 del self.jobs[next(iter(self.jobs))]
+            if on_queued:
+                on_queued()
 
         def update(**values):
             with self.lock:
@@ -131,13 +133,16 @@ class ImageJobs:
         return {'ok': True, 'job': self.snapshot(request_id)}, 202
 
 
-def event_progress(message, prompt_id, media='image'):
+def event_progress(message, prompt_id, media='image', current_node=None):
     data = message.get('data') or {}
     if data.get('prompt_id') != prompt_id:
         return {}
     event = message.get('type')
     if event == 'progress':
-        return {'stage': f'Sampling {media}', 'step': data.get('value'), 'total_steps': data.get('max')}
+        node = str(data.get('node') or current_node or '')
+        stage = ({'13': 'Sampling high noise', '14': 'Sampling low noise'}.get(node)
+                 if media == 'video' else None) or f'Sampling {media}'
+        return {'stage': stage, 'step': data.get('value'), 'total_steps': data.get('max')}
     if event == 'executing':
         if media == 'ltx':
             stages = {'1':'Preparing source', '2':'Loading LTX checkpoint', '3':'Loading text encoder',
@@ -152,7 +157,7 @@ def event_progress(message, prompt_id, media='image'):
                       '10': 'Encoding prompt', '11': 'Encoding negative prompt',
                       '12': 'Preparing video latent', '13': 'Sampling high noise',
                       '14': 'Sampling low noise', '15': 'Decoding video',
-                      '16': 'Encoding video', '17': 'Saving engine output'}
+                      '16': 'Encoding video', '17': 'Saving video'}
             return {'stage': stages.get(str(data.get('node')), 'Preparing workflow'),
                     'step': None, 'total_steps': None}
         stages = {'4': 'Loading SDXL checkpoint', '5': 'Preparing image canvas',
@@ -175,6 +180,7 @@ def comfy_progress(engine_url, client_id, on_progress, media='image'):
     try:
         def listen():
             current = None
+            current_node = None
             while not stop.is_set():
                 try:
                     raw = ws.recv(timeout=1)
@@ -183,9 +189,10 @@ def comfy_progress(engine_url, client_id, on_progress, media='image'):
                         data = message.get('data') or {}
                         if message.get('type') == 'executing':
                             current = data.get('prompt_id') if data.get('node') is not None else None
+                            current_node = data.get('node') if current == client_id else None
                         if message.get('type') == 'progress' and not data.get('prompt_id') and current == client_id:
                             message['data'] = dict(data, prompt_id=client_id)
-                        progress = event_progress(message, client_id, media)
+                        progress = event_progress(message, client_id, media, current_node)
                         if progress:
                             on_progress(**progress)
                 except TimeoutError:

@@ -129,7 +129,7 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
       const url = "/api/video/output?filename=" + encodeURIComponent(r.filename);
       if (el("result").getAttribute("src") !== url) el("result").src = url;
       el("result").hidden = false; el("source-preview").hidden = true;
-      el("download").href = url; el("download").download = r.filename;
+      el("download").href = url + "&download=1"; el("download").download = r.filename;
       el("download").hidden = false; el("location").hidden = false; outputPath = r.path || "";
       el("summary").textContent = `${r.width} × ${r.height} · ${r.aspect_ratio} · ${r.duration?.toFixed(3)}s · ${r.frames} frames · ${r.fps} fps\nAudio: ${r.audio_present ? "present" : "none"} · ${r.model} · seed ${r.seed}\nGeneration: ${job.generation_seconds ?? "unrecorded"}s · Total: ${job.elapsed_seconds}s\n${r.path}\n${r.resource_status}`;
     }

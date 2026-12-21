@@ -75,7 +75,7 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
     }
     if (payload.ok && payload.image) {
       const download = document.querySelector('#image-download');
-      download.href = payload.image.url;
+      download.href = payload.image.url + (payload.image.url.includes('?') ? '&' : '?') + 'download=1';
       download.download = payload.image.filename;
       download.hidden = false;
       previewEmpty.hidden = true;

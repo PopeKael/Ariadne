@@ -6,8 +6,16 @@ import re
 import struct
 import uuid
 import zlib
+from urllib.parse import quote
 
 DEFAULTS = {'creator': 'Warren Gerdes', 'project': ''}
+
+
+def attachment_disposition(filename):
+    """Preserve the stored basename in browser downloads using RFC 5987."""
+    name = str(filename).replace('\\', '/').rsplit('/', 1)[-1].replace('\r', '').replace('\n', '')
+    fallback = re.sub(r'[^a-zA-Z0-9._-]', '_', name) or 'download'
+    return f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(name, safe="")}'
 
 
 def defaults(value=None):
