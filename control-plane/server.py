@@ -47,6 +47,7 @@ from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urls
 
 
 from workspace_proxy import proxy_workspace
+from avatar_animations import animation_rows, update_animations
 from image_jobs import ImageJobs, comfy_progress
 from news_recommendations import NewsRecommendations
 import sqlite3
@@ -7344,6 +7345,7 @@ def avatar_configuration_payload(
     selected_directory = asset_directory or str(avatar["asset_directory"])
     selected_assets = normalize_avatar_assets(avatar.get("state_assets") if state_assets is None else state_assets)
     pack = avatar_pack_status(selected_directory, selected_assets)
+    animation_rows(selected_directory, pack.get("states", []))
     return {
         "enabled": bool(avatar["enabled"]),
         "asset_directory": str(selected_directory),
@@ -11579,7 +11581,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
 
     def read_json(self) -> dict[str, object]:
         length = int(self.headers.get("Content-Length", "0"))
-        if length < 0 or length > 8_000_000:
+        limit = 92_000_000 if urlsplit(self.path).path == "/api/configuration/avatar" else 8_000_000
+        if length < 0 or length > limit:
             raise ValueError("Request body is too large.")
         raw = self.rfile.read(length) if length else b"{}"
         value = json.loads(raw.decode("utf-8"))
@@ -12020,6 +12023,17 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/configuration/avatar/asset":
             state = parse_qs(parsed.query).get("state", [""])[0]
+            if parse_qs(parsed.query).get("animation") == ["1"]:
+                avatar, _ = effective_avatar()
+                pack = avatar_pack_status(str(avatar["asset_directory"]), avatar.get("state_assets"))
+                animation_rows(str(avatar["asset_directory"]), pack["states"])
+                row = next((r for r in pack["states"] if r["key"] == state), {})
+                name = row.get("animation")
+                if name and row.get("animation_status") == "available":
+                    self.send_bytes((Path(str(avatar["asset_directory"])) / name).read_bytes(), "video/webm")
+                else:
+                    self.send_bytes(b"Animation unavailable.", "text/plain", 404)
+                return
             asset = avatar_asset_response(state)
             if asset is None:
                 self.send_bytes(b"Avatar State asset is unavailable.", "text/plain; charset=utf-8", 404)
@@ -12410,6 +12424,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         if path == "/configuration-avatar.js":
             self.send_asset("configuration-avatar.js", "text/javascript; charset=utf-8")
+            return
+        if path == "/configuration-avatar-animations.js":
+            self.send_asset("configuration-avatar-animations.js", "text/javascript; charset=utf-8")
             return
         if path == "/plugin.css":
             self.send_asset("plugin.css", "text/css; charset=utf-8")
@@ -12968,6 +12985,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 try:
                     avatar = import_avatar_assets(avatar, body.get("imports"))
                     save_avatar(avatar)
+                    update_animations(str(avatar["asset_directory"]), body.get("animations"), CANONICAL_AVATAR_STATES)
                 except ValueError as exc:
                     try:
                         errors = json.loads(str(exc))

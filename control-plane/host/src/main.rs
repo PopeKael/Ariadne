@@ -111,6 +111,8 @@ static TRAY_CALLBACK_MESSAGE: AtomicU32 = AtomicU32::new(0);
 struct AvatarManifest {
     version: u32,
     states: HashMap<String, String>,
+    #[serde(default)]
+    animations: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -927,6 +929,7 @@ fn load_manifest(asset_root: &Path) -> AvatarManifest {
             AvatarManifest {
                 version: 1,
                 states: HashMap::new(),
+                animations: HashMap::new(),
             }
         }
     }
@@ -1603,24 +1606,19 @@ impl AvatarOverlay {
         }
     }
 
-    fn idle_webm_path(&self) -> PathBuf {
-        // The small asset is the pre-scaled runtime rendition.  The canonical
-        // WebM remains the source-quality fallback for packs that do not ship
-        // the runtime rendition; decoding and Lanczos-resizing it on every
-        // frame can starve the UI thread at the loop boundary.
-        let runtime = self.asset_root.join("ariadne_idle_small.webm");
-        if runtime.is_file() {
-            runtime
-        } else {
-            self.asset_root.join("ariadne_idle.webm")
+    fn state_webm_path(&self) -> Option<PathBuf> {
+        let filename = self.manifest.animations.get(&self.state)?;
+        if !filename.to_ascii_lowercase().ends_with(".webm") {
+            return None;
         }
+        self.safe_asset_path(filename)
     }
 
     fn start_idle_webm(&mut self) -> bool {
         if self.idle_webm_rx.is_some() {
             return true;
         }
-        let path = self.idle_webm_path();
+        let Some(path) = self.state_webm_path() else { return false; };
         if !path.is_file() {
             self.log_missing_once(
                 "idle-webm-missing".into(),
@@ -1720,7 +1718,8 @@ impl AvatarOverlay {
                     );
                     self.idle_webm_failed = true;
                     self.stop_idle_webm("frame-render-failed");
-                    let _ = self.render_state_asset("idle");
+                    let state = self.state.clone();
+                    let _ = self.render_state_asset(&state);
                 }
             }
             Some(idle_webm::IdleWebmMessage::Failed(error)) => {
@@ -1730,7 +1729,8 @@ impl AvatarOverlay {
                 );
                 self.idle_webm_failed = true;
                 self.stop_idle_webm("decode-failed");
-                let _ = self.render_state_asset("idle");
+                let state = self.state.clone();
+                let _ = self.render_state_asset(&state);
             }
             None => {}
         }
@@ -1828,7 +1828,7 @@ impl AvatarOverlay {
 
     fn render_current_state(&mut self) {
         let state = self.state.clone();
-        if state == "idle" && !self.idle_webm_failed && self.start_idle_webm() {
+        if !self.idle_webm_failed && self.start_idle_webm() {
             return;
         }
         if self.render_state_asset(&state) {
@@ -1937,8 +1937,9 @@ impl AvatarOverlay {
         if !repeated_speaking {
             self.cancel_final_hold("state-event");
         }
-        if state != "idle" {
+        if state != self.state {
             self.stop_idle_webm("state-change");
+            self.idle_webm_failed = false;
         }
         let dialogue = if state == "speaking" && self.status_is_dialogue {
             self.status_text.clone()

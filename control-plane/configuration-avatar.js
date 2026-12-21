@@ -4,6 +4,7 @@ let testing = false;
 let stopRequested = false;
 const testResults = {};
 const pendingImages = new Map();
+const pendingAnimations = new Map();
 
 async function avatarJson(url, options) {
   const response = await fetch(url, {cache: "no-store", ...options});
@@ -68,7 +69,9 @@ async function save() {
   const imports = [...pendingImages.entries()].map(([state, image]) => ({state, filename: image.filename, content_base64: image.content_base64}));
   setStatus("Saving Avatar configuration…");
   try {
-    const payload = await avatarJson("/api/configuration/avatar", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({avatar, imports})});
+    const animations = Object.fromEntries(await Promise.all([...pendingAnimations].map(async ([state, item]) => [state, item ? {filename: item.file.name, content_base64: await readPendingImage(item.file)} : null])));
+    const payload = await avatarJson("/api/configuration/avatar", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({avatar, imports, animations})});
+    pendingAnimations.forEach(item => { if (item) URL.revokeObjectURL(item.url); }); pendingAnimations.clear();
     pendingImages.forEach(image => URL.revokeObjectURL(image.previewUrl)); pendingImages.clear(); dirty = false; render(payload.avatar); setStatus(payload.message, "success");
   } catch (error) { setStatus(`Could not save Avatar configuration: ${error.message}`, "error"); }
 }

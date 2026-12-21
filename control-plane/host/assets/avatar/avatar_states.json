@@ -17,5 +17,8 @@
     "recovering": "ariadne_recovering.png",
     "error": "ariadne_error.png",
     "offline": "ariadne_offline.png"
+  },
+  "animations": {
+    "idle": "ariadne_idle_small.webm"
   }
 }
