@@ -11581,7 +11581,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
 
     def read_json(self) -> dict[str, object]:
         length = int(self.headers.get("Content-Length", "0"))
-        limit = 92_000_000 if urlsplit(self.path).path == "/api/configuration/avatar" else 8_000_000
+        limit = 270_000_000 if urlsplit(self.path).path == "/api/configuration/avatar" else 8_000_000
         if length < 0 or length > limit:
             raise ValueError("Request body is too large.")
         raw = self.rfile.read(length) if length else b"{}"
@@ -12031,8 +12031,11 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 pack = avatar_pack_status(str(avatar["asset_directory"]), avatar.get("state_assets"))
                 animation_rows(str(avatar["asset_directory"]), pack["states"])
                 row = next((r for r in pack["states"] if r["key"] == state), {})
-                name = row.get("animation")
-                if name and row.get("animation_status") == "available":
+                slot = parse_qs(parsed.query).get("slot", ["0"])[0]
+                slots = row.get("animation_slots", [])
+                selected = slots[int(slot)] if slot in ("0", "1", "2") and len(slots) > int(slot) else {}
+                name = selected.get("filename")
+                if name and selected.get("status") == "available":
                     self.send_bytes((Path(str(avatar["asset_directory"])) / name).read_bytes(), "video/webm")
                 else:
                     self.send_bytes(b"Animation unavailable.", "text/plain", 404)

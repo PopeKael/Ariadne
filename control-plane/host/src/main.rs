@@ -113,6 +113,8 @@ struct AvatarManifest {
     states: HashMap<String, String>,
     #[serde(default)]
     animations: HashMap<String, String>,
+    #[serde(default)]
+    animation_variants: HashMap<String, Vec<Option<String>>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -930,6 +932,7 @@ fn load_manifest(asset_root: &Path) -> AvatarManifest {
                 version: 1,
                 states: HashMap::new(),
                 animations: HashMap::new(),
+                animation_variants: HashMap::new(),
             }
         }
     }
@@ -1046,6 +1049,7 @@ struct AvatarOverlay {
     idle_webm_generation: u64,
     idle_webm_frame_ticks: u64,
     idle_webm_failed: bool,
+    active_webm_asset: Option<PathBuf>,
     enabled: bool,
     logged_missing: HashSet<String>,
 }
@@ -1239,6 +1243,7 @@ impl AvatarOverlay {
             idle_webm_generation: 0,
             idle_webm_frame_ticks: 0,
             idle_webm_failed: false,
+            active_webm_asset: None,
             enabled: settings.enabled,
             logged_missing: HashSet::new(),
         })
@@ -1524,7 +1529,7 @@ impl AvatarOverlay {
 
         // Animated states remain active until a new state is requested.
         // Presentation cues must not cut a clip short or replay an older state.
-        if self.manifest.animations.contains_key(state) {
+        if self.manifest.animations.contains_key(state) || self.manifest.animation_variants.contains_key(state) {
             self.cancel_presentation("animated-state");
             self.apply_state(state);
             return;
@@ -1607,6 +1612,7 @@ impl AvatarOverlay {
             stop.store(true, Ordering::Release);
             self.idle_webm_rx = None;
             self.idle_webm_pending = None;
+            self.active_webm_asset = None;
             log_line(format!(
                 "avatar idle WebM stopped: reason={}, generation={}, frame_ticks={}",
                 reason, self.idle_webm_generation, self.idle_webm_frame_ticks
@@ -1615,17 +1621,29 @@ impl AvatarOverlay {
     }
 
     fn state_webm_path(&self) -> Option<PathBuf> {
-        let filename = self.manifest.animations.get(&self.state)?;
-        if !filename.to_ascii_lowercase().ends_with(".webm") {
-            return None;
+        self.state_webm_paths().into_iter().next()
+    }
+
+    fn state_webm_paths(&self) -> Vec<PathBuf> {
+        let names: Vec<&str> = match self.manifest.animation_variants.get(&self.state) {
+            Some(slots) => slots.iter().take(3).filter_map(|name| name.as_deref()).collect(),
+            None => self.manifest.animations.get(&self.state).map(|s| s.as_str()).into_iter().collect(),
+        };
+        let mut paths = Vec::new();
+        for path in names.into_iter().filter(|name| name.to_ascii_lowercase().ends_with(".webm"))
+            .filter_map(|name| self.safe_asset_path(name)) {
+            if path.is_file() && !paths.contains(&path) {
+                paths.push(path);
+            }
         }
-        self.safe_asset_path(filename)
+        paths
     }
 
     fn playback_status(&self, mode: &str, reason: Option<&str>) {
         log_line(format!("avatar playback status: {}", serde_json::json!({
             "state": self.state, "mode": mode, "reason": reason,
-            "asset": self.manifest.animations.get(&self.state)
+            "asset": self.active_webm_asset.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned())
+                .or_else(|| self.manifest.animations.get(&self.state).cloned())
         })));
     }
 
@@ -1658,11 +1676,13 @@ impl AvatarOverlay {
         let pending = Arc::new(AtomicBool::new(false));
         self.idle_webm_generation = self.idle_webm_generation.wrapping_add(1);
         let generation = self.idle_webm_generation;
+        let remaining_paths = self.state_webm_paths().into_iter().skip(1).collect();
         self.idle_webm_rx = Some(playback.spawn(
             self.message_hwnd.0 as isize,
             stop.clone(),
             generation,
             pending.clone(),
+            remaining_paths,
         ));
         self.idle_webm_stop = Some(stop);
         self.idle_webm_pending = Some(pending);
@@ -1715,7 +1735,7 @@ impl AvatarOverlay {
             return;
         }
         match latest {
-            Some(idle_webm::IdleWebmMessage::Frame(image)) => {
+            Some(idle_webm::IdleWebmMessage::Frame(image, asset)) => {
                 self.idle_webm_frame_ticks = self.idle_webm_frame_ticks.wrapping_add(1);
                 if self.idle_webm_frame_ticks % 30 == 0 {
                     log_line(format!(
@@ -1735,7 +1755,8 @@ impl AvatarOverlay {
                     self.stop_idle_webm("frame-render-failed");
                     let state = self.state.clone();
                     let _ = self.render_state_asset(&state);
-                } else if self.idle_webm_frame_ticks == 1 {
+                } else if self.active_webm_asset.as_ref() != Some(&asset) {
+                    self.active_webm_asset = Some(asset);
                     self.playback_status("Animated", None);
                 }
             }

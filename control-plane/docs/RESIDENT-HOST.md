@@ -296,3 +296,23 @@ both after activation. Attempts stop
 after success or ten seconds; switching away afterward is respected. A separate
 FOCUS acknowledgement records foreground=true/false without replacing READY or
 terminal states. Workbench reports a denied activation honestly.
+
+## Desktop Avatar animation slots
+
+Open [Desktop Avatar configuration](https://ariadne.dia.net.au/configuration/avatar).
+Expand **Animations** on any state, select a WebM in a slot, and press **Play**
+to preview it. Use **Stop** to return to the PNG preview. Save the page to
+apply changes to the running Host, then use **Test** to inspect the companion.
+Replace or remove individual slots and save again as needed.
+
+The shared Host player displays the PNG with no available animations, loops one
+animation, alternates two, and randomly chooses among three without repeating
+the current animation. Each clip uses its source timestamps. Changing state
+interrupts playback, while status updates for the same state retain the timeline.
+
+The manifest stores up to three optional filenames in `animation_variants`
+and original display names in `animation_variant_labels`. Existing
+`animations` entries remain readable and are retained as a compatibility
+mirror when a state is saved. Uploads are validated before associations change.
+The player shares a 256 MiB display-frame cache budget across clips and uses
+streaming when an individual clip exceeds the cache limit.

@@ -1,83 +1,113 @@
-// Shared editor for every operational state.
+// Three optional slots per state. Only changed states are submitted.
+async function collectAnimationChanges() {
+  const changes = {};
+  for (const [slotKey] of pendingAnimations) {
+    const [state] = slotKey.split(":");
+    if (changes[state]) continue;
+    const row = currentAvatar.pack.states.find(item => item.key === state);
+    changes[state] = await Promise.all(row.animation_slots.map(async (saved, index) => {
+      const key = state + ":" + index;
+      if (!pendingAnimations.has(key)) return saved.filename ? {saved: saved.filename} : null;
+      const selected = pendingAnimations.get(key);
+      return selected ? {filename: selected.file.name, content_base64: await readPendingImage(selected.file)} : null;
+    }));
+  }
+  return changes;
+}
+
 function renderPack(pack) {
   document.querySelector("#pack-summary").textContent = `${pack.detail} · ${pack.directory}`;
-  const badge = document.querySelector("#pack-badge");
-  badge.textContent = pack.state.toUpperCase();
+  document.querySelector("#pack-badge").textContent = pack.state.toUpperCase();
   setDirectoryStatus(pack);
   const grid = document.querySelector("#avatar-states-grid");
+  const expanded = new Set([...grid.querySelectorAll("details[open]")].map(node => node.dataset.state));
   grid.replaceChildren();
-  const element = (tag, cls, text) => {
+  const el = (tag, cls, text = "") => {
     const node = document.createElement(tag);
-    node.className = cls;
-    if (text) node.textContent = text;
+    node.className = cls; node.textContent = text;
     return node;
   };
   for (const item of pack.states || []) {
-    const key = item.key;
-    const card = element("article", "avatar-state-card");
-    card.append(element("h3", "", friendlyLabel(key)), element("code", "avatar-state-key", key));
-    const animation = pendingAnimations.has(key) ? pendingAnimations.get(key) : undefined;
-    const filename = animation === null ? null : animation?.file.name || item.animation;
-    card.append(element("code", "avatar-state-file", "Static: " + (item.filename || "None") + " · " + item.state));
-    card.append(element("code", "avatar-state-file", "Saved animation: " + (item.animation_label || item.animation || "None")));
-    if (pendingImages.has(key)) card.append(element("span", "avatar-state-source pending", "Selected PNG: " + pendingImages.get(key).filename + " · Save required"));
-    if (pendingAnimations.has(key)) card.append(element("span", "avatar-state-source pending", animation ? "Selected: " + animation.file.name + (animation.saveError ? " · Save failed: " + animation.saveError : " · Validation pending until Save") : "Removal selected · Save required"));
-    card.append(element("span", "avatar-state-source", `Configured: ${item.playback_mode} · ${item.validation}`));
-    const live = element("span", "avatar-state-source", "Host playback: inactive");
-    live.dataset.playbackState = key;
-    card.append(live);
-    const image = element("img", "avatar-thumb");
-    image.alt = friendlyLabel(key);
-    image.src = pendingImages.get(key)?.previewUrl || `/api/configuration/avatar/asset?state=${key}`;
-    card.append(image);
-    const video = element("video", "avatar-thumb");
-    video.loop = true; video.muted = true; video.playsInline = true; video.hidden = true;
-    video.style.display = "none";
-    card.append(video);
-    const actions = element("div", "avatar-state-buttons");
-    actions.style.flexWrap = "wrap";
-    const button = (label, action) => {
-      const node = element("button", "avatar-preview-button", label);
-      node.type = "button"; node.onclick = action; actions.append(node);
-      return node;
+    const state = item.key;
+    const card = el("article", "avatar-state-card");
+    card.append(el("h3", "", friendlyLabel(state)), el("code", "avatar-state-key", state),
+      el("code", "avatar-state-file", "Static: " + (item.filename || "None") + " · " + item.state));
+    if (pendingImages.has(state)) card.append(el("span", "avatar-state-source pending", "Selected PNG: " + pendingImages.get(state).filename));
+    const image = el("img", "avatar-thumb");
+    image.alt = friendlyLabel(state);
+    image.src = pendingImages.get(state)?.previewUrl || `/api/configuration/avatar/asset?state=${state}`;
+    const video = el("video", "avatar-thumb");
+    video.loop = true; video.muted = true; video.playsInline = true; video.style.display = "none";
+    card.append(image, video);
+    const details = el("details", "avatar-animation-slots");
+    details.dataset.state = state;
+    details.open = expanded.has(state);
+    const slots = item.animation_slots || [];
+    const count = slots.filter((slot, index) => pendingAnimations.has(state + ":" + index)
+      ? pendingAnimations.get(state + ":" + index) : slot.filename).length;
+    const savedCount = slots.filter(slot => slot.status === "available").length;
+    card.append(el("span", "avatar-state-source", `Saved mode: ${savedCount ? "Animated" : "Static"} · ${savedCount} WebM${savedCount === 1 ? "" : "s"}`));
+    details.append(el("summary", "", `Animations · ${count}/3`));
+    slots.forEach((saved, index) => {
+      const key = state + ":" + index;
+      const changed = pendingAnimations.has(key);
+      const selected = pendingAnimations.get(key);
+      const name = changed ? selected?.file.name : saved.label || saved.filename;
+      const row = el("div", "avatar-animation-slot");
+      row.append(el("strong", "", `Slot ${index + 1}`),
+        el("code", "avatar-state-file", changed ? `Selected: ${name || "Remove"} · Saved: ${saved.label || saved.filename || "Empty"}` : `Saved: ${name || "Empty"}`),
+        el("span", "avatar-state-source", changed ? (selected?.saveError || "Save required") : saved.validation));
+      const actions = el("div", "avatar-state-buttons");
+      const button = (label, fn) => {
+        const node = el("button", "avatar-slot-button", label);
+        node.type = "button"; node.onclick = fn; actions.append(node);
+      };
+      button(name ? "Replace" : "Select", () => {
+        const input = el("input", "avatar-file-input");
+        input.type = "file"; input.accept = ".webm,video/webm";
+        input.onchange = () => {
+          const file = input.files[0];
+          if (!file) return;
+          if (!file.name.toLowerCase().endsWith(".webm") || file.size > 64 * 1024 * 1024) {
+            setStatus("Choose a WebM no larger than 64 MiB.", "error"); return;
+          }
+          if (selected) URL.revokeObjectURL(selected.url);
+          pendingAnimations.set(key, {file, url: URL.createObjectURL(file)});
+          dirty = true; renderPack(currentAvatar.pack);
+        };
+        row.append(input); input.click();
+      });
+      button("Play", async () => {
+        if (!name) return;
+        video.src = selected?.url || `/api/configuration/avatar/asset?state=${state}&animation=1&slot=${index}`;
+        video.style.display = "block"; image.style.display = "none";
+        try { await video.play(); } catch { video.style.display = "none"; image.style.display = ""; setStatus("Preview failed.", "error"); }
+      });
+      button("Remove", () => {
+        if (selected) URL.revokeObjectURL(selected.url);
+        pendingAnimations.set(key, null); dirty = true; renderPack(currentAvatar.pack);
+      });
+      row.append(actions); details.append(row);
+    });
+    card.append(details);
+    const actions = el("div", "avatar-state-buttons");
+    const button = (label, fn, cls = "avatar-preview-button") => {
+      const node = el("button", cls, label); node.type = "button"; node.onclick = fn; actions.append(node);
     };
-    const choose = (accept, callback) => {
-      const input = element("input", "avatar-file-input");
-      input.type = "file"; input.accept = accept;
-      input.onchange = () => callback(input.files[0]);
-      card.append(input); input.click();
-    };
-    button("Select PNG", () => choose(".png,image/png", file => selectImage(key, file)));
-    button("Select WebM", () => choose(".webm,video/webm", file => {
-      if (!file) return;
-      if (!file.name.toLowerCase().endsWith(".webm") || file.size > 64 * 1024 * 1024) {
-        setStatus("Choose a WebM no larger than 64 MiB.", "error"); return;
-      }
-      const old = pendingAnimations.get(key);
-      if (old) URL.revokeObjectURL(old.url);
-      pendingAnimations.set(key, {file, url: URL.createObjectURL(file)});
-      dirty = true; renderPack(currentAvatar.pack);
-    }));
-    button("Play", async () => {
-      if (!filename) { setStatus("No animation selected.", "error"); return; }
-      video.src = animation?.url || `/api/configuration/avatar/asset?state=${key}&animation=1`;
-      video.style.display = "block"; video.hidden = false; image.style.display = "none";
-      try { await video.play(); } catch { video.style.display = "none"; image.style.display = ""; setStatus("Animation preview failed.", "error"); }
+    button("Select PNG", () => {
+      const input = el("input", "avatar-file-input"); input.type = "file"; input.accept = ".png,image/png";
+      input.onchange = () => selectImage(state, input.files[0]); card.append(input); input.click();
     });
     button("Stop", () => { video.pause(); video.removeAttribute("src"); video.load(); video.style.display = "none"; image.style.display = ""; });
-    button("Remove WebM", () => {
-      const old = pendingAnimations.get(key);
-      if (old) URL.revokeObjectURL(old.url);
-      pendingAnimations.set(key, null); dirty = true; renderPack(currentAvatar.pack);
-    });
-    const test = button("Test", () => {
-      if (pendingAnimations.has(key) || pendingImages.has(key)) {
-        setStatus("Save the selected assets before testing the desktop companion.", "error"); return;
+    button("Test", () => {
+      if (pendingImages.has(state) || [...pendingAnimations.keys()].some(key => key.startsWith(state + ":"))) {
+        setStatus("Save selected assets before testing the companion.", "error"); return;
       }
-      return testOne(key);
-    });
-    test.className = "avatar-test-button";
-    card.append(actions); grid.append(card);
+      return testOne(state);
+    }, "avatar-test-button primary-button");
+    card.append(actions);
+    const live = el("span", "avatar-state-source", "Host playback: inactive");
+    live.dataset.playbackState = state; card.append(live); grid.append(card);
   }
   setTestingControls();
 }
