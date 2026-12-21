@@ -19,6 +19,12 @@
     "offline": "ariadne_offline.png"
   },
   "animations": {
-    "idle": "ariadne_idle_small.webm"
+    "idle": "ariadne_idle_small.webm",
+    "loading_model": "ariadne_loading_model_34e906094d9998bc.webm",
+    "reading": "ariadne_reading_22f0167c177218d8.webm"
+  },
+  "animation_labels": {
+    "loading_model": "Ariadne Standing and concentrating.webm",
+    "reading": "Ariadne Standing and reading-1.webm"
   }
 }

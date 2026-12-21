@@ -1522,6 +1522,14 @@ impl AvatarOverlay {
             return;
         }
 
+        // Animated states remain active until a new state is requested.
+        // Presentation cues must not cut a clip short or replay an older state.
+        if self.manifest.animations.contains_key(state) {
+            self.cancel_presentation("animated-state");
+            self.apply_state(state);
+            return;
+        }
+
         // Terminal notifications replace stale work and settle back to idle.
         // A newer state cancels the pending return through the normal generation guard.
         if matches!(state, "success" | "warning" | "error") {
@@ -1838,6 +1846,10 @@ impl AvatarOverlay {
 
     fn render_current_state(&mut self) {
         let state = self.state.clone();
+        if self.idle_webm_rx.is_none() && self.state_webm_path().is_some() {
+            // Show the new state's fallback while the software frame cache loads.
+            let _ = self.render_state_asset(&state);
+        }
         if !self.idle_webm_failed && self.start_idle_webm() {
             return;
         }
@@ -2163,19 +2175,6 @@ impl AvatarOverlay {
                 return Err("UpdateLayeredWindow failed".into());
             }
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            if let Some(status) = self.status_text.as_deref() {
-                log_line(format!(
-                    "avatar bubble visible: state={}, chars={}, bubble_height={}px",
-                    self.state,
-                    status.chars().count(),
-                    bubble_height
-                ));
-            } else {
-                log_line(format!(
-                    "avatar bubble hidden: state={}, reason=no-status",
-                    self.state
-                ));
-            }
         }
         Ok(())
     }

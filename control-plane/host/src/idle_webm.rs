@@ -1,6 +1,10 @@
 use std::fs::File;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,7 +24,9 @@ pub enum IdleWebmMessage {
 
 pub struct IdleWebmPlayback {
     decoder: IdleWebmDecoder,
-    frame_interval: Duration,
+    frame_times: Vec<Duration>,
+    duration: Duration,
+    path: PathBuf,
 }
 
 impl IdleWebmPlayback {
@@ -62,9 +68,19 @@ impl IdleWebmPlayback {
             .filter(|duration| !duration.is_zero())
             .unwrap_or(DEFAULT_FRAME_INTERVAL);
         let mut frames = Vec::new();
+        let mut timestamps = Vec::new();
         loop {
             match demuxer.next_packet() {
                 Ok(packet) if packet.stream_index == video_stream => {
+                    let pts = packet
+                        .pts
+                        .filter(|_| packet.time_base.is_valid())
+                        .map(|value| packet.time_base.seconds_of(value));
+                    let duration = packet
+                        .duration
+                        .filter(|value| *value > 0 && packet.time_base.is_valid())
+                        .map(|value| packet.time_base.seconds_of(value));
+                    timestamps.push((pts, duration));
                     let alpha = demuxer
                         .block_additions()
                         .iter()
@@ -86,6 +102,7 @@ impl IdleWebmPlayback {
         if frames.is_empty() {
             return Err("WebM contains no video frames".into());
         }
+        let (frame_times, duration) = frame_timeline(&timestamps, frame_interval)?;
 
         Ok(Self {
             decoder: IdleWebmDecoder {
@@ -96,7 +113,9 @@ impl IdleWebmPlayback {
                 alpha: new_vp9_decoder(),
                 next_frame: 0,
             },
-            frame_interval,
+            frame_times,
+            duration,
+            path: path.to_owned(),
         })
     }
 
@@ -108,15 +127,7 @@ impl IdleWebmPlayback {
         frame_message_pending: Arc<AtomicBool>,
     ) -> Receiver<IdleWebmMessage> {
         let (sender, receiver) = mpsc::sync_channel(2);
-        thread::spawn(move || {
-            self.run(
-                sender,
-                host_hwnd,
-                stop,
-                generation,
-                frame_message_pending,
-            )
-        });
+        thread::spawn(move || self.run(sender, host_hwnd, stop, generation, frame_message_pending));
         receiver
     }
 
@@ -133,7 +144,33 @@ impl IdleWebmPlayback {
             generation,
             thread::current().id()
         ));
-        let mut deadline = Instant::now();
+        // Decode once into display-sized frames. The software VP9 decoder can
+        // run well ahead of the presentation clock for high-resolution clips.
+        let cached = match self.decode_display_cache(&stop) {
+            Ok(frames) => Some(frames),
+            Err(error) => {
+                crate::log_line(format!("avatar software VP9 cache unavailable: {error}"));
+                match self.decode_native_display_cache(&stop) {
+                    Ok(frames) => Some(frames),
+                    Err(error) if error == "Display cache exceeds limit" => None,
+                    Err(error) => {
+                        let _ = sender.try_send(IdleWebmMessage::Failed(error));
+                        notify_frame_message(host_hwnd, generation, &frame_message_pending);
+                        return;
+                    }
+                }
+            }
+        };
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        crate::log_line(format!(
+            "avatar WebM cache: generation={}, frames={}",
+            generation,
+            cached.as_ref().map_or(0, Vec::len)
+        ));
+        let mut cycle_start = Instant::now();
+        let mut loops = 0u64;
         loop {
             if stop.load(std::sync::atomic::Ordering::Acquire) {
                 crate::log_line(format!(
@@ -143,49 +180,212 @@ impl IdleWebmPlayback {
                 ));
                 return;
             }
-            match self.decoder.next_frame() {
-                Ok(frame) => match sender.try_send(IdleWebmMessage::Frame(frame)) {
-                    Ok(()) => notify_frame_message(
-                        host_hwnd,
-                        generation,
-                        &frame_message_pending,
-                    ),
-                    Err(TrySendError::Full(_)) => notify_frame_message(
-                        host_hwnd,
-                        generation,
-                        &frame_message_pending,
-                    ),
-                    Err(TrySendError::Disconnected(_)) => {
-                        crate::log_line(format!(
+            let index = self.decoder.next_frame % self.frame_times.len();
+            let target = cycle_start + self.frame_times[index];
+            let decoded = if let Some(frames) = cached.as_ref() {
+                self.decoder.next_frame = index + 1;
+                Ok(frames[index].clone())
+            } else {
+                self.decoder.next_frame()
+            };
+            match decoded {
+                Ok(frame) => {
+                    while let Some(remaining) = target.checked_duration_since(Instant::now()) {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(remaining.min(Duration::from_millis(10)));
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let next = if index + 1 < self.frame_times.len() {
+                        cycle_start + self.frame_times[index + 1]
+                    } else {
+                        cycle_start + self.duration
+                    };
+                    // Decode dependencies in order, but do not present expired frames.
+                    if Instant::now() < next {
+                        match sender.try_send(IdleWebmMessage::Frame(frame)) {
+                            Ok(()) => {
+                                notify_frame_message(host_hwnd, generation, &frame_message_pending)
+                            }
+                            Err(TrySendError::Full(_)) => {
+                                notify_frame_message(host_hwnd, generation, &frame_message_pending)
+                            }
+                            Err(TrySendError::Disconnected(_)) => {
+                                crate::log_line(format!(
                             "avatar idle WebM worker stopped: reason=receiver-disconnected, generation={}, thread={:?}",
                             generation,
                             thread::current().id()
                         ));
-                        return;
+                                return;
+                            }
+                        }
                     }
-                },
+                    if index + 1 == self.frame_times.len() {
+                        cycle_start += self.duration;
+                        loops += 1;
+                        crate::log_line(format!(
+                            "avatar WebM timeline: generation={}, loop={}, duration_ms={}, lateness_ms={}",
+                            generation, loops, self.duration.as_millis(),
+                            Instant::now().saturating_duration_since(cycle_start).as_millis()
+                        ));
+                    }
+                }
                 Err(error) => {
                     crate::log_line(format!(
                         "avatar idle WebM worker decode failed: generation={}, error={}",
                         generation, error
                     ));
                     let _ = sender.try_send(IdleWebmMessage::Failed(error));
-                    notify_frame_message(
-                        host_hwnd,
-                        generation,
-                        &frame_message_pending,
-                    );
+                    notify_frame_message(host_hwnd, generation, &frame_message_pending);
                     return;
                 }
             }
-            deadline += self.frame_interval;
-            if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                thread::sleep(remaining);
-            } else {
-                deadline = Instant::now();
-            }
         }
     }
+
+    fn decode_display_cache(&self, stop: &AtomicBool) -> Result<Vec<RgbaImage>, String> {
+        let (width, height) =
+            crate::scaled_avatar_dimensions(self.decoder.width, self.decoder.height);
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("Invalid frame size")?;
+        if frame_bytes
+            .checked_mul(self.frame_times.len())
+            .unwrap_or(usize::MAX)
+            > 256 * 1024 * 1024
+        {
+            return Err("Display cache exceeds limit".into());
+        }
+        let filter = format!("scale={width}:{height}:flags=lanczos,format=rgba");
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-hwaccel",
+                "none",
+                "-threads",
+                "2",
+                "-c:v",
+                "libvpx-vp9",
+                "-i",
+            ])
+            .arg(&self.path)
+            .args([
+                "-an",
+                "-sn",
+                "-dn",
+                "-vf",
+                &filter,
+                "-fps_mode",
+                "passthrough",
+                "-pix_fmt",
+                "rgba",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let result = (|| {
+            let mut output = child.stdout.take().ok_or("Missing decoder output")?;
+            let mut frames = Vec::with_capacity(self.frame_times.len());
+            for _ in 0..self.frame_times.len() {
+                if stop.load(Ordering::Acquire) {
+                    return Err("Playback stopped".into());
+                }
+                let mut bytes = vec![0; frame_bytes];
+                output.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+                frames.push(RgbaImage::from_raw(width, height, bytes).ok_or("Invalid frame")?);
+            }
+            let mut extra = [0u8; 1];
+            if output.read(&mut extra).map_err(|e| e.to_string())? != 0 {
+                return Err("Decoder frame count differs from WebM timestamps".into());
+            }
+            Ok(frames)
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let exit = child.wait().map_err(|e| e.to_string())?;
+        if !exit.success() {
+            return Err("Software VP9 decoder failed".into());
+        }
+        result
+    }
+
+    fn decode_native_display_cache(&mut self, stop: &AtomicBool) -> Result<Vec<RgbaImage>, String> {
+        let (width, height) =
+            crate::scaled_avatar_dimensions(self.decoder.width, self.decoder.height);
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(self.frame_times.len()))
+            .ok_or("Invalid cache size")?;
+        if bytes > 256 * 1024 * 1024 {
+            return Err("Display cache exceeds limit".into());
+        }
+        let mut frames = Vec::with_capacity(self.frame_times.len());
+        for _ in 0..self.frame_times.len() {
+            if stop.load(Ordering::Acquire) {
+                return Err("Playback stopped".into());
+            }
+            let frame = self.decoder.next_frame()?;
+            frames.push(image::imageops::resize(
+                &frame,
+                width,
+                height,
+                image::imageops::FilterType::Lanczos3,
+            ));
+        }
+        self.decoder.next_frame = 0;
+        self.decoder.color = new_vp9_decoder();
+        self.decoder.alpha = new_vp9_decoder();
+        Ok(frames)
+    }
+}
+
+fn frame_timeline(
+    timestamps: &[(Option<f64>, Option<f64>)],
+    fallback: Duration,
+) -> Result<(Vec<Duration>, Duration), String> {
+    let fallback = fallback.as_secs_f64();
+    let origin = timestamps.first().and_then(|entry| entry.0).unwrap_or(0.0);
+    let mut times = Vec::with_capacity(timestamps.len());
+    let mut previous = 0.0;
+    for (index, (pts, _)) in timestamps.iter().enumerate() {
+        let time = pts.map(|value| value - origin).unwrap_or(if index == 0 {
+            0.0
+        } else {
+            previous + fallback
+        });
+        if !time.is_finite() || time < 0.0 || (index > 0 && time <= previous) || time > 86400.0 {
+            return Err("WebM has invalid or non-increasing presentation timestamps".into());
+        }
+        times.push(Duration::from_secs_f64(time));
+        previous = time;
+    }
+    let last_duration = timestamps
+        .last()
+        .and_then(|entry| entry.1)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or_else(|| {
+            if times.len() > 1 {
+                (times[times.len() - 1] - times[times.len() - 2]).as_secs_f64()
+            } else {
+                fallback
+            }
+        });
+    let duration = Duration::from_secs_f64(previous + last_duration);
+    Ok((times, duration))
 }
 
 struct IdleWebmDecoder {
@@ -300,11 +500,7 @@ fn format_oxide_error(error: OxideError) -> String {
     error.to_string()
 }
 
-fn notify_frame_message(
-    host_hwnd: isize,
-    generation: u64,
-    pending: &Arc<AtomicBool>,
-) {
+fn notify_frame_message(host_hwnd: isize, generation: u64, pending: &Arc<AtomicBool>) {
     if pending.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -329,6 +525,78 @@ fn notify_frame_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_uses_pts_and_preserves_final_frame_duration() {
+        let (times, duration) = frame_timeline(
+            &[
+                (Some(2.0), None),
+                (Some(2.04), None),
+                (Some(2.1), Some(0.05)),
+            ],
+            Duration::from_millis(40),
+        )
+        .unwrap();
+        assert_eq!(times[0], Duration::ZERO);
+        assert!((times[2].as_secs_f64() - 0.1).abs() < 0.000001);
+        assert!((duration.as_secs_f64() - 0.15).abs() < 0.000001);
+        assert!(frame_timeline(
+            &[(Some(1.0), None), (Some(0.5), None)],
+            Duration::from_millis(40)
+        )
+        .is_err());
+    }
+
+    #[test]
+    #[ignore = "Production asset acceptance benchmark"]
+    fn saved_animations_decode_two_complete_loops() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/avatar");
+        for name in [
+            "ariadne_loading_model_34e906094d9998bc.webm",
+            "ariadne_reading_22f0167c177218d8.webm",
+        ] {
+            let mut playback = IdleWebmPlayback::open(&root.join(name)).unwrap();
+            eprintln!(
+                "{name}: frames={}, duration={:?}",
+                playback.frame_times.len(),
+                playback.duration
+            );
+            assert!((4.9..5.3).contains(&playback.duration.as_secs_f64()));
+            let start = Instant::now();
+            for _ in 0..2 {
+                for _ in 0..playback.frame_times.len() {
+                    playback.decoder.next_frame().unwrap();
+                }
+            }
+            eprintln!("{name}: two loops decoded in {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    #[ignore = "Production asset acceptance benchmark; requires software FFmpeg VP9"]
+    fn saved_animations_cache_complete_transparent_sequences() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/avatar");
+        for name in [
+            "ariadne_loading_model_34e906094d9998bc.webm",
+            "ariadne_reading_22f0167c177218d8.webm",
+        ] {
+            let playback = IdleWebmPlayback::open(&root.join(name)).unwrap();
+            let start = Instant::now();
+            let frames = playback
+                .decode_display_cache(&AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(frames.len(), playback.frame_times.len());
+            assert!((4.9..5.3).contains(&playback.duration.as_secs_f64()));
+            assert!(frames[0].pixels().any(|pixel| pixel[3] == 0));
+            assert!(frames[0].pixels().any(|pixel| pixel[3] > 0));
+            eprintln!(
+                "{name}: {} frames, {:?} timeline, cache ready in {:?}",
+                frames.len(),
+                playback.duration,
+                start.elapsed()
+            );
+        }
+    }
 
     #[test]
     fn idle_webm_decodes_a_real_alpha_frame() {

@@ -174,6 +174,28 @@ Missing or invalid assets are logged once per state and fall back to `idle`;
 if that is also unavailable, the overlay is hidden without terminating the
 host. Manifest paths must remain inside the selected pack.
 
+Animated entries are stored in the manifest's `animations` object. The Host
+uses video presentation timestamps and the final frame duration to schedule
+loops on a monotonic clock. Repeated status updates keep the current playback
+generation. A new state stops it immediately. Individual Test overrides remain
+active until another state is selected or Return to Idle is pressed.
+
+For high-resolution clips, the Host uses the installed FFmpeg software
+`libvpx-vp9` decoder to prepare display-sized transparent frames. FFmpeg must
+be on the Host's PATH. The built-in Rust decoder prepares the cache if FFmpeg
+is unavailable. This can take substantially longer. Display caches are limited
+to 256 MiB per active clip. Larger clips use the streaming Rust decoder and
+may lose frames if decoding cannot keep up.
+
+The December 2026 timing acceptance used the saved Loading Model and Reading
+clips. Both have 124 frames and a 5.167-second video timeline. Host logs showed
+consecutive cycles 5.167 seconds apart, with no reported lateness. Repeated
+production state events retained the same playback generation. The individual
+Test override previously returned to Idle after two seconds, and Reading's
+bounded presentation cue returned after 800 ms. Animated states now remain
+active until a new state event arrives. The individual Test control stays
+active until another state is selected.
+
 ## Startup migration
 
 The normal user-facing entry is `Ariadne.lnk` in the current user's Start Menu
