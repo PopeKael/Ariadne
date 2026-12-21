@@ -9,6 +9,13 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
   let sourceUrl = null, outputPath = "", polling = false, lastRuntimeCheck = 0;
   let formats = null, previousMode = 'production';
   const canRender = () => Boolean(formats) && (el('quality').value !== 'quick' || formats.quick_available);
+  const custom = () => el('quality').value !== 'quick' && el('native-controls').checked;
+  function outputDimensions(size, mode, ratio) {
+    if (mode === 'native') return [size.width, size.height];
+    if (mode === 'crop') return [size.crop.width, size.crop.height];
+    const [a,b] = ratio.split(':').map(Number);
+    return a >= b ? [720*a/b, 720] : [720, 720*b/a];
+  }
   function rebuildSizes() {
     const mode = el('quality').value, ratio = el('video-ratio').value;
     if (mode !== previousMode) {
@@ -16,8 +23,12 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
       else if (previousMode === 'quick') el('fps').value = '16';
       previousMode = mode;
     }
-    const sizes = formats?.video?.[mode]?.[ratio] || [];
+    el('native-controls-label').hidden = mode === 'quick';
+    el('native-options').hidden = !custom();
+    el('video-size-label').textContent = custom() ? 'Native generation resolution' : 'Resolution';
+    const sizes = (custom() ? formats?.wan_native?.[ratio] : formats?.video?.[mode]?.[ratio]) || [];
     el('video-size').replaceChildren(...sizes.map((s, i) => new Option(
+      custom() ? `${s.width} × ${s.height} · ${s.evidence}` :
       mode === 'production' ? `${s.output_width} × ${s.output_height} · upscale from ${s.width} × ${s.height}`
         : `${s.width} × ${s.height} · native`, String(i))));
     controls();
@@ -26,24 +37,34 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
     const prod = el("quality").value === "production";
     const quick = el('quality').value === 'quick';
     el('quick-length').hidden = !quick;
-    el('duration').disabled = quick;
+    el('duration').disabled = quick || custom();
     el('fps').disabled = quick;
     el("duration").min = prod ? "5" : "1";
     if (prod) el("duration").value = "5";
-    const size = formats?.video?.[el('quality').value]?.[el('video-ratio').value]?.[Number(el('video-size').value || 0)];
-    el('quality-note').textContent = quick
+    const ratio = el('video-ratio').value, index = Number(el('video-size').value || 0);
+    const size = custom() ? formats?.wan_native?.[ratio]?.[index] : formats?.video?.[el('quality').value]?.[ratio]?.[index];
+    const output = custom() && size ? outputDimensions(size, el('output-mode').value, ratio) : null;
+    el('quality-note').textContent = custom() && size
+      ? `Generate ${size.width} × ${size.height} → output ${output[0]} × ${output[1]}. ${size.evidence}.`
+        + (el('output-mode').value !== 'native' && (size.crop.width !== size.width || size.crop.height !== size.height) ? ' Centre crop applied.' : '')
+      : quick
       ? (formats?.quick_available ? 'LTX 2B · 24 native fps · no upscale or frame-rate conversion.' : 'LTX 2B model files are unavailable.')
       : prod && size ? `Wan generates ${size.width} × ${size.height} and upscales to ${size.output_width} × ${size.output_height}.`
         + (el('video-ratio').value === '16:9' ? ' The source is cropped to 16:9 first.' : '')
       : 'Draft uses native resolution. Soundtrack attachment is optional.';
     const seconds = Number(el("duration").value);
     const frames = 4 * Math.ceil(Math.max(0, Math.ceil(seconds * 16) - 1) / 4) + 1;
-    el("frame-info").textContent = quick ? `${el('quick-frames').value || 9} frames at 24 fps · native playback`
+    const selectedFrames = Number(el('native-frames').value || 41), fps = Number(el('fps').value);
+    el("frame-info").textContent = custom() ? `${selectedFrames} generated frames · ${fps} fps playback · ${fps > 0 ? (selectedFrames/fps).toFixed(3) : '—'} s`
+      : quick ? `${el('quick-frames').value || 9} frames at 24 fps · native playback`
       : `Native 16 fps · ${frames} generated frames. Playback conversion duplicates or removes frames.`;
+    if (!custom() && size) el('quality-note').textContent += ` Generation ${size.width} × ${size.height} · output ${size.output_width} × ${size.output_height}.`;
     button.disabled = busy || runtime.state !== 'online' || !canRender();
   }
-  ['quality','video-ratio'].forEach(id => el(id).addEventListener('change', rebuildSizes));
-  ['duration','fps','video-size','quick-frames'].forEach(id => el(id).addEventListener('input', controls));
+  ['quality','video-ratio','native-controls'].forEach(id => el(id).addEventListener('change', rebuildSizes));
+  ['duration','fps','video-size','quick-frames','output-mode','native-frames'].forEach(id => el(id).addEventListener('input', controls));
+  el('native-frames').replaceChildren(...Array.from({length: 21}, (_, i) => new Option(String(4*i+1), String(4*i+1))));
+  el('native-frames').value = '41';
   fetch('/api/media/formats').then(r => r.json()).then(data => {
     formats = data;
     const quickOption = [...el('quality').options].find(o => o.value === 'quick');
@@ -113,6 +134,10 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
     const data = new FormData(form);
     for (const [key, value] of Object.entries(names.values())) data.set(key, value);
     data.set('size_index', el('video-size').value || '0');
+    if (custom()) {
+      data.set('native_controls', '1'); data.set('output_mode', el('output-mode').value);
+      data.set('frames', el('native-frames').value); data.delete('duration');
+    }
     if (el('quality').value === 'quick') {
       data.delete('duration'); data.set('frames', el('quick-frames').value || '9'); data.set('fps','24');
     }

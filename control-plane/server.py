@@ -4569,9 +4569,13 @@ def generate_native_video(body, on_progress=None):
     lease = RENDERER_GPU_LEASE_ID
     fields = body["fields"]
     try:
+        advanced = fields.get('native_controls') == '1'
+        mode = fields.get('quality', 'draft')
+        if advanced and mode not in ('production', 'draft'):
+            raise ValueError('Native controls require the Wan workflow.')
         width, height = int(fields.get("width", 576)), int(fields.get("height", 384))
         frames, fps = int(fields.get("frames", 49)), int(fields.get("fps", 16))
-        if fields.get('duration'):
+        if not advanced and fields.get('duration'):
             duration = float(fields['duration'])
             if not 1 <= duration <= 5:
                 raise ValueError('Duration must be between one and five seconds.')
@@ -4580,12 +4584,17 @@ def generate_native_video(body, on_progress=None):
         prompt = str(fields.get("prompt", "")).strip()
         if not prompt or len(prompt) > 4000 or len(fields.get("negative", "")) > 2000:
             raise ValueError("Enter a prompt of up to 4000 characters.")
-        mode = fields.get('quality', 'draft')
         production = mode == 'production'
         quick = mode == 'quick'
         ratio = fields.get('aspect')
         output_size = None
-        if ratio:
+        plan = None
+        if advanced:
+            plan = media_formats.wan_native_plan(ratio, int(fields.get('size_index', 0)),
+                                                fields.get('output_mode', 'native'))
+            width, height = plan['width'], plan['height']
+            output_size = (plan['output_width'], plan['output_height'])
+        elif ratio:
             if mode not in ('production', 'draft', 'quick'):
                 raise ValueError('Unknown video mode.')
             preset = media_formats.video_preset(mode, ratio, int(fields.get('size_index', 0)))
@@ -4601,7 +4610,7 @@ def generate_native_video(body, on_progress=None):
             if frames not in (9, 17, 25, 33, 49):
                 raise ValueError('Choose a supported LTX frame count.')
             fps = native_video.LTX_FPS
-        if production and frames < 81:
+        if production and not advanced and frames < 81:
             raise ValueError('Production requires at least five seconds at native 16 fps.')
         if not 1 <= frames <= 81 or (frames - 1) % 4 or not 1 <= fps <= 30 or not 0 <= seed < 2**63:
             raise ValueError("Frames must be 4n+1 up to 81, with a valid FPS and seed.")
@@ -4614,6 +4623,8 @@ def generate_native_video(body, on_progress=None):
             raise ValueError("Choose a supported audio file under 100 MiB.")
         options = dict(prompt=prompt, negative=fields.get("negative", ""), width=width, height=height,
                        frames=frames, fps=fps, seed=seed)
+        if advanced:
+            options.update(frame_timing='direct', crop=plan['crop'])
         defaults = configuration_snapshot()['media_defaults']
         identity = media_assets.asset_identity(fields.get('asset_name') or media_assets.png_title(image), 'video', fields.get('creator', defaults['creator']),
                                               fields.get('project', defaults['project']), image_name)
@@ -4622,7 +4633,8 @@ def generate_native_video(body, on_progress=None):
                           soundtrack_filename=audio[0] if audio else None,
                           soundtrack_sha256=hashlib.sha256(audio[1]).hexdigest() if audio else None,
                           native_fps=native_video.LTX_FPS if quick else native_video.NATIVE_FPS,
-                          aspect=ratio, mode=mode, output_size=output_size, upscaled=production, **options)
+                          aspect=ratio, mode=mode, output_size=output_size,
+                          upscaled=plan['scale'] if advanced else production, **options)
         output = Path(configuration_snapshot()["storage"]["videos"])
         announce_media_lifecycle('Video', 'BUSY', 'Generating video.')
         client_id = str(uuid.uuid4())
@@ -4631,7 +4643,7 @@ def generate_native_video(body, on_progress=None):
         with comfy_progress(IMAGE_ENGINE_URL, client_id, on_progress or (lambda **_: None), 'ltx' if quick else 'video'):
             target = native_video.render(IMAGE_ENGINE_URL, image, suffix, options, output,
                                      progress=on_progress or (lambda **_: None), audio=audio,
-                                     client_id=client_id, upscale=production,
+                                     client_id=client_id, upscale=plan['scale'] if advanced else production,
                                      identity=identity, provenance=provenance,
                                      model='ltx' if quick else 'wan', output_size=output_size,
                                      cancelled=body.get('_cancel_event', threading.Event()).is_set,
@@ -4639,10 +4651,13 @@ def generate_native_video(body, on_progress=None):
                                      on_memory_pressure=lambda: WAN2GP_PROCESS.terminate() if WAN2GP_PROCESS else None,
                                      before_save=lambda: release_comfy_models(IMAGE_ENGINE_URL, lambda: host_verify_gpu_lease_capacity(lease, 0, OLLAMA_URL)))
         metadata = native_video.probe(target)
-        if production and ((metadata['width'], metadata['height']) != (output_size or (1280, 720)) or metadata['duration'] < 5):
+        if advanced and ((metadata['width'], metadata['height']) != output_size or metadata['frames'] != frames):
+            raise RuntimeError('Saved output did not meet the selected dimensions and frame count.')
+        if production and not advanced and ((metadata['width'], metadata['height']) != (output_size or (1280, 720)) or metadata['duration'] < 5):
             raise RuntimeError('Saved output did not meet the selected dimensions and five-second requirements.')
         return {"ok": True, "message": "Video saved.", "filename": target.name, "path": str(target),
-                "model": 'LTX Video 2B v0.9.5' if quick else 'Wan 2.2 A14B Q4_K_M', "seed": seed, "upscaled": production,
+                "model": 'LTX Video 2B v0.9.5' if quick else 'Wan 2.2 A14B Q4_K_M', "seed": seed,
+                "upscaled": plan['scale'] if advanced else production,
                 "resource_status": 'Models unloaded; Host reserve verified. Process lease remains until stopped.',
                 **metadata}, 200
     except (ValueError, OSError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:

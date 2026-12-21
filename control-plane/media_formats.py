@@ -15,6 +15,64 @@ VIDEO_SIZES = {'16:9': (512, 288), '3:2': (576, 384), '4:3': (512, 384),
 LOW_SIZES = {'3:2': (384, 256), '4:3': (256, 192), '1:1': (256, 256),
              '2:3': (256, 384), '3:4': (192, 256)}
 
+# Opt-in Wan sizes. The existing production catalogue remains unchanged.
+WAN_NATIVE_SIZES = {
+    '16:9': [(512, 288), (640, 384), (768, 432), (1024, 576)],
+    '3:2': [(576, 384), (768, 512), (960, 640)],
+    '4:3': [(512, 384), (640, 480), (768, 576)],
+    '1:1': [(384, 384), (512, 512), (640, 640), (768, 768)],
+    '9:16': [(288, 512), (384, 640), (432, 768), (448, 800), (576, 1024)],
+    '2:3': [(384, 576), (512, 768), (640, 960)],
+    '3:4': [(384, 512), (480, 640), (576, 768)],
+}
+
+
+def aspect_crop(width, height, ratio):
+    """Largest centred, even-sized crop with the requested exact ratio."""
+    a, b = RATIOS[ratio]
+    factor = min(width // a, height // b) // 2 * 2
+    if not factor:
+        raise ValueError('Image is too small for the requested aspect ratio.')
+    w, h = a * factor, b * factor
+    return dict(width=w, height=h, x=(width-w)//4*2, y=(height-h)//4*2)
+
+
+def wan_native_options():
+    result = {}
+    for ratio, sizes in WAN_NATIVE_SIZES.items():
+        result[ratio] = []
+        for w, h in sizes:
+            evidence = ('RX 7800 XT lab-tested at 49 frames' if (w, h) == (576, 384)
+                        else 'Existing production preset' if (ratio, w, h) == ('16:9', 640, 384)
+                        else 'Experimental')
+            result[ratio].append(dict(width=w, height=h, evidence=evidence,
+                                      crop=aspect_crop(w, h, ratio)))
+    return result
+
+
+def wan_native_plan(ratio, index, output):
+    try:
+        if index < 0: raise IndexError
+        size = wan_native_options()[ratio][index]
+    except (KeyError, IndexError) as exc:
+        raise ValueError('Unsupported native video size.') from exc
+    w, h = size['width'], size['height']
+    crop = size['crop']
+    if output == 'native':
+        crop, ow, oh = None, w, h
+    elif output == 'crop':
+        ow, oh = crop['width'], crop['height']
+    elif output == 'standard':
+        a, b = RATIOS[ratio]
+        ow, oh = (720*a//b, 720) if a >= b else (720, 720*b//a)
+    else:
+        raise ValueError('Unsupported video output size.')
+    base = (crop['width'], crop['height']) if crop else (w, h)
+    if base == (w, h):
+        crop = None
+    return dict(width=w, height=h, output_width=ow, output_height=oh, crop=crop,
+                scale=(ow, oh) != base)
+
 
 def image_options(model='sdxl-base-1.0'):
     if model not in ('sdxl-base-1.0', 'pony-v6-xl'):
@@ -62,4 +120,5 @@ def ltx_available(root=None):
 def catalogue():
     return {'ratios': list(RATIOS), 'images': {m: image_options(m) for m in ('sdxl-base-1.0', 'pony-v6-xl')},
             'video': {m: video_options(m) for m in ('production', 'draft', 'quick')},
+            'wan_native': wan_native_options(),
             'quick_available': ltx_available(), 'quick_fps': 24, 'quick_frames': [9, 17, 25, 33, 49]}

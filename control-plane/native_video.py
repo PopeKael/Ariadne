@@ -67,8 +67,8 @@ LOW_LORA = "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors"
 
 def i2v_workflow(image, prompt, negative, width, height, frames, fps, seed, prefix):
     """Stock ComfyUI Wan 2.2 A14B I2V with GGUF and four-step LightX2V."""
-    if width < 32 or height < 32 or width % 32 or height % 32 or frames < 1 or (frames - 1) % 4:
-        raise ValueError('Dimensions must be multiples of 32 and frames must be 4n+1.')
+    if width < 16 or height < 16 or width % 16 or height % 16 or frames < 1 or (frames - 1) % 4:
+        raise ValueError('Wan dimensions must be multiples of 16 and frames must be 4n+1.')
     def node(kind, **inputs):
         return {'class_type': kind, 'inputs': inputs}
     return {
@@ -178,12 +178,15 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
     image = upload_image(base, image_bytes, suffix)
     prefix = "ariadne-video/" + uuid.uuid4().hex
     native_fps = LTX_FPS if model == 'ltx' else NATIVE_FPS
+    # Direct timing writes every generated frame at the selected playback rate.
+    # Legacy requests keep their duration-preserving FPS conversion.
+    encode_fps = options['fps'] if options.get('frame_timing') == 'direct' else native_fps
     if model == 'ltx':
         graph = ltx_workflow(image, options['prompt'], options.get('negative', ''), options['width'],
                              options['height'], options['frames'], options['seed'], prefix)
     else:
         graph = i2v_workflow(image, options["prompt"], options.get("negative", ""), options["width"],
-                             options["height"], options["frames"], native_fps, options["seed"], prefix)
+                             options["height"], options["frames"], encode_fps, options["seed"], prefix)
     request = urllib.request.Request(base + "/prompt", data=json.dumps({"prompt": graph, "client_id": client_id,
                                      "prompt_id": client_id or str(uuid.uuid4())}).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -235,20 +238,28 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                     with urllib.request.urlopen(base + "/view?" + query, timeout=60) as response:
                         with target.open("xb") as stream:
                             shutil.copyfileobj(response, stream)
-                    if model != 'ltx' and (upscale or options['fps'] != native_fps):
-                        progress(stage='Upscaling to 720p' if upscale else 'Converting playback frame rate', step=None, total_steps=None)
+                    crop = options.get('crop')
+                    if model != 'ltx' and (upscale or crop or options['fps'] != encode_fps):
+                        stage = ('Cropping and scaling video' if crop and upscale else 'Scaling video' if upscale
+                                 else 'Cropping video' if crop else 'Converting playback frame rate')
+                        progress(stage=stage, step=None, total_steps=None)
                         ffmpeg = shutil.which('ffmpeg')
                         if not ffmpeg:
                             raise RuntimeError('FFmpeg is required for production upscaling.')
                         scaled = target.with_suffix('.scaled.mp4')
                         try:
-                            scale = ''
+                            filters = []
+                            if crop:
+                                filters.append(f"crop={crop['width']}:{crop['height']}:{crop['x']}:{crop['y']}")
                             if upscale:
                                 ow, oh = output_size or (1280, 720)
-                                crop = 'crop=640:360,' if (options['width'], options['height'], ow, oh) == (640, 384, 1280, 720) else ''
-                                scale = f'{crop}scale={ow}:{oh}:flags=lanczos,setsar=1,'
+                                if not crop and (options['width'], options['height'], ow, oh) == (640, 384, 1280, 720):
+                                    filters.append('crop=640:360')
+                                filters.extend([f'scale={ow}:{oh}:flags=lanczos', 'setsar=1'])
+                            if options['fps'] != encode_fps:
+                                filters.append(f"fps={options['fps']}")
                             subprocess.run([ffmpeg, '-v', 'error', '-y', '-i', str(target),
-                                '-vf', (scale + f"fps={options['fps']}"),
+                                '-vf', ','.join(filters),
                                 '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(scaled)], check=True, capture_output=True)
                             os.replace(scaled, target)
                         finally:
