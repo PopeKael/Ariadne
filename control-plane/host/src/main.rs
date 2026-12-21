@@ -1614,12 +1614,20 @@ impl AvatarOverlay {
         self.safe_asset_path(filename)
     }
 
+    fn playback_status(&self, mode: &str, reason: Option<&str>) {
+        log_line(format!("avatar playback status: {}", serde_json::json!({
+            "state": self.state, "mode": mode, "reason": reason,
+            "asset": self.manifest.animations.get(&self.state)
+        })));
+    }
+
     fn start_idle_webm(&mut self) -> bool {
         if self.idle_webm_rx.is_some() {
             return true;
         }
         let Some(path) = self.state_webm_path() else { return false; };
         if !path.is_file() {
+            self.playback_status("Static", Some("Configured WebM is missing"));
             self.log_missing_once(
                 "idle-webm-missing".into(),
                 format!("idle WebM is unavailable; using PNG fallback: {}", path.display()),
@@ -1631,8 +1639,9 @@ impl AvatarOverlay {
             Err(error) => {
                 self.log_missing_once(
                     "idle-webm-invalid".into(),
-                    format!("idle WebM failed validation; using PNG fallback: {error}"),
+                    format!("avatar WebM failed validation: state={}, path={}, reason={error}", self.state, path.display()),
                 );
+                self.playback_status("Static", Some(&error));
                 self.idle_webm_failed = true;
                 return false;
             }
@@ -1651,16 +1660,13 @@ impl AvatarOverlay {
         self.idle_webm_pending = Some(pending);
         self.idle_webm_frame_ticks = 0;
         log_line(format!(
-            "avatar idle WebM playback started: path={}, loop=true, alpha=true, generation={}",
-            path.display(), generation
+            "avatar WebM decoder started: state={}, path={}, loop=true, alpha=true, generation={}",
+            self.state, path.display(), generation
         ));
         true
     }
 
     fn idle_webm_frame_tick(&mut self, generation: u64) {
-        if self.state != "idle" {
-            return;
-        }
         if generation != self.idle_webm_generation {
             log_line(format!(
                 "avatar idle WebM stale frame notification ignored: message_generation={}, active_generation={}",
@@ -1689,7 +1695,7 @@ impl AvatarOverlay {
             }
             (latest, receiver_disconnected)
         };
-        if receiver_disconnected {
+        if receiver_disconnected && latest.is_none() {
             self.stop_idle_webm("decoder-thread-ended");
             if !self.idle_webm_failed {
                 log_line(format!(
@@ -1717,12 +1723,16 @@ impl AvatarOverlay {
                         format!("idle WebM frame render failed; using PNG fallback: {error}"),
                     );
                     self.idle_webm_failed = true;
+                    self.playback_status("Static", Some(&error));
                     self.stop_idle_webm("frame-render-failed");
                     let state = self.state.clone();
                     let _ = self.render_state_asset(&state);
+                } else if self.idle_webm_frame_ticks == 1 {
+                    self.playback_status("Animated", None);
                 }
             }
             Some(idle_webm::IdleWebmMessage::Failed(error)) => {
+                self.playback_status("Static", Some(&error));
                 self.log_missing_once(
                     "idle-webm-decode".into(),
                     format!("idle WebM playback failed; using PNG fallback: {error}"),
@@ -1830,6 +1840,9 @@ impl AvatarOverlay {
         let state = self.state.clone();
         if !self.idle_webm_failed && self.start_idle_webm() {
             return;
+        }
+        if !self.idle_webm_failed && self.state_webm_path().is_none() {
+            self.playback_status("Static", Some("No animation configured"));
         }
         if self.render_state_asset(&state) {
             return;

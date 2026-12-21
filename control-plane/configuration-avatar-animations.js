@@ -18,9 +18,14 @@ function renderPack(pack) {
     card.append(element("h3", "", friendlyLabel(key)), element("code", "avatar-state-key", key));
     const animation = pendingAnimations.has(key) ? pendingAnimations.get(key) : undefined;
     const filename = animation === null ? null : animation?.file.name || item.animation;
-    card.append(element("code", "avatar-state-file", "Static: " + (pendingImages.get(key)?.filename || item.filename || "None")));
-    card.append(element("code", "avatar-state-file", "WebM: " + (filename || "None")));
-    card.append(element("span", "avatar-state-source", `${filename ? "Animated" : "Static"} · PNG ${item.state} · WebM ${animation ? "pending validation" : animation === null ? "removed" : item.animation_status || "none"}`));
+    card.append(element("code", "avatar-state-file", "Static: " + (item.filename || "None") + " · " + item.state));
+    card.append(element("code", "avatar-state-file", "Saved animation: " + (item.animation_label || item.animation || "None")));
+    if (pendingImages.has(key)) card.append(element("span", "avatar-state-source pending", "Selected PNG: " + pendingImages.get(key).filename + " · Save required"));
+    if (pendingAnimations.has(key)) card.append(element("span", "avatar-state-source pending", animation ? "Selected: " + animation.file.name + " · Validation pending until Save" : "Removal selected · Save required"));
+    card.append(element("span", "avatar-state-source", `Configured: ${item.playback_mode} · ${item.validation}`));
+    const live = element("span", "avatar-state-source", "Host playback: inactive");
+    live.dataset.playbackState = key;
+    card.append(live);
     const image = element("img", "avatar-thumb");
     image.alt = friendlyLabel(key);
     image.src = pendingImages.get(key)?.previewUrl || `/api/configuration/avatar/asset?state=${key}`;
@@ -65,9 +70,26 @@ function renderPack(pack) {
       if (old) URL.revokeObjectURL(old.url);
       pendingAnimations.set(key, null); dirty = true; renderPack(currentAvatar.pack);
     });
-    const test = button("Test", () => testOne(key));
+    const test = button("Test", () => {
+      if (pendingAnimations.has(key) || pendingImages.has(key)) {
+        setStatus("Save the selected assets before testing the desktop companion.", "error"); return;
+      }
+      return testOne(key);
+    });
     test.className = "avatar-test-button";
     card.append(actions); grid.append(card);
   }
   setTestingControls();
 }
+
+async function refreshAvatarPlayback() {
+  try {
+    const {playback} = await avatarJson("/api/configuration/avatar/playback");
+    document.querySelectorAll("[data-playback-state]").forEach(node => {
+      node.textContent = playback?.state === node.dataset.playbackState
+        ? `Host playback: ${playback.mode}${playback.reason ? " · " + playback.reason : ""}`
+        : "Host playback: inactive";
+    });
+  } catch { /* Host may be restarting. */ }
+}
+setInterval(refreshAvatarPlayback, 1000);

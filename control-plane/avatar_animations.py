@@ -12,12 +12,31 @@ import tempfile
 MAX_WEBM = 64 * 1024 * 1024
 
 
+def host_playback_status():
+    """Return the last Host-reported rendered mode."""
+    root = Path(os.environ.get("LOCALAPPDATA", ".")) / "Ariadne"
+    try:
+        with (root / "host.log").open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            log.seek(max(0, log.tell() - 131072))
+            lines = log.read().decode("utf-8", errors="replace").splitlines()
+        for line in reversed(lines):
+            if "avatar playback status: " in line:
+                return json.loads(line.split("avatar playback status: ", 1)[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def animation_rows(directory, rows):
     root = Path(directory)
     try:
-        mapping = json.loads((root / "avatar_states.json").read_text(encoding="utf-8")).get("animations", {})
+        manifest = json.loads((root / "avatar_states.json").read_text(encoding="utf-8"))
+        mapping = manifest.get("animations", {})
+        data_labels = manifest.get("animation_labels") or {}
     except (OSError, ValueError, AttributeError):
         mapping = {}
+        data_labels = {}
     if not isinstance(mapping, dict):
         mapping = {}
     for row in rows:
@@ -26,6 +45,8 @@ def animation_rows(directory, rows):
         row["animation"] = name if safe else None
         row["animation_status"] = ("available" if (root / name).is_file() else "missing") if safe else ("invalid" if name else "none")
         row["playback_mode"] = "Animated" if row["animation_status"] == "available" else "Static"
+        row["animation_label"] = (data_labels.get(row["key"], name) if safe else None)
+        row["validation"] = ("Upload validated" if row["key"] in data_labels else "Existing asset available") if safe and (root / name).is_file() else ("Unavailable" if name else "No animation")
     return rows
 
 
@@ -38,10 +59,12 @@ def update_animations(directory, changes, states):
     manifest = root / "avatar_states.json"
     data = json.loads(manifest.read_text(encoding="utf-8"))
     animations = dict(data.get("animations") or {})
+    labels = dict(data.get("animation_labels") or {})
     staged = []
     for state, item in changes.items():
         if item is None:
             animations.pop(state, None)
+            labels.pop(state, None)
             continue
         if not isinstance(item, dict) or not str(item.get("filename", "")).lower().endswith(".webm"):
             raise ValueError("Select a transparent VP9 WebM.")
@@ -70,6 +93,7 @@ def update_animations(directory, changes, states):
             name = f"ariadne_{state}_{hashlib.sha256(payload).hexdigest()[:16]}.webm"
             staged.append((temporary, root / name))
             animations[state] = name
+            labels[state] = Path(item["filename"]).name
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             temporary.unlink(missing_ok=True)
             for source, _ in staged:
@@ -79,6 +103,7 @@ def update_animations(directory, changes, states):
         for source, target in staged:
             os.replace(source, target)
         data["animations"] = animations
+        data["animation_labels"] = labels
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as handle:
             temporary_manifest = Path(handle.name)
             json.dump(data, handle, indent=2)

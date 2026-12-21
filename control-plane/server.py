@@ -47,7 +47,7 @@ from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urls
 
 
 from workspace_proxy import proxy_workspace
-from avatar_animations import animation_rows, update_animations
+from avatar_animations import animation_rows, update_animations, host_playback_status
 from image_jobs import ImageJobs, comfy_progress
 from news_recommendations import NewsRecommendations
 import sqlite3
@@ -12020,6 +12020,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/configuration/avatar":
             self.send_json({"ok": True, "avatar": avatar_configuration_payload()})
+            return
+        if path == "/api/configuration/avatar/playback":
+            self.send_json({"playback": host_playback_status() if host_status().get("available") else None})
             return
         if path == "/api/configuration/avatar/asset":
             state = parse_qs(parsed.query).get("state", [""])[0]
