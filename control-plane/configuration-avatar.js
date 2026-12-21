@@ -9,7 +9,7 @@ const pendingAnimations = new Map();
 async function avatarJson(url, options) {
   const response = await fetch(url, {cache: "no-store", ...options});
   const data = await response.json();
-  if (!response.ok) { const error = new Error(data.message || `HTTP ${response.status}`); error.payload = data; throw error; }
+  if (!response.ok) { const detail = data.errors && Object.values(data.errors).join(" · "); const error = new Error(detail || data.message || `HTTP ${response.status}`); error.payload = data; throw error; }
   return data;
 }
 function setStatus(message, tone = "quiet") { const node = document.querySelector("#avatar-page-status"); node.textContent = message; node.className = `configuration-status ${tone}`; }
@@ -73,7 +73,11 @@ async function save() {
     const payload = await avatarJson("/api/configuration/avatar", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({avatar, imports, animations})});
     pendingAnimations.forEach(item => { if (item) URL.revokeObjectURL(item.url); }); pendingAnimations.clear();
     pendingImages.forEach(image => URL.revokeObjectURL(image.previewUrl)); pendingImages.clear(); dirty = false; render(payload.avatar); setStatus(payload.message, "success");
-  } catch (error) { setStatus(`Could not save Avatar configuration: ${error.message}`, "error"); }
+  } catch (error) {
+    pendingAnimations.forEach(item => { if (item) item.saveError = error.message; });
+    renderPack(currentAvatar.pack);
+    setStatus(`Could not save Avatar configuration: ${error.message}`, "error");
+  }
 }
 async function openFolder() { setStatus("Opening the saved Avatar Pack folder…"); try { const payload = await avatarJson("/api/configuration/avatar/open-folder", {method: "POST"}); setStatus(payload.detail, payload.ok ? "success" : "error"); } catch (error) { setStatus(`Could not open Avatar Pack folder: ${error.message}`, "error"); } }
 async function sendPreview(state, status = null) { return avatarJson("/api/configuration/avatar/preview", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({state, ...(status ? {status} : {})})}); }

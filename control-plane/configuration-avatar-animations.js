@@ -21,7 +21,7 @@ function renderPack(pack) {
     card.append(element("code", "avatar-state-file", "Static: " + (item.filename || "None") + " · " + item.state));
     card.append(element("code", "avatar-state-file", "Saved animation: " + (item.animation_label || item.animation || "None")));
     if (pendingImages.has(key)) card.append(element("span", "avatar-state-source pending", "Selected PNG: " + pendingImages.get(key).filename + " · Save required"));
-    if (pendingAnimations.has(key)) card.append(element("span", "avatar-state-source pending", animation ? "Selected: " + animation.file.name + " · Validation pending until Save" : "Removal selected · Save required"));
+    if (pendingAnimations.has(key)) card.append(element("span", "avatar-state-source pending", animation ? "Selected: " + animation.file.name + (animation.saveError ? " · Save failed: " + animation.saveError : " · Validation pending until Save") : "Removal selected · Save required"));
     card.append(element("span", "avatar-state-source", `Configured: ${item.playback_mode} · ${item.validation}`));
     const live = element("span", "avatar-state-source", "Host playback: inactive");
     live.dataset.playbackState = key;
