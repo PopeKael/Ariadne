@@ -26,6 +26,21 @@ Lab evidence applies to the measured configuration only. Higher resolutions
 and longer clips may exceed available memory. Existing Host admission and
 resource-release checks still apply.
 
+## Frame conditioning
+
+Wan offers Start Frame Only by default, Start and End Frames with a separate
+image, and Loop, which connects the same source image to both endpoints.
+Endpoint conditioning requires at least five frames. Each input is resized
+and centre-cropped by ComfyUI to the generation dimensions.
+
+Start and end conditioning uses the installed `WanFirstLastFrameToVideo`
+node. The [ComfyUI 14B example](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/video_wan2_2_14B_flf2v.json)
+uses the Wan 2.2 I2V model family. Ariadne's GGUF and LightX2V four-step
+combination has graph-level coverage only for these new modes. GPU execution,
+identity fidelity and seam quality remain unverified. Matching endpoint
+conditioning does not guarantee identical decoded frames or continuous motion.
+Quick Preview uses LTX and does not expose Wan endpoint conditioning.
+
 ## Verification
 
 From `control-plane`, run

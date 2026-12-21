@@ -4586,6 +4586,9 @@ def generate_native_video(body, on_progress=None):
             raise ValueError("Enter a prompt of up to 4000 characters.")
         production = mode == 'production'
         quick = mode == 'quick'
+        conditioning = fields.get('conditioning', 'start')
+        if conditioning not in ('start', 'start_end', 'loop') or (quick and conditioning != 'start'):
+            raise ValueError('Frame conditioning is available for Wan only.')
         ratio = fields.get('aspect')
         output_size = None
         plan = None
@@ -4621,11 +4624,22 @@ def generate_native_video(body, on_progress=None):
         suffix = Path(image_name).suffix.lower()
         if suffix not in {".png", ".jpg", ".jpeg", ".webp"} or len(image) > 20 * 1024 * 1024:
             raise ValueError("Choose a PNG, JPEG or WebP image under 20 MiB.")
+        end_image = None
+        if conditioning != 'start' and frames < 5:
+            raise ValueError('Start and end conditioning requires at least five frames.')
+        if conditioning == 'start_end':
+            if not body.get('end_image'):
+                raise ValueError('Choose an end frame image.')
+            end_name, end_data = body['end_image']
+            if Path(end_name).suffix.lower() not in {'.png', '.jpg', '.jpeg', '.webp'} or len(end_data) > 20 * 1024 * 1024:
+                raise ValueError('Choose an end frame PNG, JPEG or WebP under 20 MiB.')
+            end_image = (end_data, Path(end_name).suffix.lower())
         audio = body.get("audio")
         if audio and (Path(audio[0]).suffix.lower() not in {".wav", ".mp3", ".flac", ".m4a"} or len(audio[1]) > 100 * 1024 * 1024):
             raise ValueError("Choose a supported audio file under 100 MiB.")
         options = dict(prompt=prompt, negative=fields.get("negative", ""), width=width, height=height,
                        frames=frames, fps=fps, seed=seed)
+        options['conditioning'] = conditioning
         if advanced:
             options.update(frame_timing='direct', crop=plan['crop'])
         defaults = configuration_snapshot()['media_defaults']
@@ -4633,6 +4647,8 @@ def generate_native_video(body, on_progress=None):
                                               fields.get('project', defaults['project']), image_name)
         provenance = dict(**identity, workflow='ltx-video-2b-v0.9.5' if quick else 'wan-2.2-i2v-a14b-q4-k-m',
                           source_filename=image_name, source_sha256=hashlib.sha256(image).hexdigest(),
+                          end_filename=body['end_image'][0] if conditioning == 'start_end' else None,
+                          end_sha256=hashlib.sha256(end_image[0]).hexdigest() if end_image else None,
                           soundtrack_filename=audio[0] if audio else None,
                           soundtrack_sha256=hashlib.sha256(audio[1]).hexdigest() if audio else None,
                           native_fps=native_video.LTX_FPS if quick else native_video.NATIVE_FPS,
@@ -4647,6 +4663,7 @@ def generate_native_video(body, on_progress=None):
             target = native_video.render(IMAGE_ENGINE_URL, image, suffix, options, output,
                                      progress=on_progress or (lambda **_: None), audio=audio,
                                      client_id=client_id, upscale=plan['scale'] if advanced else production,
+                                     end_image=end_image,
                                      identity=identity, provenance=provenance,
                                      model='ltx' if quick else 'wan', output_size=output_size,
                                      cancelled=body.get('_cancel_event', threading.Event()).is_set,
@@ -11503,8 +11520,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
     def read_video_form(self):
         content_type = self.headers.get("Content-Type", "")
         length = int(self.headers.get("Content-Length", "0"))
-        if not content_type.lower().startswith("multipart/form-data;") or not 0 < length <= 122 * 1024 * 1024:
-            raise ValueError("Expected a video form under 122 MiB.")
+        if not content_type.lower().startswith("multipart/form-data;") or not 0 < length <= 144 * 1024 * 1024:
+            raise ValueError("Expected a video form under 144 MiB.")
         envelope = (f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n").encode("ascii") + self.rfile.read(length)
         message = BytesParser(policy=email_policy.default).parsebytes(envelope)
         if not message.is_multipart():
@@ -11514,9 +11531,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
             key = part.get_param("name", header="content-disposition")
             filename = part.get_filename()
             data = part.get_payload(decode=True) or b""
-            if key in {"image", "audio"} and filename and data:
+            if key in {"image", "end_image", "audio"} and filename and data:
                 result[key] = (Path(filename).name, data)
-            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id", "quality", "duration", "asset_name", "creator", "project", "aspect", "size_index"}:
+            elif key in {"prompt", "negative", "width", "height", "frames", "fps", "seed", "request_id", "quality", "duration", "asset_name", "creator", "project", "aspect", "size_index", "native_controls", "tier", "output_mode", "conditioning"}:
                 result["fields"][key] = data.decode("utf-8")
         if "image" not in result:
             raise ValueError("A source image is required.")

@@ -18,6 +18,10 @@
 <article class="production-card"><div class="card-body"><h3>Production controls</h3>
 <div id="media-tools" hidden><form id="video-form" class="image-controls">
 <label class="field-label" for="source">Source image</label><input id="source" name="image" type="file" accept="image/png,image/jpeg,image/webp" required>
+<div id="conditioning-options"><label class="field-label" for="conditioning">Frame conditioning</label>
+<select id="conditioning" name="conditioning" class="ws-select"><option value="start">Start Frame Only</option><option value="start_end">Start and End Frames</option><option value="loop">Loop</option></select>
+<div id="end-frame-field" hidden><label class="field-label" for="end-image">End frame image</label><input id="end-image" name="end_image" type="file" accept="image/png,image/jpeg,image/webp" disabled></div>
+<p id="conditioning-note" class="field-hint">Uses the source image as the starting frame.</p></div>
 <label class="field-label" for="media-name">Asset name (optional)</label><input id="media-name" name="asset_name" class="ws-input" maxlength="120" placeholder="Inherit source image name">
 <details><summary>Creator and project defaults</summary><label for="media-creator">Creator</label><input id="media-creator" name="creator" class="ws-input" maxlength="120"><label for="media-project-default">Project label</label><input id="media-project-default" name="project" class="ws-input" maxlength="120"><button id="media-save-defaults" type="button" class="ws-button">Save defaults</button><span id="media-default-status" role="status"></span></details>
 <label class="field-label" for="prompt">Motion prompt</label><textarea id="prompt" name="prompt" class="ws-textarea" rows="4" required maxlength="4000"></textarea>

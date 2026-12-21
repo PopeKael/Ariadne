@@ -65,13 +65,15 @@ HIGH_LORA = "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"
 LOW_LORA = "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors"
 
 
-def i2v_workflow(image, prompt, negative, width, height, frames, fps, seed, prefix):
+def i2v_workflow(image, prompt, negative, width, height, frames, fps, seed, prefix, end_image=None):
     """Stock ComfyUI Wan 2.2 A14B I2V with GGUF and four-step LightX2V."""
     if width < 16 or height < 16 or width % 16 or height % 16 or frames < 1 or (frames - 1) % 4:
         raise ValueError('Wan dimensions must be multiples of 16 and frames must be 4n+1.')
+    if end_image is not None and frames < 5:
+        raise ValueError('Start and end conditioning requires at least five frames.')
     def node(kind, **inputs):
         return {'class_type': kind, 'inputs': inputs}
-    return {
+    graph = {
         '1': node('LoadImage', image=image),
         '2': node('CLIPLoader', clip_name=ENCODER, type='wan', device='default'),
         '3': node('VAELoader', vae_name=I2V_VAE),
@@ -97,6 +99,14 @@ def i2v_workflow(image, prompt, negative, width, height, frames, fps, seed, pref
         '16': node('CreateVideo', images=['15', 0], fps=float(fps)),
         '17': node('SaveVideo', video=['16', 0], filename_prefix=prefix, format='auto', codec='auto'),
     }
+    if end_image is not None:
+        graph['12']['class_type'] = 'WanFirstLastFrameToVideo'
+        if end_image == image:
+            graph['12']['inputs']['end_image'] = ['1', 0]
+        else:
+            graph['18'] = node('LoadImage', image=end_image)
+            graph['12']['inputs']['end_image'] = ['18', 0]
+    return graph
 
 
 def ti2v_workflow(image, prompt, negative, width, height, frames, fps, seed, prefix):
@@ -165,7 +175,7 @@ def upload_image(base, payload, suffix):
 
 def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw: None, audio=None, alive=lambda: True,
            before_save=lambda: None, on_memory_pressure=lambda: None, client_id=None, cancelled=lambda: False,
-           upscale=False, identity=None, provenance=None, model='wan', output_size=None):
+           upscale=False, identity=None, provenance=None, model='wan', output_size=None, end_image=None):
     def check_commit():
         available = windows_free_commit()
         if available is not None and available < MIN_FREE_COMMIT:
@@ -175,7 +185,19 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
     check_commit()
     if cancelled():
         raise RuntimeError('Video cancelled before submission.')
+    conditioning = options.get('conditioning', 'start')
+    if conditioning not in ('start', 'start_end', 'loop') or (model != 'wan' and conditioning != 'start'):
+        raise ValueError('Frame conditioning is available for Wan only.')
+    if conditioning == 'start_end' and not end_image:
+        raise ValueError('An end frame is required.')
+    if conditioning != 'start' and options['frames'] < 5:
+        raise ValueError('Start and end conditioning requires at least five frames.')
     image = upload_image(base, image_bytes, suffix)
+    end_name = None
+    if conditioning == 'loop':
+        end_name = image
+    elif conditioning == 'start_end':
+        end_name = upload_image(base, end_image[0], end_image[1])
     prefix = "ariadne-video/" + uuid.uuid4().hex
     native_fps = LTX_FPS if model == 'ltx' else NATIVE_FPS
     # Direct timing writes every generated frame at the selected playback rate.
@@ -186,7 +208,7 @@ def render(base, image_bytes, suffix, options, output_dir, progress=lambda **kw:
                              options['height'], options['frames'], options['seed'], prefix)
     else:
         graph = i2v_workflow(image, options["prompt"], options.get("negative", ""), options["width"],
-                             options["height"], options["frames"], encode_fps, options["seed"], prefix)
+                             options["height"], options["frames"], encode_fps, options["seed"], prefix, end_name)
     request = urllib.request.Request(base + "/prompt", data=json.dumps({"prompt": graph, "client_id": client_id,
                                      "prompt_id": client_id or str(uuid.uuid4())}).encode(),
                                      headers={"Content-Type": "application/json"})

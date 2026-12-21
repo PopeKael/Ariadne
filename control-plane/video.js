@@ -10,6 +10,7 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
   let formats = null, previousMode = 'production';
   const canRender = () => Boolean(formats) && (el('quality').value !== 'quick' || formats.quick_available);
   const custom = () => el('quality').value !== 'quick' && el('native-controls').checked;
+  const conditioning = () => el('quality').value === 'quick' ? 'start' : (el('conditioning').value || 'start');
   function outputDimensions(size, mode, ratio) {
     if (mode === 'native') return [size.width, size.height];
     if (mode === 'crop') return [size.crop.width, size.crop.height];
@@ -43,6 +44,25 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
   function controls() {
     const prod = el("quality").value === "production";
     const quick = el('quality').value === 'quick';
+    const frameMode = conditioning(), separateEnd = frameMode === 'start_end';
+    el('conditioning-options').hidden = quick;
+    el('conditioning').disabled = quick;
+    el('end-frame-field').hidden = !separateEnd;
+    el('end-image').disabled = !separateEnd;
+    el('end-image').required = separateEnd;
+    el('conditioning-note').textContent = separateEnd
+      ? 'Provide a separate end image. Both images are centre-cropped to the generation dimensions.'
+      : frameMode === 'loop'
+      ? 'Reuses the source as the end frame. A seamless motion transition is not guaranteed.'
+      : 'Uses the source image as the starting frame.';
+    if (frameMode !== 'start') {
+      const first = [...el('native-frames').options].find(o => o.value === '1');
+      if (first) first.disabled = true;
+      if (el('native-frames').value === '1') el('native-frames').value = '5';
+    } else {
+      const first = [...el('native-frames').options].find(o => o.value === '1');
+      if (first) first.disabled = false;
+    }
     el('quick-length').hidden = !quick;
     el('duration').disabled = quick || custom();
     el('fps').disabled = quick;
@@ -70,6 +90,7 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
     button.disabled = busy || runtime.state !== 'online' || !canRender();
   }
   ['quality','video-ratio','native-controls'].forEach(id => el(id).addEventListener('change', rebuildSizes));
+  el('conditioning').addEventListener('change', controls);
   ['duration','fps','video-size','quick-frames','output-mode','native-frames'].forEach(id => el(id).addEventListener('input', controls));
   el('native-frames').replaceChildren(...Array.from({length: 21}, (_, i) => new Option(String(4*i+1), String(4*i+1))));
   el('native-frames').value = '41';
@@ -140,6 +161,8 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
   form.addEventListener("submit", async event => {
     event.preventDefault(); if (busy || !canRender()) return;
     const data = new FormData(form);
+    data.set('conditioning', conditioning());
+    if (conditioning() !== 'start_end') data.delete('end_image');
     for (const [key, value] of Object.entries(names.values())) data.set(key, value);
     data.set('size_index', el('video-size').value || '0');
     if (custom()) {
