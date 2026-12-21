@@ -16,6 +16,13 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
     const [a,b] = ratio.split(':').map(Number);
     return a >= b ? [720*a/b, 720] : [720, 720*b/a];
   }
+  function nativeChoices(ratio) {
+    const tiers = formats?.wan_tiers?.[ratio] || [];
+    const extra = (formats?.wan_native?.[ratio] || []).flatMap((size, index) =>
+      tiers.some(t => t.width === size.width && t.height === size.height) ? [] :
+        [{...size, tier: `size:${index}`, label: 'Additional native'}]);
+    return [...tiers, ...extra];
+  }
   function rebuildSizes() {
     const mode = el('quality').value, ratio = el('video-ratio').value;
     if (mode !== previousMode) {
@@ -25,12 +32,12 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
     }
     el('native-controls-label').hidden = mode === 'quick';
     el('native-options').hidden = !custom();
-    el('video-size-label').textContent = custom() ? 'Native generation resolution' : 'Resolution';
-    const sizes = (custom() ? formats?.wan_native?.[ratio] : formats?.video?.[mode]?.[ratio]) || [];
+    el('video-size-label').textContent = custom() ? 'Native generation preset' : 'Resolution';
+    const sizes = (custom() ? nativeChoices(ratio) : formats?.video?.[mode]?.[ratio]) || [];
     el('video-size').replaceChildren(...sizes.map((s, i) => new Option(
-      custom() ? `${s.width} × ${s.height} · ${s.evidence}` :
+      custom() ? `${s.label} · ${s.width} × ${s.height} · ${s.evidence}` :
       mode === 'production' ? `${s.output_width} × ${s.output_height} · upscale from ${s.width} × ${s.height}`
-        : `${s.width} × ${s.height} · native`, String(i))));
+        : `${s.width} × ${s.height} · native`, custom() ? s.tier : String(i))));
     controls();
   }
   function controls() {
@@ -42,7 +49,8 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
     el("duration").min = prod ? "5" : "1";
     if (prod) el("duration").value = "5";
     const ratio = el('video-ratio').value, index = Number(el('video-size').value || 0);
-    const size = custom() ? formats?.wan_native?.[ratio]?.[index] : formats?.video?.[el('quality').value]?.[ratio]?.[index];
+    const size = custom() ? nativeChoices(ratio).find(s => s.tier === el('video-size').value)
+      : formats?.video?.[el('quality').value]?.[ratio]?.[index];
     const output = custom() && size ? outputDimensions(size, el('output-mode').value, ratio) : null;
     el('quality-note').textContent = custom() && size
       ? `Generate ${size.width} × ${size.height} → output ${output[0]} × ${output[1]}. ${size.evidence}.`
@@ -135,6 +143,9 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
     for (const [key, value] of Object.entries(names.values())) data.set(key, value);
     data.set('size_index', el('video-size').value || '0');
     if (custom()) {
+      const choice = el('video-size').value;
+      if (choice.startsWith('size:')) data.set('size_index', choice.slice(5));
+      else { data.delete('size_index'); data.set('tier', choice); }
       data.set('native_controls', '1'); data.set('output_mode', el('output-mode').value);
       data.set('frames', el('native-frames').value); data.delete('duration');
     }

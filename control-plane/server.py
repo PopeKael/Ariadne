@@ -4590,8 +4590,11 @@ def generate_native_video(body, on_progress=None):
         output_size = None
         plan = None
         if advanced:
-            plan = media_formats.wan_native_plan(ratio, int(fields.get('size_index', 0)),
-                                                fields.get('output_mode', 'native'))
+            output_mode = fields.get('output_mode', 'native')
+            if 'tier' in fields:
+                plan = media_formats.wan_tier_plan(ratio, fields['tier'], output_mode)
+            else:
+                plan = media_formats.wan_native_plan(ratio, int(fields.get('size_index', 0)), output_mode)
             width, height = plan['width'], plan['height']
             output_size = (plan['output_width'], plan['output_height'])
         elif ratio:

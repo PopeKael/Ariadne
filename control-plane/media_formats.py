@@ -26,6 +26,13 @@ WAN_NATIVE_SIZES = {
     '3:4': [(384, 512), (480, 640), (576, 768)],
 }
 
+# Indices into the fixed native catalogue, ordered Rough Draft, Balanced, Quality.
+WAN_TIER_INDICES = {
+    '16:9': (0, 1, 2), '9:16': (0, 1, 3), '2:3': (0, 1, 2),
+    '3:2': (0, 1, 2), '4:3': (0, 1, 2), '3:4': (0, 1, 2), '1:1': (0, 1, 2),
+}
+WAN_TIERS = (('rough', 'Rough Draft'), ('balanced', 'Balanced'), ('quality', 'Quality'))
+
 
 def aspect_crop(width, height, ratio):
     """Largest centred, even-sized crop with the requested exact ratio."""
@@ -43,11 +50,27 @@ def wan_native_options():
         result[ratio] = []
         for w, h in sizes:
             evidence = ('RX 7800 XT lab-tested at 49 frames' if (w, h) == (576, 384)
-                        else 'Existing production preset' if (ratio, w, h) == ('16:9', 640, 384)
+                        else 'Existing production preset · hardware acceptance unverified' if (ratio, w, h) == ('16:9', 640, 384)
                         else 'Experimental')
             result[ratio].append(dict(width=w, height=h, evidence=evidence,
                                       crop=aspect_crop(w, h, ratio)))
     return result
+
+
+def wan_tier_options():
+    native = wan_native_options()
+    return {ratio: [dict(native[ratio][index], tier=key, label=label)
+                    for (key, label), index in zip(WAN_TIERS, indices)]
+            for ratio, indices in WAN_TIER_INDICES.items()}
+
+
+def wan_tier_plan(ratio, tier, output):
+    try:
+        tier_position = [key for key, _ in WAN_TIERS].index(tier)
+        index = WAN_TIER_INDICES[ratio][tier_position]
+    except (KeyError, ValueError, IndexError) as exc:
+        raise ValueError('Unsupported Wan quality tier or aspect ratio.') from exc
+    return wan_native_plan(ratio, index, output)
 
 
 def wan_native_plan(ratio, index, output):
@@ -121,4 +144,5 @@ def catalogue():
     return {'ratios': list(RATIOS), 'images': {m: image_options(m) for m in ('sdxl-base-1.0', 'pony-v6-xl')},
             'video': {m: video_options(m) for m in ('production', 'draft', 'quick')},
             'wan_native': wan_native_options(),
+            'wan_tiers': wan_tier_options(),
             'quick_available': ltx_available(), 'quick_fps': 24, 'quick_frames': [9, 17, 25, 33, 49]}

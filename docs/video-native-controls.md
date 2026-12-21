@@ -1,9 +1,13 @@
 # Video Studio native controls
 
 The default Production and Draft workflows retain their existing presets and
-duration-based timing. Enable **Custom Wan generation and export** to select
-generation dimensions, generated frames, playback FPS and output sizing
+duration-based timing. Enable **Choose Wan quality tier and output** to select
+Rough Draft, Balanced or Quality, generated frames, playback FPS and output sizing
 independently. Quick Preview continues to use its LTX controls.
+
+Each aspect ratio has all three named tiers. Additional fixed native sizes
+remain available where previously offered. The server resolves the selected
+tier against the catalogue and rejects unknown tiers.
 
 Custom output modes are native dimensions, an exact-aspect centre crop, and a
 centre crop scaled to a 720-pixel short edge. Native export can retain a

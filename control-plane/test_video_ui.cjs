@@ -53,9 +53,25 @@ vm.runInNewContext(fs.readFileSync(__dirname + '/video.js', 'utf8'), sandbox);
   assert.match(el('quality-note').textContent, /640 × 384.*1280 × 720/);
   el('native-controls').checked = true;
   el('native-controls').events.change();
+  for (const ratio of catalogue.ratios) {
+    el('video-ratio').value = ratio;
+    el('video-ratio').events.change();
+    assert.deepEqual(el('video-size').options.slice(0, 3).map(o => o.value), ['rough', 'balanced', 'quality']);
+    for (const tier of catalogue.wan_tiers[ratio]) {
+      el('video-size').value = tier.tier;
+      for (const mode of ['native', 'crop', 'standard']) {
+        el('output-mode').value = mode;
+        el('output-mode').events.input();
+        assert.ok(el('quality-note').textContent.includes(`${tier.width} × ${tier.height}`));
+        assert.ok(el('quality-note').textContent.includes('output '));
+      }
+    }
+  }
   el('video-ratio').value = '9:16';
   el('video-ratio').events.change();
-  el('video-size').value = '1';
+  assert.deepEqual(el('video-size').options.slice(0, 3).map(o => o.value), ['rough', 'balanced', 'quality']);
+  assert.match(el('video-size').options[0].text, /Rough Draft/);
+  el('video-size').value = 'balanced';
   el('output-mode').value = 'crop';
   el('fps').value = '8';
   el('output-mode').events.input();
@@ -63,6 +79,7 @@ vm.runInNewContext(fs.readFileSync(__dirname + '/video.js', 'utf8'), sandbox);
   assert.match(el('frame-info').textContent, /41 generated frames.*8 fps/);
   await el('video-form').events.submit({preventDefault() {}});
   assert.equal(requests[0].values.get('native_controls'), '1');
+  assert.equal(requests[0].values.get('tier'), 'balanced');
   assert.equal(requests[0].values.get('frames'), '41');
   assert.equal(requests[0].values.get('output_mode'), 'crop');
   assert.equal(requests[0].values.has('duration'), false);
