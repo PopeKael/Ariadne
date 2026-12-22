@@ -531,15 +531,36 @@ async function loadInformation(force = false) {
     renderInformation({weather: {available: false, message: "Information is unavailable right now."}, markets: {cards: [], oil: [], message: error.message}});
   }
 }
-function requestLocalWeather() {
+async function requestLocalWeather(refreshLocation = false) {
+  const locationKey = "ariadne.home.weather_location";
+  let permission = "unknown";
+  try { permission = (await navigator.permissions.query({name: "geolocation"})).state; } catch (_) {}
+  if (permission === "denied") {
+    try { localStorage.removeItem(locationKey); } catch (_) {}
+    state.coordinates = null;
+    loadInformation(refreshLocation);
+    return;
+  }
+  if (!refreshLocation) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(locationKey) || "null");
+      if (saved && Number.isFinite(saved.latitude) && Math.abs(saved.latitude) <= 90 &&
+          Number.isFinite(saved.longitude) && Math.abs(saved.longitude) <= 180) {
+        state.coordinates = saved;
+        loadInformation();
+        return;
+      }
+    } catch (_) {}
+  }
   if (!navigator.geolocation) {
-    loadInformation();
+    loadInformation(refreshLocation);
     return;
   }
   navigator.geolocation.getCurrentPosition(position => {
-    state.coordinates = {latitude: position.coords.latitude, longitude: position.coords.longitude, accuracy: position.coords.accuracy};
-    loadInformation();
-  }, () => loadInformation(), {enableHighAccuracy: false, maximumAge: 900000, timeout: 6000});
+    state.coordinates = {latitude: Number(position.coords.latitude.toFixed(3)), longitude: Number(position.coords.longitude.toFixed(3)), accuracy: position.coords.accuracy};
+    try { localStorage.setItem(locationKey, JSON.stringify(state.coordinates)); } catch (_) {}
+    loadInformation(refreshLocation);
+  }, () => loadInformation(refreshLocation), {enableHighAccuracy: false, maximumAge: refreshLocation ? 0 : 900000, timeout: 6000});
 }
 const SIGNAL_SECTIONS = [
   ["Main News Feed", "Main News Feed", "The wider world, distilled locally."],
@@ -2964,7 +2985,7 @@ document.querySelector("#news-refresh")?.addEventListener("click", () => {
   if (state.signalView === "following") void renderFollowingPublications();
   else window.location.reload();
 });
-if (informationRefresh) informationRefresh.addEventListener("click", () => loadInformation(true));
+if (informationRefresh) informationRefresh.addEventListener("click", () => requestLocalWeather(true));
 window.addEventListener("beforeunload", closeSession);
 loadTools();
 if (CHAT_PAGE) {
