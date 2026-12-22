@@ -2971,20 +2971,20 @@ fn process_events(
                     avatar.set_state("idle");
                 }
                 if avatar.state == "idle" && avatar.status_text.is_none() {
-                    avatar.status_text = Some("web ready\nhera checking".into());
+                    avatar.status_text = Some("Web Ready\nHera Checking".into());
                     avatar.status_is_dialogue = false;
                     avatar.render_current_state();
                 }
             }
             UiEvent::PresenceReadiness(ready) => {
                 let previous_is_presence = avatar.status_text.as_deref().is_some_and(|text|
-                    text.starts_with("web ready")
+                    text.starts_with("Web Ready")
                 );
                 if avatar.state == "idle" && (avatar.status_text.is_none() || previous_is_presence) {
                     avatar.status_text = Some(if ready {
-                        "web ready\nhera ready".into()
+                        "Web Ready\nHera Ready".into()
                     } else {
-                        "web ready\nhera waiting".into()
+                        "Web Ready\nHera Waiting".into()
                     });
                     avatar.status_is_dialogue = false;
                     avatar.render_current_state();
