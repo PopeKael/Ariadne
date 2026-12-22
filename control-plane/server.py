@@ -93,6 +93,7 @@ from coding_agent import (
     run_qwen_code_task,
 )
 from avatar_events import clear_status, emit, emit_say, emit_state as emit_host_state, host_status
+from vault_operation_status import VaultStatusStore, presentation as vault_presentation, TERMINAL as VAULT_TERMINAL
 from native_media import HostMediaProcess, release_comfy_models
 from media_startup_trace import ImageStartupTrace, VideoStartupTrace
 import native_video
@@ -138,6 +139,10 @@ def emit_state(state, status=None):
             if globals().get('VIDEO_ACTIVITY_ACTIVE') and current:
                 queue_media_avatar('working', current)
                 return True
+    if state == "idle":
+        activity = globals().get("VAULT_AVATAR_ACTIVITY")
+        if activity:
+            return emit_host_state(activity[1], activity[2])
     return emit_host_state(state, status)
 from https_gateway import EMBED_CONTEXT_TOKENS, load_gateway, start_gateway
 from evidence_router import decide as decide_evidence, external_search_needed
@@ -496,6 +501,8 @@ VAULT_CODE_SYSTEM = Path(os.environ.get("ARIADNE_VAULT_FRAMEWORK_ROOT", str(VAUL
 MCP_MODULE_PATH = PROJECT_ROOT / "00_System" / "ariadne_mcp.py"
 WORLD_STATE_MODULE_PATH = PROJECT_ROOT / "00_System" / "world_state.py"
 VAULT_JOB_ROOT = ROOT / "runtime" / "vault_jobs"
+VAULT_STATUS_STORE = VaultStatusStore(VAULT_JOB_ROOT / "latest-operation.json")
+VAULT_AVATAR_ACTIVITY = None
 VIDEO_RENDERER_DISTRO = "Ubuntu-24.04"
 VIDEO_RENDERER_ROOT = "/root/lmv-comfyui"
 VIDEO_RENDERER_PYTHON = "/root/lmv-rocm-venv/bin/python"
@@ -6271,6 +6278,19 @@ def _watch_action(job_id: str, process: subprocess.Popen) -> None:
         presenter = job.get("activity_presenter")
         config_path = job.get("config_runtime_path")
         result_path = job.get("result_runtime_path")
+    if job.get("action") == "ingest" and return_code == 0:
+        checkpoint = _vault_control_status(job)
+        if checkpoint.get("state") not in {"stopped", "paused"}:
+            with SESSION_LOCK:
+                job["state"] = "verifying"
+            verified = _vault_completion_result(checkpoint.get("run_dir"))
+            with SESSION_LOCK:
+                if verified:
+                    job["result"] = verified
+                else:
+                    terminal_state = "error"
+                    job["message"] = "The worker exited without a verified published ingestion result."
+                job["state"] = "releasing"
     gpu_release = _release_vault_ingestion_gpu(job)
     if gpu_release:
         with SESSION_LOCK:
@@ -6576,21 +6596,67 @@ def _latest_vault_workspace_job(session_id: str) -> dict | None:
     return None
 
 
-def _attach_saved_vault_job(session_id: str) -> dict | None:
-    saved = _saved_vault_job()
+def _saved_vault_operation() -> dict | None:
+    saved = VAULT_STATUS_STORE.read()
+    if saved and saved.get("state") not in VAULT_TERMINAL:
+        checkpoint = _saved_vault_job()
+        if checkpoint and checkpoint.get("job_id") == saved.get("job_id"):
+            saved = checkpoint
+        else:
+            saved = {**saved, "state": "interrupted", "controllable": False,
+                     "message": "Ariadne restarted before the operation finished."}
     if not saved:
-        return None
-    # A historical completion must not present itself as the current Inbox
-    # result when new documents are waiting. Live jobs still display normally.
-    if saved.get("state") == "complete" and (saved.get("result") or {}).get("currently_queued"):
+        saved = _saved_vault_job()
+    return saved
+
+
+def _attach_saved_vault_job(session_id: str) -> dict | None:
+    saved = _saved_vault_operation()
+    if not saved:
         return None
     with SESSION_LOCK:
         key = saved["job_id"]
         JOBS[key] = {**saved, "session_id": session_id, "kind": "action",
                      "started": time.monotonic(), "saved_checkpoint": True,
-                     "output": saved["message"]}
+                     "output": saved.get("output") or saved.get("message", "")}
         SESSIONS[session_id]["jobs"].add(key)
         return job_payload(key)
+
+
+def _monitor_vault_operation(job_id: str) -> None:
+    """Publish transitions even when no browser is connected. Ignore superseded jobs."""
+    global VAULT_AVATAR_ACTIVITY
+    last = None
+    while True:
+        with SESSION_LOCK:
+            current = VAULT_STATUS_STORE.read()
+            if not current or current.get("job_id") != job_id or job_id not in JOBS:
+                return
+            payload = job_payload(job_id)
+            if not payload:
+                return
+            view = payload["presentation"]
+            signature = (view["avatar"], view["speech"])
+            if signature != last:
+                if payload.get("state") in VAULT_TERMINAL:
+                    if VAULT_AVATAR_ACTIVITY and VAULT_AVATAR_ACTIVITY[0] == job_id:
+                        VAULT_AVATAR_ACTIVITY = None
+                    emit("vault_terminal", state=view["avatar"], status=view["speech"])
+                else:
+                    VAULT_AVATAR_ACTIVITY = (job_id, *signature)
+                    emit_host_state(*signature)
+                last = signature
+            terminal = payload.get("state") in VAULT_TERMINAL
+            if terminal:
+                try:
+                    VAULT_STATUS_STORE.write({key: payload[key] for key in (
+                        "job_id", "action", "state", "stage", "message", "output", "result",
+                        "resource_release", "controllable", "summary", "results", "run_dir"
+                    ) if key in payload})
+                except OSError as exc:
+                    print(f"Could not save Vault operation status: {exc}", flush=True)
+                return
+        time.sleep(0.5)
 
 
 def control_vault_action(session_id: str, job_id: str, command: str) -> dict:
@@ -6631,15 +6697,28 @@ def control_vault_action(session_id: str, job_id: str, command: str) -> dict:
 
 
 def start_vault_action(session_id: str, action: str, *, resume_run: Path | None = None) -> str:
+    global VAULT_AVATAR_ACTIVITY
     with VAULT_START_LOCK:
         with SESSION_LOCK:
             session = SESSIONS.get(session_id)
             if not session or session.get("closing"):
                 raise RuntimeError("The Knowledge Vault workspace is finishing and no longer accepts jobs.")
-            if any(job.get("session_id") == session_id and job.get("state") in {"running", "releasing"}
+            if any(job.get("session_id") == session_id and job.get("action") in VAULT_ACTIONS
+                   and job.get("state") in {"starting", "running", "verifying", "releasing", "paused", "pausing", "stopping"}
                    for job in JOBS.values()):
                 raise RuntimeError("A Vault operation is already active. Reopen its monitor.")
             session["processing"] = True
+            job_id = uuid.uuid4().hex
+            preparing = {"session_id": session_id, "kind": "action", "action": action,
+                         "state": "starting", "started": time.monotonic(), "message": "Preparing the Knowledge Vault…"}
+            JOBS[job_id] = preparing
+            session.setdefault("jobs", set()).add(job_id)
+            try:
+                VAULT_STATUS_STORE.write({"job_id": job_id, "action": action, "state": "starting"})
+            except OSError as exc:
+                print(f"Could not save Vault operation status: {exc}", flush=True)
+            VAULT_AVATAR_ACTIVITY = (job_id, "loading_model", "Preparing the Knowledge Vault…")
+            emit_host_state(*VAULT_AVATAR_ACTIVITY[1:])
         try:
             if action in {"ingest", "full_rebuild"} and not session.get("host_gpu_lease_id"):
                 admission = vault_gpu_entry_preflight(session_id)
@@ -6655,10 +6734,18 @@ def start_vault_action(session_id: str, action: str, *, resume_run: Path | None 
                         host_gpu_lease_id=admission["_host_gpu_lease_id"],
                         gpu_reservation_id=admission["_gpu_reservation_id"],
                     )
-            return _start_vault_action_locked(session_id, action, resume_run=resume_run)
-        except Exception:
+            return _start_vault_action_locked(session_id, action, job_id=job_id, resume_run=resume_run)
+        except Exception as exc:
             if action in {"ingest", "full_rebuild"}:
                 _release_vault_workspace_leases(session_id)
+            with SESSION_LOCK:
+                preparing.update(state="error", message=str(exc))
+                VAULT_AVATAR_ACTIVITY = None
+                try:
+                    VAULT_STATUS_STORE.write({"job_id": job_id, "action": action, "state": "error", "message": str(exc)})
+                except OSError as write_error:
+                    print(f"Could not save Vault operation status: {write_error}", flush=True)
+                emit("vault_terminal", state="error", status="Something went wrong. Please review the results.")
             raise
         finally:
             with SESSION_LOCK:
@@ -6667,7 +6754,7 @@ def start_vault_action(session_id: str, action: str, *, resume_run: Path | None 
                     session["last_seen"] = time.monotonic()
 
 
-def _start_vault_action_locked(session_id: str, action: str, *, resume_run: Path | None = None) -> str:
+def _start_vault_action_locked(session_id: str, action: str, *, job_id: str, resume_run: Path | None = None) -> str:
     with SESSION_LOCK:
         session = SESSIONS.get(session_id)
         if not session or session.get("closing"):
@@ -6679,7 +6766,6 @@ def _start_vault_action_locked(session_id: str, action: str, *, resume_run: Path
     shell = shutil.which("pwsh.exe") or shutil.which("powershell.exe")
     if not shell:
         raise RuntimeError("PowerShell is not available.")
-    job_id = uuid.uuid4().hex
     arguments = list(arguments)
     control_path = None
     if action in {"ingest", "full_rebuild"}:
@@ -6728,8 +6814,14 @@ def _start_vault_action_locked(session_id: str, action: str, *, resume_run: Path
     with SESSION_LOCK:
         JOBS[job_id] = job
         SESSIONS[session_id].setdefault("jobs", set()).add(job_id)
+        try:
+            VAULT_STATUS_STORE.write({"job_id": job_id, "action": action, "state": "starting",
+                                      "message": "Preparing the Knowledge Vault…"})
+        except OSError as exc:
+            print(f"Could not save Vault operation status: {exc}", flush=True)
     threading.Thread(target=_watch_action, args=(job_id, process), daemon=True).start()
     threading.Thread(target=_timeout_job, args=(job_id,), daemon=True).start()
+    threading.Thread(target=_monitor_vault_operation, args=(job_id,), daemon=True).start()
     return job_id
 
 
@@ -7016,7 +7108,7 @@ def job_payload(job_id: str) -> dict[str, object] | None:
                 result["state"] = "releasing"
         if job.get("action") == "ingest" and job.get("state") == "complete":
             run_dir = control_status.get("run_dir") or job.get("run_dir")
-            result["result"] = _vault_completion_result(run_dir) if run_dir else job.get("result")
+            result["result"] = job.get("result") or (_vault_completion_result(run_dir) if run_dir else None)
             if result.get("result"):
                 result["controllable"] = False
         if result.get("state") == "stopped" and job.get("state") in {"running", "releasing"}:
@@ -7039,6 +7131,10 @@ def job_payload(job_id: str) -> dict[str, object] | None:
                               message="Ingestion and embedding publication complete.")
         result["job_id"] = job_id
         result.pop("started", None)
+        if job.get("action") in VAULT_ACTIONS:
+            if result.get("state") == "running" and not control_status and job.get("action") == "ingest":
+                result["stage"] = "initialisation"
+            result["presentation"] = vault_presentation(result)
         return result
 
 
@@ -7048,9 +7144,12 @@ def vault_session_status() -> dict[str, object]:
         jobs = sum(1 for job in JOBS.values() if job.get("state") == "running")
         owners = [key for key, session in SESSIONS.items() if session.get("surface") == "knowledge-vault"]
         latest = next((job for key in owners if (job := _latest_vault_workspace_job(key))), None)
-    latest = latest or _saved_vault_job()
+    latest = latest or _saved_vault_operation()
     # The shared status feed contains no session credentials, source paths or output.
-    activity = ({key: latest.get(key) for key in ("state", "action", "segment", "segments")} if latest else None)
+    activity = ({key: latest.get(key) for key in ("job_id", "state", "action", "segment", "segments")}
+                if latest else None)
+    if activity:
+        activity["presentation"] = vault_presentation(latest)
     return {"available": vault_control_available(), "active_sessions": active, "active_jobs": jobs,
             "activity": activity,
             "detail": "Integrated Knowledge Vault controls" if vault_control_available() else "Vault unavailable"}

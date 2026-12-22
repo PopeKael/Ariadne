@@ -13,6 +13,8 @@ function node(key) {
 }
 const context = vm.createContext({
   document: {querySelector: node}, Date,
+  renderVaultPresentation() {},
+  vaultRenderedJobId: null,
   vaultActiveJobId: null, vaultActiveJobAction: null,
   vaultJobLastOutput: null, vaultJobLastOutputAt: 0
 });
@@ -36,6 +38,7 @@ context.renderVaultJob({action: "ingest", state: "complete", resource_release: {
 assert.match(node("#vault-completion-details").textContent, /Resources released: nomic-embed-text/);
 assert.match(node("#vault-completion-details").textContent, /embedding 0.25/);
 const html = fs.readFileSync(__dirname + "/knowledge-vault.html", "utf8");
-assert.match(html, /<details class="vault-log" open>/);
+assert.match(html, /<details class="vault-log">/);
+assert.match(html, /id="vault-operation-banner"/);
 assert.match(html, /id="cleanup-run-status"[^]*?href="#vault-page-top">Back to top/);
 console.log("Vault completion controls and summary passed.");

@@ -10,6 +10,29 @@ let vaultActiveJobAction = null;
 let vaultIngestionModel = null;
 let vaultSessionTransition = 0;
 
+function renderVaultPresentation(job) {
+  const view = job.presentation;
+  if (!view) return;
+  const banner = document.querySelector("#vault-operation-banner");
+  if (banner) {
+    banner.dataset.tone = view.tone;
+    document.querySelector("#vault-operation-title").textContent = view.title;
+    document.querySelector("#vault-operation-detail").textContent = view.detail;
+  }
+  document.querySelectorAll("[data-vault-action]").forEach(button => {
+    const local = button.parentElement.querySelector(".vault-local-status");
+    if (local) {
+      const matches = button.dataset.vaultAction === job.action;
+      local.hidden = !matches;
+      if (matches) {
+        local.dataset.tone = view.tone;
+        local.textContent = view.title + " · " + view.detail.split("\n")[0];
+      }
+    }
+  });
+  window.dispatchEvent(new CustomEvent("ariadne:vault-operation", {detail: job}));
+}
+
 function isVaultWorkspaceLocation() {
   return true;
 }
@@ -146,6 +169,8 @@ function markVaultSessionUnavailable(message, gate = false) {
 }
 
 function renderVaultJob(job) {
+  if (job.job_id && vaultActiveJobId && job.job_id !== vaultActiveJobId) return;
+  renderVaultPresentation(job);
   const monitor = document.querySelector("#vault-job-monitor");
   const title = document.querySelector("#vault-job-title");
   const state = document.querySelector("#vault-job-state");
@@ -154,14 +179,15 @@ function renderVaultJob(job) {
   monitor.hidden = false;
   if (job.job_id) vaultActiveJobId = job.job_id;
   if (job.action) vaultActiveJobAction = job.action;
-  const active = ["running", "paused", "pausing", "stopping", "releasing", "starting"].includes(job.state);
+  const active = ["running", "paused", "pausing", "stopping", "releasing", "verifying", "starting"].includes(job.state);
   const navigation = document.querySelector("#vault-active-navigation");
   if (navigation) navigation.hidden = !active;
   const completion = document.querySelector("#vault-completion");
   const completed = job.action === "ingest" && job.state === "complete" && Boolean(job.result);
-  if (completion) completion.hidden = !completed;
+  const hasResults = completed || (Boolean(job.presentation) && ["complete", "error", "stopped", "interrupted", "cancelled"].includes(job.state));
+  if (completion) completion.hidden = !hasResults;
   const resultsLink = document.querySelector("#vault-results-link");
-  if (resultsLink) resultsLink.hidden = !completed;
+  if (resultsLink) resultsLink.hidden = !hasResults;
   if (completed && job.job_id && window.ariadneLastVaultResult !== job.job_id) {
     window.ariadneLastVaultResult = job.job_id;
     window.dispatchEvent(new CustomEvent("ariadne:vault-results"));
@@ -186,6 +212,10 @@ function renderVaultJob(job) {
       "Currently queued in Inbox:", ...(r.currently_queued || []).map(name => name),
       ...((r.currently_queued || []).length ? [] : ["None"])
     ].join("\n");
+  } else if (hasResults && completion) {
+    document.querySelector("#vault-completion-title").textContent = job.presentation.title;
+    document.querySelector("#vault-completion-summary").textContent = job.presentation.detail;
+    document.querySelector("#vault-completion-details").textContent = job.output || job.message || "No additional details.";
   }
   const controls = document.querySelector("#vault-job-controls");
   if (controls) {
@@ -230,7 +260,7 @@ function renderVaultJob(job) {
   state.classList.toggle("monitor-warning", ["status unavailable", "error", "interrupted"].includes(job.state));
   state.classList.toggle("monitor-reconnecting", job.stage === "monitor reconnecting");
   state.classList.toggle("monitor-stalled", quietSeconds >= 60 && !job.stage);
-  output.hidden = completed;
+  output.hidden = hasResults;
   output.textContent = visibleProgress || "Waiting for worker output…";
   output.scrollTop = output.scrollHeight;
 }
@@ -240,6 +270,12 @@ function renderVaultJobStatusError(action, error) {
   const output = document.querySelector("#vault-job-output");
   const previousOutput = output?.textContent?.trim();
   const detail = `Job status unavailable: ${message}. The operation may still be running; check its saved run report before starting it again.`;
+  const banner = document.querySelector("#vault-operation-banner");
+  if (banner) {
+    banner.dataset.tone = "review";
+    document.querySelector("#vault-operation-title").textContent = "Status unavailable";
+    document.querySelector("#vault-operation-detail").textContent = "Reconnecting or check the saved report. The operation may still be running.";
+  }
   renderVaultJob({
     action,
     state: "status unavailable",
@@ -424,6 +460,7 @@ async function runVaultAction(button) {
     ? `GPU preparation: checking for competing Ariadne work, clearing idle models, then loading ${vaultIngestionModel || "the configured ingestion model"}. The file batch has not started yet.`
     : `Starting ${button.closest(".vault-card").querySelector("h3").textContent}…`;
   renderVaultJob({action, state: "starting", stage: preparingIngestion ? "GPU preparing" : "starting", message: status.textContent,
+    presentation: {title: "Preparing Knowledge Vault", detail: "Checking resources and starting the operation", tone: "active"},
     gpu_state: preparingIngestion ? {state: "preparing", model: vaultIngestionModel} : undefined});
   let jobStarted = false;
   try {
@@ -444,6 +481,8 @@ async function runVaultAction(button) {
       (attempt, retrySeconds) => {
         const message = `Lost contact with Ariadne’s job monitor; retrying status in ${retrySeconds}s (attempt ${attempt}).`;
         status.textContent = message;
+        const detail = document.querySelector("#vault-operation-detail");
+        if (detail) detail.textContent = message + " Last known status is shown.";
         renderVaultJob({action, state: "running", stage: "monitor reconnecting", message});
       },
     );
@@ -464,7 +503,8 @@ async function runVaultAction(button) {
     status.className = "vault-status error";
     status.textContent = error.message;
     if (jobStarted) renderVaultJobStatusError(action, error);
-    else renderVaultJob({action, state: "error", stage: "GPU preparation failed", message: error.message, output: error.message});
+    else renderVaultJob({action, state: "error", stage: "Preparation failed", message: error.message, output: error.message,
+      presentation: {title: "Process could not start", detail: error.message, tone: "error"}});
   } finally {
     setVaultControlsDisabled(!vaultSessionId);
   }
@@ -510,7 +550,13 @@ function setupVaultPageControls() {
 }
 
 function setupVaultControls() {
-  document.querySelectorAll("[data-vault-action]").forEach((button) => button.addEventListener("click", () => runVaultAction(button)));
+  document.querySelectorAll("[data-vault-action]").forEach((button) => {
+    const local = document.createElement("p");
+    local.className = "vault-local-status";
+    local.hidden = true;
+    button.parentElement.append(local);
+    button.addEventListener("click", () => runVaultAction(button));
+  });
   document.querySelectorAll("[data-vault-control]").forEach((button) => button.addEventListener("click", () => controlVaultJob(button)));
 }
 // Filing uses the same saved configuration, session ownership and job API as Setup did.

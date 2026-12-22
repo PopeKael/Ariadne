@@ -28,7 +28,7 @@ class VaultV2ControlTests(unittest.TestCase):
         self.assertEqual(child_environment["ARIADNE_EMBEDDING_CONTEXT"], "4096")
 
     def test_vault_buttons_dispatch_external_vault_wrappers(self):
-        system = Path(__file__).resolve().parents[2] / "KnowledgeVault/00_System"
+        system = server.VAULT_ROOT / "00_System"
         actions = {"ingest": ("Daily-Ingest.ps1", []), "audit_failures": ("Audit-Failed-Ingestion.ps1", []),
                    "embedding_rebuild": ("Build-Embeddings.ps1", ["-Rebuild"]),
                    "embedding_calibrate": ("Build-Embeddings.ps1", ["-Rebuild", "-CalibrateRuntimeProfile"]),
@@ -38,6 +38,7 @@ class VaultV2ControlTests(unittest.TestCase):
         for action, (script, arguments) in actions.items():
             with self.subTest(action=action), tempfile.TemporaryDirectory() as temporary, \
                     patch.object(server, "VAULT_JOB_ROOT", Path(temporary)), \
+                    patch.object(server.VAULT_STATUS_STORE, "write"), \
                     patch.object(server, "_vault_ingest_recovery", return_value=None), \
                     patch.object(server, "VAULT_SYSTEM", system), \
                     patch.object(server, "VAULT_ROOT", system.parent), \
@@ -68,7 +69,7 @@ class VaultV2ControlTests(unittest.TestCase):
     def test_ui_and_wrappers_describe_current_implementations(self):
         page = (Path(__file__).parent / "knowledge-vault.html").read_text(encoding="utf-8")
         self.assertNotIn("rebuild-v1", page)
-        system = Path(__file__).resolve().parents[2] / "KnowledgeVault/00_System"
+        system = server.VAULT_ROOT / "00_System"
         self.assertIn("audit_v2_failures.py", (system / "Audit-Failed-Ingestion.ps1").read_text(encoding="utf-8-sig"))
         self.assertIn("full_vault_rebuild.py", (system / "Full-Vault-Rebuild.ps1").read_text(encoding="utf-8-sig"))
         suite = (system / "Run-Rebuild-Tests.ps1").read_text(encoding="utf-8-sig")
@@ -77,7 +78,7 @@ class VaultV2ControlTests(unittest.TestCase):
             self.assertIn(test, suite)
 
     def test_wrappers_forward_dry_run_to_current_implementations(self):
-        system = Path(__file__).resolve().parents[2] / "KnowledgeVault/00_System"
+        system = server.VAULT_ROOT / "00_System"
         for script, implementation in (("Daily-Ingest.ps1", "daily_rebuild_ingest.py"),
                                          ("Audit-Failed-Ingestion.ps1", "audit_v2_failures.py"),
                                          ("Build-Embeddings.ps1", "build_embeddings.py"),
@@ -93,7 +94,7 @@ class VaultV2ControlTests(unittest.TestCase):
         self.assertLess(script.index("exit $LASTEXITCODE"), script.index("$MenuPath"))
 
     def test_standalone_v2_menu_has_all_matching_dispatch_actions(self):
-        system = Path(__file__).resolve().parents[2] / "KnowledgeVault/00_System"
+        system = server.VAULT_ROOT / "00_System"
         page = (system / "Ariadne-Control.html").read_text(encoding="utf-8")
         dispatch = (system / "Start-AriadneControl.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("fetch('/run'", page)

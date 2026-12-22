@@ -17,6 +17,10 @@ html.ariadne-page, body.ariadne-page {background-color:#030712;background-image:
 @media(min-width:1101px) and (max-width:1550px){.ariadne-page.has-ariadne-shell .home-shell{height:calc(100dvh - 100px);max-height:calc(1080px - 100px)}}
 
 .ariadne-primary-nav .vault-nav-link.vault-job-active{background:#24433d;color:#b4f4cc;border:1px solid #69d5a4;box-shadow:0 0 10px rgba(105,213,164,.18)}
+.ariadne-primary-nav .vault-nav-link[data-tone="active"]{color:#9aebef;border-color:#69d9df;background:#103039}
+.ariadne-primary-nav .vault-nav-link[data-tone="success"]{color:#a4efbf;border-color:#78e0a8;background:#123327}
+.ariadne-primary-nav .vault-nav-link[data-tone="review"]{color:#f3c571;border-color:#f3c571;background:#362b18}
+.ariadne-primary-nav .vault-nav-link[data-tone="error"]{color:#ff909b;border-color:#ff909b;background:#391e29}
 
 /* Keep the shell dimensions independent of workspace styles and viewport width. */
 :root{--ariadne-shell-height:108px}

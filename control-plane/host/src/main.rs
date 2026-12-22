@@ -1122,6 +1122,7 @@ struct AvatarOverlay {
     idle_webm_failed: bool,
     active_webm_asset: Option<PathBuf>,
     test_variant: Option<AvatarTestVariant>,
+    terminal_cue_frames: Option<Arc<AtomicUsize>>,
     enabled: bool,
     logged_missing: HashSet<String>,
 }
@@ -1323,6 +1324,7 @@ impl AvatarOverlay {
             idle_webm_failed: false,
             active_webm_asset: None,
             test_variant: None,
+            terminal_cue_frames: None,
             enabled: settings.enabled,
             logged_missing: HashSet::new(),
         })
@@ -1662,7 +1664,9 @@ impl AvatarOverlay {
                         self.state, return_state
                     ));
                     if return_state == "idle" {
-                        self.activity_status = None;
+                        if self.terminal_cue_frames.take().is_none() {
+                            self.activity_status = None;
+                        }
                     }
                     self.apply_state(&return_state);
                     self.start_presentation_dwell(&return_state, message_hwnd, None);
@@ -1799,7 +1803,8 @@ impl AvatarOverlay {
             generation,
             pending.clone(),
             remaining_paths,
-            self.test_variant.as_ref().map(|test| test.rendered_frames.clone()),
+            self.test_variant.as_ref().map(|test| test.rendered_frames.clone())
+                .or_else(|| self.terminal_cue_frames.clone()),
         ));
         self.idle_webm_stop = Some(stop);
         self.idle_webm_pending = Some(pending);
@@ -1875,6 +1880,11 @@ impl AvatarOverlay {
                     self.idle_webm_failed = true;
                     self.playback_status("Static", Some(&error));
                     self.stop_idle_webm("frame-render-failed");
+                    if self.terminal_cue_frames.take().is_some() {
+                        let status = self.activity_status.clone();
+                        self.request_state("idle", status.as_deref(), self.message_hwnd);
+                        return;
+                    }
                     self.finish_test_variant("failed");
                     self.render_fallback();
                 } else {
@@ -1884,13 +1894,24 @@ impl AvatarOverlay {
                     if let (Some(test), Some(count)) = (&self.test_variant, test_frame) {
                         test.rendered_frames.store(count, Ordering::Release);
                     }
+                    if let (Some(frames), Some(count)) = (&self.terminal_cue_frames, test_frame) {
+                        frames.store(count, Ordering::Release);
+                    }
                     if self.active_webm_asset.as_ref() != Some(&asset) {
                         self.active_webm_asset = Some(asset);
                         self.playback_status("Animated", None);
                     }
                 }
             }
-            Some(idle_webm::IdleWebmMessage::Completed) => self.finish_test_variant("completed"),
+            Some(idle_webm::IdleWebmMessage::Completed) => {
+                if self.terminal_cue_frames.take().is_some() {
+                    let status = self.activity_status.clone();
+                    self.stop_idle_webm("terminal-cue-complete");
+                    self.request_state("idle", status.as_deref(), self.message_hwnd);
+                } else {
+                    self.finish_test_variant("completed");
+                }
+            }
             Some(idle_webm::IdleWebmMessage::TestFrame(..)) => unreachable!(),
             Some(idle_webm::IdleWebmMessage::Failed(error)) => {
                 self.playback_status("Static", Some(&error));
@@ -1900,6 +1921,11 @@ impl AvatarOverlay {
                 );
                 self.idle_webm_failed = true;
                 self.stop_idle_webm("decode-failed");
+                if self.terminal_cue_frames.take().is_some() {
+                    let status = self.activity_status.clone();
+                    self.request_state("idle", status.as_deref(), self.message_hwnd);
+                    return;
+                }
                 self.finish_test_variant("failed");
                 self.render_fallback();
             }
@@ -3072,9 +3098,9 @@ fn process_events(
             UiEvent::Pipe(_) | UiEvent::CoreLaunched(_) | UiEvent::CoreAvailable | UiEvent::PresenceReadiness(_)
                 if HOST_EXIT_REQUESTED.load(Ordering::Acquire) => {},
             UiEvent::Pipe(message) if avatar.test_variant.is_some()
-                && matches!(message.kind.as_str(), "state" | "say" | "clear_status") => {},
+                && matches!(message.kind.as_str(), "state" | "say" | "clear_status" | "vault_terminal") => {},
             UiEvent::Pipe(message) if LAB_RUNNER_ACTIVE.load(Ordering::Acquire)
-                && matches!(message.kind.as_str(), "state" | "say" | "show" | "reload_avatar") => {},
+                && matches!(message.kind.as_str(), "state" | "say" | "show" | "reload_avatar" | "vault_terminal") => {},
             UiEvent::Pipe(message) => match message.kind.as_str() {
                 "test_variant" => {
                     if let (Some(state), Some(index), Some(id)) = (message.state.as_deref(), message.variant_index, message.run_id.as_deref()) {
@@ -3091,10 +3117,24 @@ fn process_events(
                 "launch_dungeon" => launch_dungeon(message, avatar, queue, runtime),
                 "state" => {
                     if let Some(state) = message.state.as_deref() {
+                        if avatar.terminal_cue_frames.take().is_some() {
+                            avatar.stop_idle_webm("terminal-cue-replaced");
+                        }
                         log_line(format!("avatar state event received: {} · {}", state, message.status.as_deref().unwrap_or("")));
                         avatar.request_state(state, message.status.as_deref(), message_hwnd);
                         if state == "speaking" {
                             avatar.begin_final_hold(message_hwnd);
+                        }
+                    }
+                }
+                "vault_terminal" => {
+                    if let Some(state @ ("success" | "warning" | "error")) = message.state.as_deref() {
+                        avatar.stop_idle_webm("terminal-cue-start");
+                        avatar.terminal_cue_frames = Some(Arc::new(AtomicUsize::new(0)));
+                        avatar.request_state(state, message.status.as_deref(), message_hwnd);
+                        avatar.render_current_state();
+                        if avatar.idle_webm_rx.is_none() && !avatar.presentation_hold_active {
+                            avatar.start_presentation_dwell(state, message_hwnd, Some("idle".into()));
                         }
                     }
                 }
