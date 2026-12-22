@@ -78,6 +78,7 @@ const IDLE_WEBM_FRAME_MESSAGE: u32 = WM_APP + 13;
 const TRAY_OPEN_MESSAGE: u32 = WM_APP + 14;
 const TRAY_MENU_MESSAGE: u32 = WM_APP + 15;
 const PRESENTATION_ADVANCE_MESSAGE: u32 = WM_APP + 16;
+const EXIT_READY_MESSAGE: u32 = WM_APP + 17;
 const ID_OPEN: usize = 1001;
 const ID_RESTART: usize = 1002;
 const ID_SHOW_AVATAR: usize = 1003;
@@ -127,6 +128,9 @@ const NIN_KEYSELECT_EVENT: u32 = 0x0401;
 
 static LAB_RUNNER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DUNGEON_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOST_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static EXIT_OFFLINE_FRAME: OnceLock<Instant> = OnceLock::new();
+static EXIT_OFFLINE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static TRAY_CALLBACK_MESSAGE: AtomicU32 = AtomicU32::new(0);
 
@@ -194,6 +198,7 @@ enum UiEvent {
     PresenceReadiness(bool),
     CoreUnavailable(String),
     CoreExited,
+    CoreStopped,
     LabRunnerClosed(bool),
     DungeonClosed,
 }
@@ -672,6 +677,7 @@ impl CoreSupervisor {
                             let _ = current.wait_rx.recv_timeout(Duration::from_secs(10));
                         }
                         log_line("Python core stopped during host shutdown");
+                        ui.push(UiEvent::CoreStopped);
                         break;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -686,6 +692,10 @@ impl CoreSupervisor {
 
     fn restart(&self) {
         let _ = self.commands.send(SupervisorCommand::Restart);
+    }
+
+    fn request_stop(&self) -> bool {
+        self.commands.send(SupervisorCommand::Stop).is_ok()
     }
 
     fn stop(mut self) {
@@ -1868,6 +1878,9 @@ impl AvatarOverlay {
                     self.finish_test_variant("failed");
                     self.render_fallback();
                 } else {
+                    if self.state == "offline" && HOST_EXIT_REQUESTED.load(Ordering::Acquire) {
+                        let _ = EXIT_OFFLINE_FRAME.set(Instant::now());
+                    }
                     if let (Some(test), Some(count)) = (&self.test_variant, test_frame) {
                         test.rendered_frames.store(count, Ordering::Release);
                     }
@@ -1999,6 +2012,9 @@ impl AvatarOverlay {
 
     fn render_fallback(&mut self) {
         let state = self.state.clone();
+        if state == "offline" && HOST_EXIT_REQUESTED.load(Ordering::Acquire) {
+            EXIT_OFFLINE_UNAVAILABLE.store(true, Ordering::Release);
+        }
         if self.render_state_asset(&state) {
             return;
         }
@@ -3053,6 +3069,8 @@ fn process_events(
 ) {
     for event in queue.drain() {
         match event {
+            UiEvent::Pipe(_) | UiEvent::CoreLaunched(_) | UiEvent::CoreAvailable | UiEvent::PresenceReadiness(_)
+                if HOST_EXIT_REQUESTED.load(Ordering::Acquire) => {},
             UiEvent::Pipe(message) if avatar.test_variant.is_some()
                 && matches!(message.kind.as_str(), "state" | "say" | "clear_status") => {},
             UiEvent::Pipe(message) if LAB_RUNNER_ACTIVE.load(Ordering::Acquire)
@@ -3155,7 +3173,31 @@ fn process_events(
                 log_line(format!("core unavailable: {}", reason));
                 avatar.set_state("offline");
             }
+            UiEvent::CoreExited if HOST_EXIT_REQUESTED.load(Ordering::Acquire) => {},
             UiEvent::CoreExited => avatar.set_state("offline"),
+            UiEvent::CoreStopped => {
+                if HOST_EXIT_REQUESTED.load(Ordering::Acquire) {
+                    let hwnd = message_hwnd.0 as isize;
+                    thread::spawn(move || {
+                        // Allow a short presentation even when the core stops immediately.
+                        // Bound the wait if decoding never produces a frame.
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        loop {
+                            if let Some(first_frame) = EXIT_OFFLINE_FRAME.get() {
+                                thread::sleep(Duration::from_millis(750).saturating_sub(first_frame.elapsed()));
+                                break;
+                            }
+                            if EXIT_OFFLINE_UNAVAILABLE.load(Ordering::Acquire) || Instant::now() >= deadline {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), EXIT_READY_MESSAGE, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
+            }
         }
     }
     let _ = supervisor;
@@ -3281,6 +3323,8 @@ fn run(origin: Instant) -> Result<(), String> {
                 }
             } else if message.hwnd == message_hwnd && message.message == PIPE_MESSAGE {
                 process_events(&queue, &mut avatar, &supervisor, &runtime_supervisor, message_hwnd);
+            } else if message.hwnd == message_hwnd && message.message == EXIT_READY_MESSAGE {
+                PostQuitMessage(0);
             } else if message.hwnd == message_hwnd && message.message == FINAL_IDLE_MESSAGE {
                 avatar.final_hold_expired(message.wParam.0 as u64);
             } else if message.hwnd == message_hwnd
@@ -3290,6 +3334,7 @@ fn run(origin: Instant) -> Result<(), String> {
             } else if message.hwnd == message_hwnd && message.message == IDLE_WEBM_FRAME_MESSAGE {
                 avatar.idle_webm_frame_tick(message.wParam.0 as u64);
             } else if message.hwnd == message_hwnd && message.message == WM_COMMAND {
+                if HOST_EXIT_REQUESTED.load(Ordering::Acquire) { continue; }
                 let command_id = message.wParam.0 & 0xffff;
                 tray_log_line(format!("tray menu command selected: id={}", command_id));
                 match command_id {
@@ -3311,10 +3356,11 @@ fn run(origin: Instant) -> Result<(), String> {
                     }
                     ID_EXIT => {
                         tray_log_line("tray menu Exit Ariadne selected");
+                        HOST_EXIT_REQUESTED.store(true, Ordering::Release);
                         avatar.set_state("offline");
-                        tray_log_line("shutdown state shown; waiting for orderly workload cleanup");
-                        thread::sleep(Duration::from_millis(750));
-                        PostQuitMessage(0)
+                        tray_log_line("Offline presentation started; waiting for orderly workload cleanup");
+                        // Keep pumping avatar frames while the supervisor shuts down the core.
+                        if !supervisor.request_stop() { PostQuitMessage(0); }
                     }
                     _ => {}
                 }
@@ -3366,6 +3412,18 @@ mod tests {
     };
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn exit_requests_stop_without_waiting_and_restart_remains_distinct() {
+        let (commands, received) = std::sync::mpsc::channel();
+        let supervisor = super::CoreSupervisor { commands, join: None };
+        supervisor.restart();
+        assert!(matches!(received.try_recv(), Ok(super::SupervisorCommand::Restart)));
+        assert!(supervisor.request_stop());
+        assert!(matches!(received.try_recv(), Ok(super::SupervisorCommand::Stop)));
+        drop(received);
+        assert!(!supervisor.request_stop());
+    }
 
     #[test]
     fn startup_readiness_does_not_report_offline_while_starting() {
