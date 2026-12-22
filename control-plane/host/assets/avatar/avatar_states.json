@@ -21,10 +21,26 @@
   "animations": {
     "idle": "ariadne_idle_small.webm",
     "loading_model": "ariadne_loading_model_34e906094d9998bc.webm",
-    "reading": "ariadne_reading_22f0167c177218d8.webm"
+    "reading": "ariadne_reading_22f0167c177218d8.webm",
+    "working": "ariadne_working_4e21e06626a494c2.webm"
   },
   "animation_labels": {
     "loading_model": "Ariadne Standing and concentrating.webm",
-    "reading": "Ariadne Standing and reading-1.webm"
+    "reading": "Ariadne Standing and reading-1.webm",
+    "working": "Ariadne Working 1.webm"
+  },
+  "animation_variants": {
+    "working": [
+      "ariadne_working_4e21e06626a494c2.webm",
+      "ariadne_working_922952fa775f8a6f.webm",
+      "ariadne_working_81d7a5f788cd359c.webm"
+    ]
+  },
+  "animation_variant_labels": {
+    "working": [
+      "Ariadne Working 1.webm",
+      "Ariadne Working 2.webm",
+      "Ariadne Working 3.webm"
+    ]
   }
 }
