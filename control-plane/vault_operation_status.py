@@ -56,10 +56,9 @@ def presentation(job):
         detail = (f"{result.get('total_records')} processed · {result.get('accepted', 0)} accepted · {review} require manual review"
                   if "total_records" in result else f"{name} finished")
         speech = "Finished! You can now leave this page."
+        # The operation completed. Outstanding reviews have their own live queue.
         if review:
-            tone, avatar = "review", "warning"
-            speech = (f"Finished! {review} documents need manual review." if review != 1
-                      else "Finished! One document needs manual review.")
+            speech = "Finished! Review the outstanding records in the Vault Review Queue."
         if action in {"ingest", "full_rebuild"}:
             if release.get("verified") is True:
                 detail += "\nResources released. Safe to leave this page."

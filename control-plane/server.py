@@ -11584,6 +11584,15 @@ def operational_state_payload(status: dict | None = None) -> dict[str, object]:
     return projection
 
 
+import vault_review_bridge
+
+
+def vault_review_config():
+    return (VAULT_CODE_SYSTEM, VAULT_ROOT, ROOT, VAULT_INGESTION_MODEL,
+            VAULT_INGESTION_CONTEXT_TOKENS, int(VAULT_RUNTIME["ingestion_output_tokens"]), OLLAMA_URL,
+            VAULT_RUNTIME["embedding_model"], VAULT_RUNTIME["embedding_context_tokens"])
+
+
 class AriadneHandler(BaseHTTPRequestHandler):
     server_version = "AriadneLocal/0.1"
 
@@ -12170,6 +12179,25 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if path == "/api/oracle/models":
             self.send_json(oracle_model_catalogue())
             return
+        if path in {"/api/vault/review", "/api/vault/review/detail", "/api/vault/review/job", "/api/vault/review/history"}:
+            try:
+                query = parse_qs(urlparse(self.path).query)
+                config = vault_review_config()
+                if path.endswith("/detail"):
+                    key = query.get("key", [""])[0]
+                    if not re.fullmatch(r"[a-f0-9]{64}", key):
+                        raise ValueError("Invalid review key.")
+                    result = vault_review_bridge.read(*config, "detail", "--key", key)
+                elif path.endswith("/history"):
+                    result = vault_review_bridge.read(*config, "history")
+                elif path.endswith("/job"):
+                    result = vault_review_bridge.status(query.get("id", [""])[0])
+                else:
+                    result = vault_review_bridge.listing(config)
+                self.send_json({"ok": True, "data": result})
+            except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                self.send_json({"ok": False, "message": str(exc)}, 503)
+            return
         if path == "/api/vault/evidence":
             self.send_json(vault_evidence_payload())
             return
@@ -12726,6 +12754,13 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self.read_json()
+            if path == "/api/vault/review/resolve":
+                try:
+                    job = vault_review_bridge.start(vault_review_config(), body.get("key"), body.get("action"))
+                    self.send_json({"ok": True, "job_id": job}, 202)
+                except (ValueError, RuntimeError) as exc:
+                    self.send_json({"ok": False, "message": str(exc)}, 409)
+                return
             if path == '/api/media/defaults':
                 if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ('creator', 'project')):
                     self.send_json({'ok': False, 'message': 'Creator and project must be text.'}, 400)

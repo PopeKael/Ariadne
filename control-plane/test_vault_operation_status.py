@@ -32,7 +32,7 @@ class VaultOperationStatusTests(unittest.TestCase):
         self.assertEqual(presentation(job)["tone"], "success")
         job["result"].update(accepted=17, manual_review=2)
         view = presentation(job)
-        self.assertEqual(view["tone"], "review")
+        self.assertEqual(view["tone"], "success")
         self.assertIn("2 require manual review", view["detail"])
         self.assertIn("Resources released", view["detail"])
         job["resource_release"]["verified"] = False
@@ -84,8 +84,8 @@ class VaultOperationStatusTests(unittest.TestCase):
                  patch.object(server, "emit_host_state") as state, patch.object(server, "emit") as terminal:
                 server._monitor_vault_operation("sim")
             self.assertEqual(state.call_count, 5)
-            terminal.assert_called_once_with("vault_terminal", state="warning",
-                                             status="Finished! 2 documents need manual review.")
+            terminal.assert_called_once_with("vault_terminal", state="success",
+                                             status="Finished! Review the outstanding records in the Vault Review Queue.")
             self.assertEqual(store.read()["state"], "complete")
             self.assertTrue(store.read()["resource_release"]["verified"])
 

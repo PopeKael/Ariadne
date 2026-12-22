@@ -538,6 +538,86 @@ async function controlVaultJob(button) {
   }
 }
 
+function setupReviewQueue() {
+  const el = id => document.getElementById(id);
+  let selected = null, busy = false;
+  const status = text => { el("review-status").textContent = text; };
+  async function api(path, body) {
+    const response = await fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {cache:"no-store"});
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.message || "Review request failed.");
+    return data;
+  }
+  async function load() {
+    try {
+      const rows = (await api("/api/vault/review")).data;
+      el("review-count").textContent = rows.length + " outstanding";
+      el("review-nav").textContent = "Review Queue (" + rows.length + ")";
+      el("review-list").replaceChildren();
+      for (const row of rows) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "secondary-button";
+        button.textContent = row.title;
+        button.addEventListener("click", () => void inspect(row.key));
+        el("review-list").append(button);
+      }
+      if (selected && !rows.some(r => r.key === selected)) {
+        selected = null; el("review-detail").hidden = true;
+      }
+      status(rows.length ? "Select a source to inspect its evidence and available actions." : "No outstanding reviews.");
+    } catch (error) { status(error.message); el("review-count").textContent = "Unavailable"; }
+  }
+  async function inspect(key) {
+    if (busy) return;
+    status("Loading source…");
+    try {
+      const row = (await api("/api/vault/review/detail?key=" + key)).data;
+      selected = key;
+      el("review-detail-title").textContent = row.title;
+      el("review-date").textContent = row.date || "Date not recorded";
+      el("review-explanation").textContent = row.explanation;
+      el("review-recommendation").textContent = row.recommendation;
+      el("review-source").textContent = row.source;
+      el("review-evidence").textContent = JSON.stringify(row.evidence, null, 2);
+      el("review-detail").hidden = false;
+      status("Source loaded.");
+      el("review-detail").scrollIntoView({block:"nearest"});
+    } catch (error) { status(error.message); }
+  }
+  function controls(disabled) {
+    document.querySelectorAll("[data-review-action], #review-refresh, #review-list button").forEach(b => b.disabled = disabled);
+  }
+  document.querySelectorAll("[data-review-action]").forEach(button => button.addEventListener("click", async () => {
+    if (!selected || busy) return;
+    const action = button.dataset.reviewAction;
+    if (action === "archive" && !window.confirm("Archive this source outside active retrieval? The original will be preserved.")) return;
+    if (action === "retain" && !window.confirm("Index the original source without AI enrichment? Incremental indexing may use the configured embedding service.")) return;
+    if (action === "retry" && !window.confirm("Retry extraction for this source only? Successful extraction will be indexed.")) return;
+    busy = true; controls(true); status("Review operation in progress…");
+    try {
+      const job = await api("/api/vault/review/resolve", {key:selected, action});
+      let result;
+      do {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        result = (await api("/api/vault/review/job?id=" + job.job_id)).data;
+      } while (result.state === "running");
+      await load();
+      status(result.message);
+      window.dispatchEvent(new CustomEvent("ariadne:review-refresh"));
+    } catch (error) { status(error.message); }
+    finally { busy = false; controls(false); }
+  }));
+  el("review-history").parentElement.addEventListener("toggle", async event => {
+    if (!event.target.open) return;
+    try { el("review-history").textContent = JSON.stringify((await api("/api/vault/review/history")).data, null, 2); }
+    catch (error) { el("review-history").textContent = error.message; }
+  });
+  el("review-refresh").addEventListener("click", () => void load());
+  window.addEventListener("ariadne:vault-refresh", () => void load());
+  void load();
+}
+
 function setupVaultPageControls() {
   document.querySelector("#vault-dismiss-completion")?.addEventListener("click", () => {
     document.querySelector("#knowledge-vault")?.scrollIntoView({block:"start"});
@@ -772,6 +852,7 @@ async function confirmCleanupApply() {
   void refreshEvidence();
 })();
 
+  setupReviewQueue();
   setupVaultControls();
   setupVaultPageControls();
   void startVaultSession("knowledge-vault");

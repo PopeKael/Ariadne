@@ -116,3 +116,8 @@
 .vault-extra .status-moved .cleanup-report-status{color:#76dda4}
 .vault-extra .status-duplicate .cleanup-report-status{color:#e1b879}
 @media(max-width:700px){.vault-extra .cleanup-run-summary{grid-template-columns:1fr 1fr}}
+
+.review-list{display:flex;flex-wrap:wrap;gap:.5rem;max-height:16rem;overflow:auto;margin:1rem 0}
+#review-detail pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:28rem;overflow:auto;background:#0a1524;padding:1rem;border-radius:.5rem}
+#review-detail details{margin:.75rem 0}
+#review-detail button{padding:.55rem .8rem}

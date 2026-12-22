@@ -112,18 +112,39 @@
   modelTrigger.addEventListener("click",()=>{panel.hidden=!panel.hidden;modelTrigger.setAttribute("aria-expanded",String(!panel.hidden));if(!panel.hidden)void loadModelControl()});document.addEventListener("click",event=>{if(!modelWrap.contains(event.target)){panel.hidden=true;modelTrigger.setAttribute("aria-expanded","false")}});
   apply.addEventListener("click",async()=>{const model=select.value;if(!model)return;apply.disabled=true;status.className="ariadne-model-status";status.textContent=`Ariadne is loading ${model}…`;try{const response=await fetch("/api/model-control/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model})}),payload=await response.json();if(!response.ok||!payload.ok)throw new Error(payload.message||`HTTP ${response.status}`);status.className="ariadne-model-status success";status.textContent=payload.message;invalidateModelControl();await Promise.all([loadModelControl(),loadRuntime()])}catch(error){status.className="ariadne-model-status error";status.textContent=error.message}finally{apply.disabled=!select.options.length}});
   const vaultLink = nav.querySelector(".vault-nav-link");
-  function showVaultOperation(job) {
+  let reviewCount = null;
+  let lastVaultJob = null;
+  function renderVaultLink() {
+    const job = lastVaultJob;
     const state = job?.state;
     const view = job?.presentation;
     const active = ["starting", "running", "pausing", "stopping", "releasing"].includes(state);
     const recoverable = ["paused", "interrupted", "stopped"].includes(state);
-    const label = active ? "Working" : recoverable ? (state === "paused" ? "Paused" : "Stopped")
-      : state === "complete" ? (view?.tone === "review" ? "Review" : "Finished")
-      : state === "error" ? "Failed" : null;
-    vaultLink.textContent = label ? `Vault: ${label}` : "Vault";
+    const label = active ? "Working" : recoverable ? (state === "paused" ? "Paused" : "Stopped") : state === "error" ? "Failed" : null;
+    vaultLink.textContent = label ? `Vault: ${label}` : reviewCount > 0 ? `Vault: Review (${reviewCount})` : "Vault";
+    vaultLink.href = reviewCount > 0 && !label ? "/knowledge-vault#review-queue" : "/knowledge-vault";
     vaultLink.classList.toggle("vault-job-active", active || recoverable);
-    vaultLink.dataset.tone = view?.tone || "quiet";
-    vaultLink.title = view ? `${view.title} · ${view.detail}` : "Open Knowledge Vault";
+    vaultLink.dataset.tone = label ? (view?.tone || "active") : reviewCount > 0 ? "review" : "quiet";
+    vaultLink.title = label && view ? `${view.title} · ${view.detail}` : reviewCount > 0 ? `${reviewCount} outstanding Vault records. Open Review Queue.` : "Open Knowledge Vault";
+  }
+  async function refreshReviewCount() {
+    try {
+      const response = await fetch("/api/vault/review", {cache:"no-store"});
+      const result = await response.json();
+      if (!response.ok || !result.ok) throw new Error("Review queue unavailable");
+      reviewCount = result.data.length;
+      renderVaultLink();
+    } catch (_) {
+      vaultLink.title = "Review queue status unavailable. Open Knowledge Vault to check.";
+    }
+  }
+  window.addEventListener("ariadne:review-refresh", refreshReviewCount);
+  window.addEventListener("focus", refreshReviewCount);
+  window.setInterval(refreshReviewCount, 60000);
+  void refreshReviewCount();
+  function showVaultOperation(job) {
+    lastVaultJob = job;
+    renderVaultLink();
   }
   window.addEventListener("ariadne:vault-operation", event => showVaultOperation(event.detail));
   window.addEventListener("ariadne:runtime", event => {
