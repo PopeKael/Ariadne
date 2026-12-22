@@ -24,6 +24,15 @@
     "reading": "ariadne_reading_22f0167c177218d8.webm",
     "working": "ariadne_working_4e21e06626a494c2.webm"
   },
+  "geometry": {
+    "ariadne_idle_small.webm": {"reference_height": 300, "ground_x": 0.5, "ground_y": 0.97, "scale": 1.04},
+    "ariadne_idle.webm": {"reference_height": 1376, "ground_x": 0.5, "ground_y": 0.97, "scale": 1.04},
+    "ariadne_loading_model_34e906094d9998bc.webm": {"reference_height": 1344, "ground_x": 0.5, "ground_y": 0.988},
+    "ariadne_reading_22f0167c177218d8.webm": {"reference_height": 1344, "ground_x": 0.5, "ground_y": 0.991},
+    "ariadne_working_4e21e06626a494c2.webm": {"reference_height": 1344, "ground_x": 0.5, "ground_y": 0.994},
+    "ariadne_working_922952fa775f8a6f.webm": {"reference_height": 1344, "ground_x": 0.5, "ground_y": 0.994},
+    "ariadne_working_81d7a5f788cd359c.webm": {"reference_height": 1344, "ground_x": 0.5, "ground_y": 0.994}
+  },
   "animation_labels": {
     "loading_model": "Ariadne Standing and concentrating.webm",
     "reading": "Ariadne Standing and reading-1.webm",

@@ -18,7 +18,7 @@ const WEBM_ALPHA_BLOCK_ID: u64 = 1;
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_nanos(33_333_333);
 
 pub enum IdleWebmMessage {
-    Frame(RgbaImage, PathBuf),
+    Frame(RgbaImage, PathBuf, (u32, u32)),
     Failed(String),
 }
 
@@ -215,7 +215,7 @@ impl IdleWebmPlayback {
                 return Ok(());
             }
             if Instant::now() < next {
-                match sender.try_send(IdleWebmMessage::Frame(frame, clip.path.clone())) {
+                match sender.try_send(IdleWebmMessage::Frame(frame, clip.path.clone(), (clip.decoder.width, clip.decoder.height))) {
                     Ok(()) | Err(TrySendError::Full(_)) => {
                         notify_frame_message(host_hwnd, generation, pending)
                     }

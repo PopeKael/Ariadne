@@ -87,6 +87,29 @@ const HOST_MUTEX: PCWSTR = w!("Local\\AriadneHost");
 const CREATE_NO_WINDOW_FLAGS: u32 = 0x0800_0000;
 const TRAY_GUID: GUID = GUID::from_u128(0x9b1f5e23_7b83_4f39_a7c8_5e3e4f2ad6b1);
 const AVATAR_MAX_HEIGHT: u32 = 300;
+const AVATAR_VIEW_WIDTH: u32 = 400;
+const AVATAR_VIEW_HEIGHT: u32 = 360;
+const AVATAR_GROUND_Y: i32 = 340;
+const AVATAR_BUBBLE_WIDTH: u32 = 180;
+
+#[derive(Debug, PartialEq)]
+struct AvatarPlacement { width: u32, height: u32, left: i32, top: i32 }
+
+fn avatar_placement(width: u32, height: u32, geometry: AvatarGeometry) -> AvatarPlacement {
+    let scale = AVATAR_MAX_HEIGHT as f32 * geometry.scale / geometry.reference_height;
+    let scaled_width = (width as f32 * scale).round().max(1.0) as u32;
+    let scaled_height = (height as f32 * scale).round().max(1.0) as u32;
+    AvatarPlacement {
+        width: scaled_width,
+        height: scaled_height,
+        left: AVATAR_VIEW_WIDTH as i32 / 2 - (scaled_width as f32 * geometry.ground_x).round() as i32,
+        top: AVATAR_GROUND_Y - (scaled_height as f32 * geometry.ground_y).round() as i32,
+    }
+}
+
+fn avatar_window_origin(ground: &AvatarPosition, bubble_height: u32) -> (i32, i32) {
+    (ground.x - AVATAR_VIEW_WIDTH as i32 / 2, ground.y - AVATAR_GROUND_Y - bubble_height as i32)
+}
 const BUBBLE_MAX_HEIGHT: u32 = 50;
 const FINAL_STATE_HOLD_SECONDS: u64 = 15;
 const MAX_PENDING_PRESENTATION_STATES: usize = 3;
@@ -115,7 +138,20 @@ struct AvatarManifest {
     animations: HashMap<String, String>,
     #[serde(default)]
     animation_variants: HashMap<String, Vec<Option<String>>>,
+    #[serde(default)]
+    geometry: HashMap<String, AvatarGeometry>,
 }
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+struct AvatarGeometry {
+    reference_height: f32,
+    ground_x: f32,
+    ground_y: f32,
+    #[serde(default = "default_avatar_scale")]
+    scale: f32,
+}
+
+fn default_avatar_scale() -> f32 { 1.0 }
 
 #[derive(Debug, Deserialize, Default)]
 struct AriadneConfiguration {
@@ -954,6 +990,7 @@ fn load_manifest(asset_root: &Path) -> AvatarManifest {
                 states: HashMap::new(),
                 animations: HashMap::new(),
                 animation_variants: HashMap::new(),
+                geometry: HashMap::new(),
             }
         }
     }
@@ -1025,6 +1062,8 @@ fn find_asset_root(exe: &Path, project_root: &Path) -> PathBuf {
 struct AvatarPosition {
     x: i32,
     y: i32,
+    #[serde(default)]
+    anchor_version: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1299,13 +1338,15 @@ impl AvatarOverlay {
     }
 
     fn apply_position(&mut self, x: i32, y: i32, persist: bool) {
-        let (x, y) = clamp_position_to_work_area(
-            x,
-            y,
-            self.rendered_width.max(1),
-            self.rendered_height.max(1),
-        );
-        self.position = AvatarPosition { x, y };
+        let ground_y = y + self.rendered_height as i32 - (AVATAR_VIEW_HEIGHT as i32 - AVATAR_GROUND_Y);
+        let ground_x = x + AVATAR_VIEW_WIDTH as i32 / 2;
+        let (left, top) = clamp_position_to_work_area(ground_x - 90, ground_y - AVATAR_GROUND_Y, 180, AVATAR_GROUND_Y as u32);
+        self.position = AvatarPosition {
+            x: left + 90,
+            y: top + AVATAR_GROUND_Y,
+            anchor_version: 1,
+        };
+        let (x, y) = avatar_window_origin(&self.position, self.rendered_height.saturating_sub(AVATAR_VIEW_HEIGHT));
         self.position_saved = true;
         if persist {
             save_position(&self.position);
@@ -1330,8 +1371,8 @@ impl AvatarOverlay {
                 self.drag = Some(AvatarDrag {
                     start_x: point.x,
                     start_y: point.y,
-                    anchor_x: point.x - self.position.x,
-                    anchor_y: point.y - self.position.y,
+                    anchor_x: point.x - avatar_window_origin(&self.position, self.rendered_height.saturating_sub(AVATAR_VIEW_HEIGHT)).0,
+                    anchor_y: point.y - avatar_window_origin(&self.position, self.rendered_height.saturating_sub(AVATAR_VIEW_HEIGHT)).1,
                     mode: AvatarInteractionMode::PotentialClick,
                 });
                 let _ = SetCapture(self.hwnd);
@@ -1756,7 +1797,7 @@ impl AvatarOverlay {
             return;
         }
         match latest {
-            Some(idle_webm::IdleWebmMessage::Frame(image, asset)) => {
+            Some(idle_webm::IdleWebmMessage::Frame(image, asset, source_dimensions)) => {
                 self.idle_webm_frame_ticks = self.idle_webm_frame_ticks.wrapping_add(1);
                 if self.idle_webm_frame_ticks % 30 == 0 {
                     log_line(format!(
@@ -1766,7 +1807,7 @@ impl AvatarOverlay {
                 }
                 // Filmora's WebM metadata marks this alpha stream as
                 // premultiplied; do not multiply the edge colours twice.
-                if let Err(error) = self.render_rgba(image, true) {
+                if let Err(error) = self.render_rgba(image, true, &asset, source_dimensions) {
                     self.log_missing_once(
                         "idle-webm-render".into(),
                         format!("idle WebM frame render failed; using PNG fallback: {error}"),
@@ -2037,10 +2078,11 @@ impl AvatarOverlay {
         let image = image::open(path)
             .map_err(|error| error.to_string())?
             .to_rgba8();
-        self.render_rgba(image, false)
+        let dimensions = image.dimensions();
+        self.render_rgba(image, false, path, dimensions)
     }
 
-    fn render_rgba(&mut self, mut image: image::RgbaImage, already_premultiplied: bool) -> Result<(), String> {
+    fn render_rgba(&mut self, mut image: image::RgbaImage, already_premultiplied: bool, path: &Path, source_dimensions: (u32, u32)) -> Result<(), String> {
         let (source_width, source_height) = image.dimensions();
         if source_width == 0
             || source_height == 0
@@ -2055,9 +2097,25 @@ impl AvatarOverlay {
         if !already_premultiplied {
             premultiply_rgba(&mut image);
         }
-        let (width, height) = scaled_avatar_dimensions(source_width, source_height);
+        let filename = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        let geometry = self.manifest.geometry.get(filename).copied().unwrap_or(AvatarGeometry {
+            reference_height: if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("webm")) { 1344.0 } else { 1536.0 },
+            ground_x: 0.5, ground_y: 1.0, scale: 1.0,
+        });
+        if !geometry.reference_height.is_finite() || geometry.reference_height <= 0.0
+            || !geometry.scale.is_finite() || geometry.scale <= 0.0
+            || !geometry.ground_x.is_finite() || !geometry.ground_y.is_finite()
+            || !(0.0..=1.0).contains(&geometry.ground_x) || !(0.0..=1.0).contains(&geometry.ground_y) {
+            return Err(format!("invalid avatar geometry for {filename}"));
+        }
+        let placement = avatar_placement(source_dimensions.0, source_dimensions.1, geometry);
+        if placement.width > 2048 || placement.height > 2048 {
+            return Err("avatar geometry exceeds render limit".into());
+        }
+        let width = AVATAR_VIEW_WIDTH;
+        let height = AVATAR_VIEW_HEIGHT;
         let mut image =
-            image::imageops::resize(&image, width, height, image::imageops::FilterType::Lanczos3);
+            image::imageops::resize(&image, placement.width, placement.height, image::imageops::FilterType::Lanczos3);
         // Lanczos can overshoot at a hard alpha boundary. Keep the DIB in a
         // valid premultiplied representation, including fully transparent
         // pixels, before handing it to UpdateLayeredWindow.
@@ -2065,7 +2123,7 @@ impl AvatarOverlay {
         if !already_premultiplied {
             log_line("avatar alpha pipeline: premultiplied-before-resize, clamped-after-resize");
         }
-        let bubble_height = self.status_text.as_deref().map(|s| unsafe { measured_bubble_height(width, s) }).unwrap_or(0);
+        let bubble_height = self.status_text.as_deref().map(|s| unsafe { measured_bubble_height(AVATAR_BUBBLE_WIDTH, s) }).unwrap_or(0);
         let total_height = layout_height(height, bubble_height);
         self.rendered_width = width;
         self.rendered_height = total_height;
@@ -2084,11 +2142,13 @@ impl AvatarOverlay {
         let mut bgra = vec![0u8; (width * total_height * 4) as usize];
         self.hit_alpha = vec![0u8; (width * total_height) as usize];
         if bubble_height > 0 {
+            let bubble_left = (width - AVATAR_BUBBLE_WIDTH) / 2;
             for y in 0..bubble_height {
-                for x in 0..width {
-                    if !rounded_bubble_pixel_inside(x, y, width, bubble_height) {
+                for local_x in 0..AVATAR_BUBBLE_WIDTH {
+                    if !rounded_bubble_pixel_inside(local_x, y, AVATAR_BUBBLE_WIDTH, bubble_height) {
                         continue;
                     }
+                    let x = local_x + bubble_left;
                     let offset = ((y * width + x) * 4) as usize;
                     bgra[offset..offset + 4].copy_from_slice(&[
                         premultiply_channel(BUBBLE_BACKGROUND_BGRA[0], BUBBLE_BACKGROUND_BGRA[3]),
@@ -2101,8 +2161,11 @@ impl AvatarOverlay {
             }
         }
         for (index, pixel) in image.pixels().enumerate() {
-            let x = (index as u32) % width;
-            let y = (index as u32) / width + bubble_height;
+            let x = (index as u32 % placement.width) as i32 + placement.left;
+            let body_y = (index as u32 / placement.width) as i32 + placement.top;
+            if x < 0 || x >= width as i32 || body_y < 0 || body_y >= height as i32 { continue; }
+            let x = x as u32;
+            let y = body_y as u32 + bubble_height;
             let offset = ((y * width + x) * 4) as usize;
             bgra[offset..offset + 4].copy_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
             self.hit_alpha[(y * width + x) as usize] = pixel[3];
@@ -2152,7 +2215,7 @@ impl AvatarOverlay {
                 );
                 if !font.is_invalid() {
                     let old_font = SelectObject(dc, font.into());
-                    let margin = BUBBLE_HORIZONTAL_PADDING.min(width / 2) as i32;
+                    let margin = ((width - AVATAR_BUBBLE_WIDTH) / 2 + BUBBLE_HORIZONTAL_PADDING) as i32;
                     let mut text_rect = RECT {
                         left: margin,
                         top: 6,
@@ -2174,19 +2237,18 @@ impl AvatarOverlay {
             }
             let source = POINT { x: 0, y: 0 };
             if !self.position_saved {
-                let x = GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN)
-                    - width as i32
-                    - 32;
-                let y = GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN)
-                    - total_height as i32
-                    - 64;
-                self.apply_position(x, y, true);
-            } else {
-                self.apply_position(self.position.x, self.position.y, false);
+                self.position = AvatarPosition {
+                    x: GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN) - 116,
+                    y: GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN) - 64,
+                    anchor_version: 1,
+                };
+                self.position_saved = true;
+                save_position(&self.position);
             }
+            let (window_x, window_y) = avatar_window_origin(&self.position, bubble_height);
             let mut destination = POINT {
-                x: self.position.x,
-                y: self.position.y,
+                x: window_x,
+                y: window_y,
             };
             let size = windows::Win32::Foundation::SIZE {
                 cx: width as i32,
@@ -2230,11 +2292,17 @@ fn position_path() -> PathBuf {
 }
 
 fn load_position() -> (AvatarPosition, bool) {
-    let Some(position) = fs::read_to_string(position_path())
+    let Some(mut position) = fs::read_to_string(position_path())
         .ok()
         .and_then(|text| serde_json::from_str::<AvatarPosition>(&text).ok()) else {
         return (AvatarPosition::default(), false);
     };
+    if position.anchor_version == 0 {
+        // Legacy coordinates were the top-left of the 168x300 idle canvas.
+        position.x += 84;
+        position.y += 300;
+        position.anchor_version = 1;
+    }
     (position, true)
 }
 
@@ -3302,6 +3370,34 @@ mod tests {
     #[test]
     fn short_assets_keep_their_natural_dimensions() {
         assert_eq!(scaled_avatar_dimensions(240, 180), (240, 180));
+    }
+
+    #[test]
+    fn standing_and_crouching_share_scale_and_ground() {
+        let geometry = super::AvatarGeometry { reference_height: 1344.0, ground_x: 0.5, ground_y: 1.0, scale: 1.0 };
+        let standing = super::avatar_placement(768, 1344, geometry);
+        let crouching = super::avatar_placement(900, 900, geometry);
+        assert_eq!(standing.height, 300);
+        assert!(crouching.height < standing.height);
+        for pose in [standing, crouching] {
+            assert!((pose.left as f32 + pose.width as f32 * 0.5 - super::AVATAR_VIEW_WIDTH as f32 * 0.5).abs() <= 0.5);
+            assert_eq!(pose.top + pose.height as i32, super::AVATAR_GROUND_Y);
+            assert!((pose.width as f32 / pose.height as f32 - if pose.height == 300 { 768.0 / 1344.0 } else { 1.0 }).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn ground_anchor_survives_bubble_and_animation_changes() {
+        let ground = super::AvatarPosition { x: -300, y: 900, anchor_version: 1 };
+        for bubble in [0, 28, 50, 120] {
+            let (x, y) = super::avatar_window_origin(&ground, bubble);
+            assert_eq!(x + super::AVATAR_VIEW_WIDTH as i32 / 2, ground.x);
+            assert_eq!(y + bubble as i32 + super::AVATAR_GROUND_Y, ground.y);
+        }
+        let calibrated = super::avatar_placement(768, 1344, super::AvatarGeometry {
+            reference_height: 1344.0, ground_x: 0.6, ground_y: 0.97, scale: 1.04,
+        });
+        assert!((calibrated.top as f32 + calibrated.height as f32 * 0.97 - super::AVATAR_GROUND_Y as f32).abs() <= 0.5);
     }
 
     #[test]
