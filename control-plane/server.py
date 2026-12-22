@@ -434,7 +434,7 @@ DEPLOYMENT_MODE_CONFIG = {
         "display": "DEV · LOCAL",
         "environment": "dev",
         "available": False,
-        "availability_detail": "Manual local DEV is unavailable from Ariadne; Docker is build/deploy-only.",
+        "availability_detail": "Manual local DEV is unavailable from Ariadne.",
         "signal_url": os.environ.get("ARIADNE_DEV_SIGNAL_SERVICE_URL", "http://localhost:18788").rstrip("/"),
         "discovery_url": os.environ.get("ARIADNE_DEV_DISCOVERY_SERVICE_URL", "http://localhost:18789").rstrip("/"),
         "signal_instance": "local-dev-signal",
@@ -446,7 +446,7 @@ DEPLOYMENT_MODE_CONFIG = {
 DEPLOYMENT_MODE_LOCK = threading.RLock()
 DEPLOYMENT_TRANSITION_LOCK = threading.Lock()
 DEPLOYMENT_TRANSITION_STATE = "ready"
-DEPLOYMENT_TRANSITION_DETAIL = "RUN · HERA is active."
+DEPLOYMENT_TRANSITION_DETAIL = "RUN selected."
 ACTIVE_DEPLOYMENT_MODE = "RUN"
 DEV_REFRESH_THREAD: threading.Thread | None = None
 DEV_REFRESH_LOCK = threading.Lock()
@@ -1748,7 +1748,7 @@ def set_deployment_mode(mode: str, *, legacy_interactive: bool = False) -> dict[
             if not run_briefing.get("ok"):
                 raise RuntimeError(str(run_briefing.get("message") or "Hera Signal briefing could not be refreshed."))
             _activate_deployment_mode("RUN")
-            detail = "RUN · HERA is active; production data verified. Docker was not touched."
+            detail = "RUN · HERA production data verified."
         if not background_refresh:
             _set_deployment_transition("ready", detail)
             _send_avatar_event_async(lambda: emit_state("success"))
@@ -1774,9 +1774,8 @@ def reset_deployment_mode_for_shutdown() -> None:
         ACTIVE_PROFILE = "RUN"
         SIGNAL_SERVICE_CLIENT = SIGNAL_SERVICE_CLIENTS["RUN"]
         SIGNAL_SERVICE_CLIENT.clear_cache()
-    _set_deployment_transition("ready", "RUN · HERA is the next startup mode; Docker was not touched.")
+    _set_deployment_transition("ready", "RUN is selected for the next startup.")
     _send_avatar_event_async(lambda: emit_state("idle"))
-    _send_avatar_event_async(lambda: emit_say("RUN · HERA is active; Docker was not touched."))
 
 
 def _set_shutdown_status(state: str, message: str) -> None:
@@ -5773,7 +5772,7 @@ def shutdown_all_workloads(*, stop_server: bool = True) -> None:
 
         _set_shutdown_status(
             "complete",
-            "Ariadne workloads stopped; Docker was not touched.",
+            "Ariadne workloads stopped.",
         )
     except Exception as exc:
         print(f"[shutdown] cleanup failed: {exc}", flush=True)

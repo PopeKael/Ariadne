@@ -262,8 +262,20 @@ function renderHealth(payload) {
   const deployment = payload.deployment || {};
   const modeBadge = document.querySelector("#deployment-mode-badge");
   if (modeBadge) {
-    modeBadge.textContent = deployment.display || "RUN · HERA";
-    modeBadge.title = deployment.transition_detail || "";
+    const mode = deployment.mode || "RUN";
+    const signals = payload.signal_service || {};
+    const matchingReady = signals.semantic?.state === "healthy" && signals.state === "healthy";
+    modeBadge.replaceChildren(document.createElement("i"), document.createTextNode(`${mode} · WEB READY`));
+    modeBadge.title = `Ariadne web interface is responding. Hera signals ${matchingReady ? "and matching are ready" : "are still waiting for readiness"}. Open system details.`;
+    let heraBadge = document.querySelector("#hera-readiness");
+    if (!heraBadge) {
+      heraBadge = el("span", "local-badge");
+      heraBadge.id = "hera-readiness";
+      heraBadge.setAttribute("role", "status");
+      modeBadge.after(heraBadge);
+    }
+    heraBadge.replaceChildren(document.createElement("i"), document.createTextNode(`HERA SIGNALS · ${matchingReady ? "READY" : "WAITING"}`));
+    heraBadge.classList.toggle("waiting", !matchingReady);
     modeBadge.classList.toggle("dev-mode", deployment.mode === "DEV");
   }
   root.replaceChildren();

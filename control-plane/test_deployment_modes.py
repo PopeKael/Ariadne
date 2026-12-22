@@ -36,7 +36,6 @@ class DeploymentModeTests(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertEqual(result["mode"], "RUN")
-        self.assertIn("Docker", result["message"])
         self.assertIn("unavailable", result["message"])
         self.assertEqual(server.ACTIVE_DEPLOYMENT_MODE, "RUN")
         run_action.assert_not_called()
@@ -55,7 +54,7 @@ class DeploymentModeTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(server.ACTIVE_DEPLOYMENT_MODE, "RUN")
         self.assertIs(server.SIGNAL_SERVICE_CLIENT, server.SIGNAL_SERVICE_CLIENTS["RUN"])
-        self.assertIn("Docker was not touched", result["message"])
+        self.assertIn("production data verified", result["message"])
         run_action.assert_not_called()
 
     def test_shutdown_reset_is_run_and_does_not_touch_docker(self):

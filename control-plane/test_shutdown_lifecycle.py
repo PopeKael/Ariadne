@@ -91,7 +91,7 @@ class ShutdownLifecycleTests(unittest.TestCase):
         run_readonly.assert_called_once_with(["wsl.exe", "--terminate", "Ubuntu"], timeout=30.0)
         self.assertTrue(server.SHUTDOWN_REQUESTED)
         self.assertEqual(server.shutdown_status_payload()["state"], "complete")
-        self.assertIn("Docker was not touched", server.shutdown_status_payload()["message"])
+        self.assertIn("Ariadne workloads stopped", server.shutdown_status_payload()["message"])
         self.assertEqual(server.ACTIVE_PROFILE, "RUN")
         avatar_event.assert_called_once()
 
