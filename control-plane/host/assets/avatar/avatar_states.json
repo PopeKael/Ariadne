@@ -19,30 +19,150 @@
     "offline": "ariadne_offline.png"
   },
   "animations": {
-    "idle": "ariadne_idle_small.webm",
+    "idle": "ariadne_idle_120dc4bb5818f2b7.webm",
     "loading_model": "ariadne_loading_model_34e906094d9998bc.webm",
     "reading": "ariadne_reading_22f0167c177218d8.webm",
-    "working": "ariadne_working_4e21e06626a494c2.webm"
+    "working": "ariadne_working_4e21e06626a494c2.webm",
+    "thinking": "ariadne_thinking_3a822db2aad70136.webm",
+    "listening": "ariadne_listening_b4dcfe944fbf5828.webm",
+    "searching_vault": "ariadne_searching_vault_d4eea219a9e8553f.webm",
+    "speaking": "ariadne_speaking_e1f8ae253fccc885.webm",
+    "waiting": "ariadne_waiting_2c95a25e5381ec7f.webm",
+    "success": "ariadne_success_85a2551a675a3446.webm",
+    "warning": "ariadne_warning_82789636a6ecd01d.webm",
+    "recovering": "ariadne_recovering_4a602228acbf6d4b.webm",
+    "confused": "ariadne_confused_ceee9c3bb38807f1.webm",
+    "cross_referencing": "ariadne_cross_referencing_ad241dbc053368b9.webm",
+    "error": "ariadne_error_5bc25825a5c7c32a.webm",
+    "offline": "ariadne_offline_ade23c7cf210ee27.webm"
   },
   "geometry": {
-    "ariadne_idle_small.webm": {"reference_height": 300, "ground_x": 0.5, "ground_y": 0.97, "scale": 1.04},
-    "ariadne_idle.webm": {"reference_height": 1376, "ground_x": 0.5, "ground_y": 0.97, "scale": 1.04},
-    "ariadne_loading_model_34e906094d9998bc.webm": {"reference_height": 1344, "ground_x": 0.5, "ground_y": 0.988},
-    "ariadne_reading_22f0167c177218d8.webm": {"reference_height": 1344, "ground_x": 0.5, "ground_y": 0.991},
-    "ariadne_working_4e21e06626a494c2.webm": {"reference_height": 1344, "ground_x": 0.5, "ground_y": 0.994},
-    "ariadne_working_922952fa775f8a6f.webm": {"reference_height": 1344, "ground_x": 0.5, "ground_y": 0.994},
-    "ariadne_working_81d7a5f788cd359c.webm": {"reference_height": 1344, "ground_x": 0.5, "ground_y": 0.994}
+    "ariadne_idle_small.webm": {
+      "reference_height": 300,
+      "ground_x": 0.5,
+      "ground_y": 0.97,
+      "scale": 1.04
+    },
+    "ariadne_idle.webm": {
+      "reference_height": 1376,
+      "ground_x": 0.5,
+      "ground_y": 0.97,
+      "scale": 1.04
+    },
+    "ariadne_loading_model_34e906094d9998bc.webm": {
+      "reference_height": 1344,
+      "ground_x": 0.5,
+      "ground_y": 0.988
+    },
+    "ariadne_reading_22f0167c177218d8.webm": {
+      "reference_height": 1344,
+      "ground_x": 0.5,
+      "ground_y": 0.991
+    },
+    "ariadne_working_4e21e06626a494c2.webm": {
+      "reference_height": 1344,
+      "ground_x": 0.5,
+      "ground_y": 0.994
+    },
+    "ariadne_working_922952fa775f8a6f.webm": {
+      "reference_height": 1344,
+      "ground_x": 0.5,
+      "ground_y": 0.994
+    },
+    "ariadne_working_81d7a5f788cd359c.webm": {
+      "reference_height": 1344,
+      "ground_x": 0.5,
+      "ground_y": 0.994
+    }
   },
   "animation_labels": {
     "loading_model": "Ariadne Standing and concentrating.webm",
     "reading": "Ariadne Standing and reading-1.webm",
-    "working": "Ariadne Working 1.webm"
+    "working": "Ariadne Working 1.webm",
+    "idle": "Ariadne Idle 1.webm",
+    "thinking": "Ariadne Thinking 1.webm",
+    "listening": "Ariadne Listening 1.webm",
+    "searching_vault": "Ariadne Reading 1.webm",
+    "speaking": "Ariadne Speaking.webm",
+    "waiting": "Ariadne Waiting.webm",
+    "success": "Ariadne Success.webm",
+    "warning": "Ariadne Warning 1.webm",
+    "recovering": "Ariadne Repair 1.webm",
+    "confused": "Ariadne Confused 1.webm",
+    "cross_referencing": "Ariadne Crossreference 1.webm",
+    "error": "Ariadne Error.webm",
+    "offline": "Ariadne Offline.webm"
   },
   "animation_variants": {
     "working": [
       "ariadne_working_4e21e06626a494c2.webm",
       "ariadne_working_922952fa775f8a6f.webm",
       "ariadne_working_81d7a5f788cd359c.webm"
+    ],
+    "idle": [
+      "ariadne_idle_120dc4bb5818f2b7.webm",
+      "ariadne_idle_edb2e1e0430cc57d.webm",
+      "ariadne_idle_e09a7c2417642b97.webm"
+    ],
+    "thinking": [
+      "ariadne_thinking_3a822db2aad70136.webm",
+      "ariadne_thinking_f5454d6c6370f33e.webm",
+      "ariadne_thinking_a4b36227398bcee3.webm"
+    ],
+    "listening": [
+      "ariadne_listening_b4dcfe944fbf5828.webm",
+      "ariadne_listening_26dc25b416faa7d3.webm",
+      null
+    ],
+    "searching_vault": [
+      "ariadne_searching_vault_d4eea219a9e8553f.webm",
+      "ariadne_searching_vault_a2f1c78a89f9bbf5.webm",
+      null
+    ],
+    "speaking": [
+      "ariadne_speaking_e1f8ae253fccc885.webm",
+      null,
+      null
+    ],
+    "waiting": [
+      "ariadne_waiting_2c95a25e5381ec7f.webm",
+      null,
+      null
+    ],
+    "success": [
+      "ariadne_success_85a2551a675a3446.webm",
+      null,
+      null
+    ],
+    "warning": [
+      "ariadne_warning_82789636a6ecd01d.webm",
+      "ariadne_warning_eca84d7254e4c033.webm",
+      "ariadne_warning_4da4d9c2198e473a.webm"
+    ],
+    "recovering": [
+      "ariadne_recovering_4a602228acbf6d4b.webm",
+      "ariadne_recovering_37e287bf478d5b97.webm",
+      null
+    ],
+    "confused": [
+      "ariadne_confused_ceee9c3bb38807f1.webm",
+      "ariadne_confused_3756549909c2377a.webm",
+      null
+    ],
+    "cross_referencing": [
+      "ariadne_cross_referencing_ad241dbc053368b9.webm",
+      "ariadne_cross_referencing_1c1fd73b173c21de.webm",
+      null
+    ],
+    "error": [
+      "ariadne_error_5bc25825a5c7c32a.webm",
+      null,
+      null
+    ],
+    "offline": [
+      "ariadne_offline_ade23c7cf210ee27.webm",
+      null,
+      null
     ]
   },
   "animation_variant_labels": {
@@ -50,6 +170,71 @@
       "Ariadne Working 1.webm",
       "Ariadne Working 2.webm",
       "Ariadne Working 3.webm"
+    ],
+    "idle": [
+      "Ariadne Idle 1.webm",
+      "Ariadne Idle 2.webm",
+      "Ariadne Idle 3.webm"
+    ],
+    "thinking": [
+      "Ariadne Thinking 1.webm",
+      "Ariadne Thinking 2.webm",
+      "Ariadne Thinking 3.webm"
+    ],
+    "listening": [
+      "Ariadne Listening 1.webm",
+      "Ariadne Listening 2.webm",
+      null
+    ],
+    "searching_vault": [
+      "Ariadne Reading 1.webm",
+      "Ariadne Reading 2.webm",
+      null
+    ],
+    "speaking": [
+      "Ariadne Speaking.webm",
+      null,
+      null
+    ],
+    "waiting": [
+      "Ariadne Waiting.webm",
+      null,
+      null
+    ],
+    "success": [
+      "Ariadne Success.webm",
+      null,
+      null
+    ],
+    "warning": [
+      "Ariadne Warning 1.webm",
+      "Ariadne Warning 2.webm",
+      "Ariadne Warning 3.webm"
+    ],
+    "recovering": [
+      "Ariadne Repair 1.webm",
+      "Ariadne Repair 2.webm",
+      null
+    ],
+    "confused": [
+      "Ariadne Confused 1.webm",
+      "Ariadne Confused 2.webm",
+      null
+    ],
+    "cross_referencing": [
+      "Ariadne Crossreference 1.webm",
+      "Ariadne Crossreference 2.webm",
+      null
+    ],
+    "error": [
+      "Ariadne Error.webm",
+      null,
+      null
+    ],
+    "offline": [
+      "Ariadne Offline.webm",
+      null,
+      null
     ]
   }
 }

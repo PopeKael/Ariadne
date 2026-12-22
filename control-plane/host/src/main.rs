@@ -18,7 +18,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc::Receiver, mpsc::TryRecvError, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -184,6 +184,7 @@ struct HostMessage {
     run_id: Option<String>,
     launch_id: Option<String>,
     operation_id: Option<String>,
+    variant_index: Option<usize>,
 }
 
 enum UiEvent {
@@ -1110,8 +1111,15 @@ struct AvatarOverlay {
     idle_webm_frame_ticks: u64,
     idle_webm_failed: bool,
     active_webm_asset: Option<PathBuf>,
+    test_variant: Option<AvatarTestVariant>,
     enabled: bool,
     logged_missing: HashSet<String>,
+}
+
+struct AvatarTestVariant {
+    id: String,
+    path: PathBuf,
+    rendered_frames: Arc<AtomicUsize>,
 }
 
 fn scaled_avatar_dimensions(source_width: u32, source_height: u32) -> (u32, u32) {
@@ -1304,6 +1312,7 @@ impl AvatarOverlay {
             idle_webm_frame_ticks: 0,
             idle_webm_failed: false,
             active_webm_asset: None,
+            test_variant: None,
             enabled: settings.enabled,
             logged_missing: HashSet::new(),
         })
@@ -1687,6 +1696,9 @@ impl AvatarOverlay {
     }
 
     fn state_webm_paths(&self) -> Vec<PathBuf> {
+        if let Some(test) = &self.test_variant {
+            return vec![test.path.clone()];
+        }
         let names: Vec<&str> = match self.manifest.animation_variants.get(&self.state) {
             Some(slots) => slots.iter().take(3).filter_map(|name| name.as_deref()).collect(),
             None => self.manifest.animations.get(&self.state).map(|s| s.as_str()).into_iter().collect(),
@@ -1699,6 +1711,38 @@ impl AvatarOverlay {
             }
         }
         paths
+    }
+
+    fn begin_test_variant(&mut self, state: &str, index: usize, id: &str) {
+        if !canonical_state(state) || !valid_avatar_test_id(id) { return; }
+        if self.test_variant.is_some() { self.finish_test_variant("cancelled"); }
+        let name = match self.manifest.animation_variants.get(state) {
+            Some(slots) => slots.get(index).and_then(|slot| slot.as_deref()),
+            None if index == 0 => self.manifest.animations.get(state).map(String::as_str),
+            _ => None,
+        };
+        let path = name.filter(|name| name.to_ascii_lowercase().ends_with(".webm"))
+            .and_then(|name| self.safe_asset_path(name)).filter(|path| path.is_file());
+        let Some(path) = path.filter(|_| self.enabled) else {
+            report_avatar_test(id.to_string(), "failed");
+            return;
+        };
+        self.cancel_presentation("avatar-test");
+        self.cancel_final_hold("avatar-test");
+        self.stop_idle_webm("avatar-test");
+        self.idle_webm_failed = false;
+        self.test_variant = Some(AvatarTestVariant {
+            id: id.to_string(), path, rendered_frames: Arc::new(AtomicUsize::new(0)),
+        });
+        self.activity_status = None;
+        self.apply_state(state);
+    }
+
+    fn finish_test_variant(&mut self, result: &str) {
+        if let Some(test) = self.test_variant.take() {
+            self.stop_idle_webm("avatar-test-finished");
+            report_avatar_test(test.id, result);
+        }
     }
 
     fn playback_status(&self, mode: &str, reason: Option<&str>) {
@@ -1745,6 +1789,7 @@ impl AvatarOverlay {
             generation,
             pending.clone(),
             remaining_paths,
+            self.test_variant.as_ref().map(|test| test.rendered_frames.clone()),
         ));
         self.idle_webm_stop = Some(stop);
         self.idle_webm_pending = Some(pending);
@@ -1796,6 +1841,11 @@ impl AvatarOverlay {
             }
             return;
         }
+        let (latest, test_frame) = match latest {
+            Some(idle_webm::IdleWebmMessage::TestFrame(image, asset, dimensions, count)) =>
+                (Some(idle_webm::IdleWebmMessage::Frame(image, asset, dimensions)), Some(count)),
+            other => (other, None),
+        };
         match latest {
             Some(idle_webm::IdleWebmMessage::Frame(image, asset, source_dimensions)) => {
                 self.idle_webm_frame_ticks = self.idle_webm_frame_ticks.wrapping_add(1);
@@ -1815,13 +1865,20 @@ impl AvatarOverlay {
                     self.idle_webm_failed = true;
                     self.playback_status("Static", Some(&error));
                     self.stop_idle_webm("frame-render-failed");
-                    let state = self.state.clone();
-                    let _ = self.render_state_asset(&state);
-                } else if self.active_webm_asset.as_ref() != Some(&asset) {
-                    self.active_webm_asset = Some(asset);
-                    self.playback_status("Animated", None);
+                    self.finish_test_variant("failed");
+                    self.render_fallback();
+                } else {
+                    if let (Some(test), Some(count)) = (&self.test_variant, test_frame) {
+                        test.rendered_frames.store(count, Ordering::Release);
+                    }
+                    if self.active_webm_asset.as_ref() != Some(&asset) {
+                        self.active_webm_asset = Some(asset);
+                        self.playback_status("Animated", None);
+                    }
                 }
             }
+            Some(idle_webm::IdleWebmMessage::Completed) => self.finish_test_variant("completed"),
+            Some(idle_webm::IdleWebmMessage::TestFrame(..)) => unreachable!(),
             Some(idle_webm::IdleWebmMessage::Failed(error)) => {
                 self.playback_status("Static", Some(&error));
                 self.log_missing_once(
@@ -1830,8 +1887,8 @@ impl AvatarOverlay {
                 );
                 self.idle_webm_failed = true;
                 self.stop_idle_webm("decode-failed");
-                let state = self.state.clone();
-                let _ = self.render_state_asset(&state);
+                self.finish_test_variant("failed");
+                self.render_fallback();
             }
             None => {}
         }
@@ -1928,17 +1985,20 @@ impl AvatarOverlay {
     }
 
     fn render_current_state(&mut self) {
-        let state = self.state.clone();
-        if self.idle_webm_rx.is_none() && self.state_webm_path().is_some() {
-            // Show the new state's fallback while the software frame cache loads.
-            let _ = self.render_state_asset(&state);
-        }
+        // UpdateLayeredWindow retains the last successfully presented frame.
+        // Leave it visible until the new worker delivers a decoded WebM frame.
         if !self.idle_webm_failed && self.start_idle_webm() {
             return;
         }
+        if self.test_variant.is_some() { self.finish_test_variant("failed"); }
         if !self.idle_webm_failed && self.state_webm_path().is_none() {
             self.playback_status("Static", Some("No animation configured"));
         }
+        self.render_fallback();
+    }
+
+    fn render_fallback(&mut self) {
+        let state = self.state.clone();
         if self.render_state_asset(&state) {
             return;
         }
@@ -2686,6 +2746,26 @@ fn report_dungeon(operation_id: &str, state: &str) -> bool {
     stream.read_to_string(&mut response).is_ok() && (response.starts_with("HTTP/1.0 200") || response.starts_with("HTTP/1.1 200"))
 }
 
+fn valid_avatar_test_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn report_avatar_test(id: String, result: &str) {
+    let result = result.to_string();
+    thread::spawn(move || {
+        if !valid_avatar_test_id(&id) { return; }
+        let payload = serde_json::json!({"run_id": id, "result": result}).to_string();
+        let Ok(address) = "127.0.0.1:8765" .parse() else { return; };
+        let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2)) else { return; };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let request = format!("POST /api/configuration/avatar/test-result HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", payload.len(), payload);
+        if stream.write_all(request.as_bytes()).is_ok() {
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+        }
+    });
+}
+
 fn dungeon_http_ready() -> bool {
     let Ok(address) = "127.0.0.1:3000".parse() else { return false };
     let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) else { return false };
@@ -2973,9 +3053,22 @@ fn process_events(
 ) {
     for event in queue.drain() {
         match event {
+            UiEvent::Pipe(message) if avatar.test_variant.is_some()
+                && matches!(message.kind.as_str(), "state" | "say" | "clear_status") => {},
             UiEvent::Pipe(message) if LAB_RUNNER_ACTIVE.load(Ordering::Acquire)
                 && matches!(message.kind.as_str(), "state" | "say" | "show" | "reload_avatar") => {},
             UiEvent::Pipe(message) => match message.kind.as_str() {
+                "test_variant" => {
+                    if let (Some(state), Some(index), Some(id)) = (message.state.as_deref(), message.variant_index, message.run_id.as_deref()) {
+                        avatar.begin_test_variant(state, index, id);
+                    }
+                }
+                "test_cancel" => {
+                    if avatar.test_variant.as_ref().is_some_and(|test| Some(&test.id) == message.run_id.as_ref()) {
+                        avatar.finish_test_variant("cancelled");
+                        avatar.set_state("idle");
+                    }
+                }
                 "launch_lab_runner" => launch_lab_runner(message, avatar, queue),
                 "launch_dungeon" => launch_dungeon(message, avatar, queue, runtime),
                 "state" => {

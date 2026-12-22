@@ -3,7 +3,7 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
@@ -19,6 +19,8 @@ const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_nanos(33_333_333);
 
 pub enum IdleWebmMessage {
     Frame(RgbaImage, PathBuf, (u32, u32)),
+    TestFrame(RgbaImage, PathBuf, (u32, u32), usize),
+    Completed,
     Failed(String),
 }
 
@@ -126,23 +128,65 @@ impl IdleWebmPlayback {
         generation: u64,
         pending: Arc<AtomicBool>,
         remaining_paths: Vec<PathBuf>,
+        rendered_frames: Option<Arc<AtomicUsize>>,
     ) -> Receiver<IdleWebmMessage> {
         let (sender, receiver) = mpsc::sync_channel(2);
         thread::spawn(move || {
-            let result = self.run_sequence(
-                &sender,
-                host_hwnd,
-                &stop,
-                generation,
-                &pending,
-                remaining_paths,
-            );
+            let result = if let Some(rendered) = rendered_frames {
+                self.run_once(&sender, host_hwnd, &stop, generation, &pending, &rendered)
+            } else {
+                self.run_sequence(&sender, host_hwnd, &stop, generation, &pending, remaining_paths)
+            };
             if let Err(error) = result {
                 let _ = sender.try_send(IdleWebmMessage::Failed(error));
                 notify_frame_message(host_hwnd, generation, &pending);
             }
         });
         receiver
+    }
+
+    fn run_once(mut self, sender: &SyncSender<IdleWebmMessage>, host_hwnd: isize,
+        stop: &AtomicBool, generation: u64, pending: &Arc<AtomicBool>, rendered: &AtomicUsize) -> Result<(), String> {
+        let cache = self.prepare_cache(stop)?;
+        let dimensions = (self.decoder.width, self.decoder.height);
+        let mut frame_at = |index: usize| -> Result<RgbaImage, String> {
+            match &cache {
+                Some(frames) => Ok(frames[index].clone()),
+                None => self.decoder.next_frame(),
+            }
+        };
+        let times = self.frame_times.clone();
+        let duration = self.duration;
+        let mut presented_at = Instant::now();
+        let mut started_at = presented_at;
+        for index in 0..times.len() {
+            if index > 0 {
+                let deadline = started_at + times[index];
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    if stop.load(Ordering::Acquire) { return Ok(()); }
+                    thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+            }
+            if stop.load(Ordering::Acquire) { return Ok(()); }
+            let frame = frame_at(index)?;
+            if sender.send(IdleWebmMessage::TestFrame(frame, self.path.clone(), dimensions, index + 1)).is_err() { return Ok(()); }
+            notify_frame_message(host_hwnd, generation, pending);
+            while rendered.load(Ordering::Acquire) < index + 1 {
+                if stop.load(Ordering::Acquire) { return Ok(()); }
+                thread::sleep(Duration::from_millis(2));
+            }
+            presented_at = Instant::now();
+            if index == 0 { started_at = presented_at; }
+        }
+        let end = presented_at + (duration - *times.last().unwrap_or(&Duration::ZERO));
+        while let Some(remaining) = end.checked_duration_since(Instant::now()) {
+            if stop.load(Ordering::Acquire) { return Ok(()); }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+        if !stop.load(Ordering::Acquire) && sender.send(IdleWebmMessage::Completed).is_ok() {
+            notify_frame_message(host_hwnd, generation, pending);
+        }
+        Ok(())
     }
 
     fn run_sequence(
@@ -541,6 +585,8 @@ fn format_oxide_error(error: OxideError) -> String {
 }
 
 fn notify_frame_message(host_hwnd: isize, generation: u64, pending: &Arc<AtomicBool>) {
+    #[cfg(test)]
+    if host_hwnd == 0 { return; }
     if pending.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -565,6 +611,58 @@ fn notify_frame_message(host_hwnd: isize, generation: u64, pending: &Arc<AtomicB
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Runs every configured WebM for its full native duration; requires FFmpeg"]
+    fn avatar_test_all_native_timelines() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/avatar");
+        let manifest: crate::AvatarManifest = serde_json::from_slice(
+            &std::fs::read(root.join("avatar_states.json")).unwrap(),
+        ).unwrap();
+        let states = ["idle", "listening", "thinking", "searching_vault", "reading", "cross_referencing",
+            "loading_model", "working", "speaking", "waiting", "success", "warning", "confused", "recovering", "error", "offline"];
+        for state in states {
+            let names: Vec<&str> = match manifest.animation_variants.get(state) {
+                Some(slots) => slots.iter().take(3).filter_map(|name| name.as_deref()).collect(),
+                None => manifest.animations.get(state).map(String::as_str).into_iter().collect(),
+            };
+            assert!(!names.is_empty(), "{state} has no variants");
+            for name in names {
+                let playback = IdleWebmPlayback::open(&root.join(name)).unwrap();
+                let duration = playback.duration;
+                let expected_frames = playback.frame_times.len();
+                let rendered = Arc::new(AtomicUsize::new(0));
+                let ack = rendered.clone();
+                let (sender, receiver) = mpsc::sync_channel(2);
+                let worker = thread::spawn(move || playback.run_once(&sender, 0, &AtomicBool::new(false), 1,
+                    &Arc::new(AtomicBool::new(false)), &ack));
+                let mut first = None;
+                let mut count = 0;
+                loop {
+                    match receiver.recv_timeout(duration + Duration::from_secs(60)).unwrap() {
+                        IdleWebmMessage::TestFrame(_, _, _, frame_number) => {
+                            count += 1;
+                            assert_eq!(count, frame_number);
+                            if first.is_none() {
+                                // Simulate a slow first presentation. The clock must wait for it.
+                                thread::sleep(Duration::from_millis(30));
+                                first = Some(Instant::now());
+                            }
+                            rendered.store(frame_number, Ordering::Release);
+                        }
+                        IdleWebmMessage::Frame(..) => panic!("unexpected runtime frame"),
+                        IdleWebmMessage::Completed => break,
+                        IdleWebmMessage::Failed(error) => panic!("{state}/{name}: {error}"),
+                    }
+                }
+                let elapsed = first.unwrap().elapsed();
+                assert_eq!(count, expected_frames, "{state}/{name} frame count");
+                assert!(elapsed >= duration, "{state}/{name} completed early: {elapsed:?} < {duration:?}");
+                worker.join().unwrap().unwrap();
+                eprintln!("{state}/{name}: {count} frames, native={duration:?}, elapsed={elapsed:?}");
+            }
+        }
+    }
 
     #[test]
     fn variants_loop_alternate_and_never_repeat() {
@@ -602,6 +700,16 @@ mod tests {
             Duration::from_millis(40)
         )
         .is_err());
+    }
+
+    #[test]
+    fn mixed_native_durations_are_not_fixed_dwell_times() {
+        let total: Duration = [5.0, 15.0, 10.0].into_iter().map(|seconds| {
+            let (_, duration) = frame_timeline(&[(Some(0.0), Some(seconds - 0.25)),
+                (Some(seconds - 0.25), Some(0.25))], Duration::from_millis(40)).unwrap();
+            duration
+        }).sum();
+        assert_eq!(total, Duration::from_secs(30));
     }
 
     #[test]
@@ -652,6 +760,56 @@ mod tests {
                 playback.duration,
                 start.elapsed()
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "Headless transition benchmark; run through scripts/benchmark-avatar-transitions.py"]
+    fn avatar_transition_benchmark() {
+        let state = std::env::var("ARIADNE_BENCH_STATE").expect("benchmark state");
+        let baseline = std::env::var("ARIADNE_BENCH_MODE").as_deref() == Ok("baseline");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/avatar");
+        let manifest: crate::AvatarManifest = serde_json::from_slice(
+            &std::fs::read(root.join("avatar_states.json")).expect("manifest"),
+        ).expect("valid manifest");
+        let names: Vec<&str> = match manifest.animation_variants.get(&state) {
+            Some(slots) => slots.iter().take(3).filter_map(|name| name.as_deref()).collect(),
+            None => manifest.animations.get(&state).map(String::as_str).into_iter().collect(),
+        };
+        assert!(!names.is_empty());
+        for pass in 1..=2 {
+            let start = Instant::now();
+            if baseline {
+                // The former transition synchronously loaded and resized a PNG
+                // before starting WebM preparation. Windows presentation is excluded.
+                let png = image::open(root.join(&manifest.states[&state])).expect("fallback PNG").to_rgba8();
+                let mut png = png;
+                crate::premultiply_rgba(&mut png);
+                let (w, h) = crate::scaled_avatar_dimensions(png.width(), png.height());
+                std::hint::black_box(image::imageops::resize(&png, w, h, image::imageops::FilterType::Lanczos3));
+            }
+            let stop = AtomicBool::new(false);
+            let mut clips: Vec<_> = names.iter().map(|name| IdleWebmPlayback::open(&root.join(name)).expect("valid WebM")).collect();
+            let mut budget = 256 * 1024 * 1024;
+            let mut caches = Vec::new();
+            for clip in &mut clips {
+                let bytes = clip.cache_bytes();
+                if bytes <= budget {
+                    caches.push(clip.prepare_cache(&stop).expect("decode cache"));
+                    budget -= bytes;
+                } else {
+                    caches.push(None);
+                }
+            }
+            let frame = match &caches[0] {
+                Some(frames) => frames[0].clone(),
+                None => clips[0].decoder.next_frame().expect("first streaming frame"),
+            };
+            assert!(frame.pixels().any(|pixel| pixel[3] > 0));
+            assert!(frame.pixels().any(|pixel| pixel[3] == 0));
+            println!("AVATAR_BENCH {{\"state\":\"{state}\",\"pass\":{pass},\"first_frame_ms\":{:.3},\"cache_mib\":{:.2}}}",
+                start.elapsed().as_secs_f64() * 1000.0, (256 * 1024 * 1024 - budget) as f64 / 1048576.0);
+            std::hint::black_box((&frame, &caches));
         }
     }
 

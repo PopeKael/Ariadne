@@ -87,7 +87,46 @@ async function returnIdle() { try { await clearStatus(); } finally { await sendP
 function testResultText(result) { if (!result?.ok) return "Host unavailable"; return result.fallback_expected ? "Tested · idle fallback" : "Tested"; }
 async function testState(state, index, total) { const label = friendlyLabel(state); setStatus(total ? `Testing ${index} of ${total}: ${label}` : `Testing ${label}`); const result = await sendPreview(state, label); testResults[state] = testResultText(result); renderPack(currentAvatar.pack); document.querySelector("#preview-status").textContent = result.fallback_expected ? `${label} · missing asset, idle fallback expected` : `${label} displayed`; return result; }
 async function testOne(state) { if (testing || !currentAvatar?.enabled) { setStatus("Enable avatar to test Avatar States.", "error"); return; } try { const result = await testState(state, 0, 0); if (result.ok) setStatus(`Testing ${friendlyLabel(state)}. Choose another state or Return to Idle when finished.`, "success"); } catch (error) { setStatus(`Avatar test failed: ${error.message}`, "error"); } }
-async function testAll() { if (testing) { stopRequested = true; return; } if (!currentAvatar?.enabled) { setStatus("Enable avatar to test Avatar States.", "error"); return; } testing = true; stopRequested = false; setTestingControls(); const states = currentAvatar.canonical_states || []; try { for (let index = 0; index < states.length; index += 1) { if (stopRequested) break; await testState(states[index], index + 1, states.length); await delay(1800); } } catch (error) { setStatus(`Avatar test failed: ${error.message}`, "error"); } finally { try { await returnIdle(); } finally { const stopped = stopRequested; testing = false; stopRequested = false; setTestingControls(); setStatus(stopped ? "Avatar state test stopped; returned to Idle." : "All 16 Avatar States tested; returned to Idle.", stopped ? "quiet" : "success"); } } }
+async function avatarTestPost(action, body) {
+  return avatarJson(`/api/configuration/avatar/test-${action}`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+}
+async function testAll() {
+  if (testing) { stopRequested = true; return; }
+  if (!currentAvatar?.enabled) { setStatus("Enable avatar to test Avatar States.", "error"); return; }
+  testing = true; stopRequested = false; setTestingControls();
+  const states = currentAvatar.canonical_states || [];
+  let activeRun = null, failure = null;
+  try {
+    for (const [position, state] of states.entries()) {
+      if (stopRequested) break;
+      const row = currentAvatar.pack.states.find(item => item.key === state);
+      const slots = (row?.animation_slots || []).map((slot, index) => ({...slot, index})).filter(slot => slot.status !== "none");
+      if (!slots.length) throw new Error(`${friendlyLabel(state)} has no configured WebM.`);
+      for (const slot of slots) {
+        if (stopRequested) break;
+        setStatus(`Testing ${position + 1} of ${states.length}: ${friendlyLabel(state)} · ${slot.label || `Variant ${slot.index + 1}`}`);
+        const started = await avatarTestPost("play", {state, index: slot.index});
+        if (!started.ok) throw new Error(started.message || "Could not start animation.");
+        activeRun = started.run_id;
+        while (!stopRequested) {
+          const status = await avatarJson(`/api/configuration/avatar/test-status?run_id=${encodeURIComponent(activeRun)}`);
+          if (status.result === "completed") { activeRun = null; break; }
+          if (status.result !== "pending") throw new Error(`${friendlyLabel(state)} animation ${status.result}.`);
+          await delay(150);
+        }
+        if (stopRequested) break;
+        testResults[state] = "Tested";
+      }
+      renderPack(currentAvatar.pack);
+    }
+  } catch (error) { failure = error.message; }
+  finally {
+    if (activeRun) { try { await avatarTestPost("cancel", {run_id: activeRun}); } catch (_) {} }
+    try { await returnIdle(); } catch (error) { failure ||= error.message; }
+    const stopped = stopRequested; testing = false; stopRequested = false; setTestingControls();
+    setStatus(failure ? `Avatar test failed: ${failure}` : stopped ? "Avatar state test stopped; returned to Idle." : `All ${states.length} Avatar States tested; returned to Idle.`, failure ? "error" : stopped ? "quiet" : "success");
+  }
+}
 document.querySelector("#validate-assets").addEventListener("click", validateAssets); document.querySelector("#save-avatar").addEventListener("click", save); document.querySelector("#open-folder").addEventListener("click", openFolder); document.querySelector("#return-idle").addEventListener("click", () => previewState("idle")); document.querySelector("#test-all-states").addEventListener("click", testAll); document.querySelector("#use-default-pack").addEventListener("click", () => { document.querySelector("#avatar-asset-directory").value = currentAvatar?.default_asset_directory || ""; dirty = true; validateAssets(); }); document.querySelector("#avatar-enabled").addEventListener("change", () => { dirty = true; currentAvatar.enabled = document.querySelector("#avatar-enabled").checked; setTestingControls(); }); document.querySelector("#avatar-asset-directory").addEventListener("input", () => { dirty = true; });
 window.addEventListener("beforeunload", event => { if (dirty) { event.preventDefault(); event.returnValue = ""; } });
 load();

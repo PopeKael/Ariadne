@@ -7494,6 +7494,31 @@ def cleanup_folder_picker() -> dict[str, object]:
     return {"ok": bool(folder), "folder": folder or None, "cancelled": not bool(folder), "detail": "Folder selected." if folder else "Folder selection cancelled."}
 
 
+AVATAR_TEST_LOCK = threading.Lock()
+AVATAR_TEST_RESULTS: dict[str, str] = {}
+
+
+def avatar_test_play(state: object, index: object) -> dict[str, object]:
+    if state not in CANONICAL_AVATAR_STATES or type(index) is not int or not 0 <= index < 3:
+        return {"ok": False, "message": "Invalid avatar test variant."}
+    avatar, _ = effective_avatar()
+    pack = avatar_pack_status(str(avatar["asset_directory"]), avatar.get("state_assets"))
+    animation_rows(str(avatar["asset_directory"]), pack["states"])
+    row = next(item for item in pack["states"] if item["key"] == state)
+    if not avatar["enabled"] or row["animation_slots"][index]["status"] != "available":
+        return {"ok": False, "message": "Avatar animation is unavailable."}
+    run_id = uuid.uuid4().hex
+    with AVATAR_TEST_LOCK:
+        if len(AVATAR_TEST_RESULTS) >= 128:
+            AVATAR_TEST_RESULTS.pop(next(iter(AVATAR_TEST_RESULTS)))
+        AVATAR_TEST_RESULTS[run_id] = "pending"
+    if not _send_avatar_event_with_retry(lambda: emit("test_variant", state=state, variant_index=index, run_id=run_id)):
+        with AVATAR_TEST_LOCK:
+            AVATAR_TEST_RESULTS.pop(run_id, None)
+        return {"ok": False, "message": "Ariadne Host is unavailable."}
+    return {"ok": True, "run_id": run_id}
+
+
 def avatar_preview(state: object, status: object = None) -> dict[str, object]:
     if not isinstance(state, str) or state not in CANONICAL_AVATAR_STATES:
         return {"ok": False, "detail": "Choose one of the canonical Avatar States."}
@@ -11681,6 +11706,12 @@ class AriadneHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == "/api/configuration/avatar/test-status":
+            run_id = parse_qs(parsed.query).get("run_id", [""])[0]
+            with AVATAR_TEST_LOCK:
+                result = AVATAR_TEST_RESULTS.get(run_id, "unknown")
+            self.send_json({"ok": result != "unknown", "result": result})
+            return
         if path == "/api/camera/credential":
             if not self._camera_request_origin_is_trusted(require_origin=False):
                 self.send_json({"ok": False, "message": "Camera credential status requires Ariadne's configured HTTPS origin or the local loopback UI."}, 403)
@@ -13066,6 +13097,29 @@ class AriadneHandler(BaseHTTPRequestHandler):
                     self.send_json(avatar_clear_status(), 200)
                 else:
                     self.send_json(avatar_preview(body.get("state"), body.get("status")), 200)
+                return
+            if path == "/api/configuration/avatar/test-play":
+                self.send_json(avatar_test_play(body.get("state"), body.get("index")))
+                return
+            if path == "/api/configuration/avatar/test-cancel":
+                run_id = body.get("run_id")
+                with AVATAR_TEST_LOCK:
+                    known = isinstance(run_id, str) and run_id in AVATAR_TEST_RESULTS
+                    if known:
+                        AVATAR_TEST_RESULTS[run_id] = "cancelled"
+                sent = known and _send_avatar_event_with_retry(lambda: emit("test_cancel", run_id=run_id))
+                self.send_json({"ok": bool(sent)})
+                return
+            if path == "/api/configuration/avatar/test-result":
+                if self.client_address[0] not in ("127.0.0.1", "::1") or self.headers.get("Host", "").split(":")[0] != "localhost":
+                    self.send_json({"ok": False}, 403)
+                    return
+                run_id, result = body.get("run_id"), body.get("result")
+                with AVATAR_TEST_LOCK:
+                    known = isinstance(run_id, str) and AVATAR_TEST_RESULTS.get(run_id) == "pending"
+                    if known and result in ("completed", "failed", "cancelled"):
+                        AVATAR_TEST_RESULTS[run_id] = result
+                self.send_json({"ok": bool(known)})
                 return
             if path == "/api/wsl/start":
                 self.send_json(wsl_environment_action(str(body.get("name") or ""), "start"))
