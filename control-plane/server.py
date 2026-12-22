@@ -11855,6 +11855,13 @@ class AriadneHandler(BaseHTTPRequestHandler):
             STARTUP_TRACE.mark("core_ready")
             self.send_json({"ok": True, "public_origin": PUBLIC_ORIGIN})
             return
+        if path == "/api/core/presence-readiness":
+            health = SIGNAL_SERVICE_CLIENT.health()
+            semantic = health.get("semantic") or {}
+            self.send_json({"web_ready": True, "signals_ready": (
+                health.get("state") == "healthy" and semantic.get("state") == "healthy"
+            )})
+            return
         if path == "/api/startup":
             self.send_json(STARTUP_TRACE.snapshot())
             return

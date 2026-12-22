@@ -154,6 +154,7 @@ enum UiEvent {
     Pipe(HostMessage),
     CoreLaunched(String),
     CoreAvailable,
+    PresenceReadiness(bool),
     CoreUnavailable(String),
     CoreExited,
     LabRunnerClosed(bool),
@@ -330,6 +331,18 @@ fn health_check() -> bool {
         && body.contains("Server: AriadneLocal/")
 }
 
+fn presence_signals_ready() -> Option<bool> {
+    let address = "127.0.0.1:8765".parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(250)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(4))).ok()?;
+    stream.write_all(b"GET /api/core/presence-readiness HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    let (_, body) = response.split_once("\r\n\r\n")?;
+    let payload: serde_json::Value = serde_json::from_str(body).ok()?;
+    payload.get("signals_ready")?.as_bool()
+}
+
 fn request_core_shutdown() -> bool {
     let address = ("127.0.0.1", 8765)
         .to_socket_addrs()
@@ -482,6 +495,7 @@ fn spawn_core(
         let mut available = false;
         let mut startup_failure_reported = false;
         let mut startup_ready_recorded = false;
+        let mut last_presence_ready: Option<bool> = None;
         let mut unavailable_since: Option<Instant> = None;
         loop {
             if readiness_stop_thread.load(Ordering::Relaxed) {
@@ -498,12 +512,19 @@ fn spawn_core(
                     available = true;
                     readiness_ui.push(UiEvent::CoreAvailable);
                 }
+                if let Some(ready) = presence_signals_ready() {
+                    if last_presence_ready != Some(ready) {
+                        readiness_ui.push(UiEvent::PresenceReadiness(ready));
+                        last_presence_ready = Some(ready);
+                    }
+                }
                 // Routine health checks must not overwrite real model-loading
                 // or other activity cues on the companion.
                 thread::sleep(Duration::from_secs(5));
                 continue;
             }
             let failed_since = *unavailable_since.get_or_insert_with(Instant::now);
+            last_presence_ready = None;
             if available && readiness_failure_confirmed(failed_since.elapsed()) {
                 log_line("core became unavailable");
                 readiness_ui.push(UiEvent::CoreUnavailable(
@@ -2948,6 +2969,25 @@ fn process_events(
                         prior_state
                     ));
                     avatar.set_state("idle");
+                }
+                if avatar.state == "idle" && avatar.status_text.is_none() {
+                    avatar.status_text = Some("RUN · WEB READY\nHERA SIGNALS · CHECKING".into());
+                    avatar.status_is_dialogue = false;
+                    avatar.render_current_state();
+                }
+            }
+            UiEvent::PresenceReadiness(ready) => {
+                let previous_is_presence = avatar.status_text.as_deref().is_some_and(|text|
+                    text.starts_with("RUN · WEB READY")
+                );
+                if avatar.state == "idle" && (avatar.status_text.is_none() || previous_is_presence) {
+                    avatar.status_text = Some(if ready {
+                        "RUN · WEB READY\nHERA SIGNALS · READY".into()
+                    } else {
+                        "RUN · WEB READY\nHERA SIGNALS · WAITING".into()
+                    });
+                    avatar.status_is_dialogue = false;
+                    avatar.render_current_state();
                 }
             }
             UiEvent::CoreUnavailable(reason) => {
