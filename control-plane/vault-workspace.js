@@ -541,7 +541,12 @@ async function controlVaultJob(button) {
 function setupReviewQueue() {
   const el = id => document.getElementById(id);
   const storageKey = "ariadne-vault-review-operation";
-  let selected = null, selectedTitle = "", selectedPending = false, busy = false, reportLocked = Boolean(localStorage.getItem(storageKey));
+  let selected = null, selectedTitle = "", selectedPending = false, busy = false, visible = true, reportLocked = Boolean(localStorage.getItem(storageKey));
+  function releasePresentation() {
+    const jobId = localStorage.getItem(storageKey);
+    if (jobId) void fetch("/api/vault/review/release-presentation", {method:"POST", keepalive:true,
+      headers:{"Content-Type":"application/json"}, body:JSON.stringify({job_id:jobId})}).catch(() => {});
+  }
   const status = text => { el("review-status").textContent = text; };
   async function api(path, body) {
     const response = await fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {cache:"no-store"});
@@ -708,6 +713,7 @@ function setupReviewQueue() {
     try {
       const started = await api("/api/vault/review/resolve", {key:selected, action, title:selectedTitle, confirmed:action === "discard"});
       localStorage.setItem(storageKey, started.job_id);
+      if (!visible) releasePresentation();
       await follow(started.job_id);
     } catch (error) { status("Operation failed · " + error.message); }
     finally { busy = false; controls(false); }
@@ -755,6 +761,10 @@ function setupReviewQueue() {
   window.addEventListener("ariadne:vault-refresh", () => void load());
   void load();
   void resumeLastOperation();
+  return {
+    suspend() { visible = false; releasePresentation(); },
+    resume() { visible = true; }
+  };
 }
 function setupVaultPageControls() {
   document.querySelector("#vault-dismiss-completion")?.addEventListener("click", () => {
@@ -990,13 +1000,13 @@ async function confirmCleanupApply() {
   void refreshEvidence();
 })();
 
-  setupReviewQueue();
+  const reviewPresentation = setupReviewQueue();
   setupVaultControls();
   setupVaultPageControls();
   void startVaultSession("knowledge-vault");
   return {
     keepAlive: () => true,
-    resume() { window.dispatchEvent(new CustomEvent("ariadne:vault-refresh")); },
-    suspend() {}
+    resume() { reviewPresentation.resume(); window.dispatchEvent(new CustomEvent("ariadne:vault-refresh")); },
+    suspend() { reviewPresentation.suspend(); }
   };
 });

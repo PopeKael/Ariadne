@@ -50,6 +50,7 @@ class VaultReattachTests(unittest.TestCase):
                                           "source":"Inbox/example.md", "segment":224,"segments":286}))
             sessions = {"new": {"surface": "knowledge-vault", "jobs":set(), "last_seen":time.monotonic()}}
             with patch.object(server, "VAULT_ROOT", root), patch.object(server, "VAULT_JOB_ROOT", runtime), \
+                 patch.object(server, "VAULT_STATUS_STORE", server.VaultStatusStore(runtime / "latest-operation.json")), \
                  patch.object(server, "SESSIONS", sessions), patch.object(server, "JOBS", {}):
                 summary = server.vault_session_status()["activity"]
                 self.assertEqual(summary["state"], "interrupted")

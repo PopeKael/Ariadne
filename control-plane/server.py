@@ -144,6 +144,12 @@ def emit_state(state, status=None):
         if activity:
             return emit_host_state(activity[1], activity[2])
     return emit_host_state(state, status)
+
+
+def emit_review_state(job_id, state, status=None):
+    """Scope review presentation so leaving it cannot clear another activity."""
+    return emit("vault_review_state", run_id=job_id, state=state, status=status)
+
 from https_gateway import EMBED_CONTEXT_TOKENS, load_gateway, start_gateway
 from evidence_router import decide as decide_evidence, external_search_needed
 from conversation_orchestration import (validate_focus, personality_mode, normalize_intensity,
@@ -12758,7 +12764,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
             if path == "/api/vault/review/resolve":
                 try:
                     job = vault_review_bridge.start(vault_review_config(), body.get("key"), body.get("action"),
-                                                       on_state=emit_host_state, title=body.get("title"),
+                                                       on_job_state=emit_review_state, title=body.get("title"),
                                                        confirmed=body.get("confirmed") is True)
                     self.send_json({"ok": True, "job_id": job}, 202)
                 except (ValueError, RuntimeError) as exc:
@@ -12766,10 +12772,18 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/vault/review/acknowledge":
                 try:
-                    job = vault_review_bridge.acknowledge(body.get("job_id"), on_state=emit_host_state)
+                    job_id = body.get("job_id")
+                    job = vault_review_bridge.acknowledge(job_id, on_state=lambda state, status: emit_review_state(job_id, state, status))
                     self.send_json({"ok": True, "job_id": job["job_id"],
                                     "acknowledged_at": job.get("acknowledged_at"),
                                     "cleanup_recovered": job.get("cleanup_recovered", False), "report": job.get("report")})
+                except (ValueError, RuntimeError) as exc:
+                    self.send_json({"ok": False, "message": str(exc)}, 409)
+                return
+            if path == "/api/vault/review/release-presentation":
+                try:
+                    vault_review_bridge.release_presentation(body.get("job_id"), emit_review_state)
+                    self.send_json({"ok": True})
                 except (ValueError, RuntimeError) as exc:
                     self.send_json({"ok": False, "message": str(exc)}, 409)
                 return

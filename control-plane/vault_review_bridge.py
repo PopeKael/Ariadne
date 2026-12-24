@@ -14,6 +14,7 @@ _lock = threading.RLock()
 _cache = None
 _cache_at = 0.0
 _jobs = {}
+_released_presentations = set()
 JOB_DIR = None
 
 
@@ -105,7 +106,7 @@ def listing(config):
     return rows
 
 
-def start(config, key, action, on_state=None, title=None, confirmed=False):
+def start(config, key, action, on_state=None, title=None, confirmed=False, on_job_state=None):
     if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
         raise ValueError("Invalid review key.")
     if action not in {"retry", "retain", "archive", "defer", "discard"}:
@@ -122,9 +123,15 @@ def start(config, key, action, on_state=None, title=None, confirmed=False):
         _jobs[job_id] = job
         _save_job(job_id, job)
 
-    if on_state:
+    def notify(state, message):
+        if on_job_state:
+            on_job_state(job_id, state, message)
+        elif on_state:
+            on_state(state, message)
+
+    if on_state or on_job_state:
         try:
-            on_state("working", "Vault review · " + action.replace("_", " "))
+            notify("working", "Vault review · " + action.replace("_", " "))
         except Exception:
             pass
 
@@ -194,16 +201,26 @@ def start(config, key, action, on_state=None, title=None, confirmed=False):
             except OSError as exc:
                 final["persistence_warning"] = str(exc)
             invalidate()
-        if on_state:
-            try:
-                tone = "success" if final["state"] == "complete" else "warning"
-                final_report = final.get("report") or {}
-                on_state(tone, final_report.get("title", "Vault review") + " · " + final["message"])
-            except Exception:
-                pass
+            if job_id not in _released_presentations:
+                try:
+                    tone = "success" if final["state"] == "complete" else "warning"
+                    final_report = final.get("report") or {}
+                    notify(tone, final_report.get("title", "Vault review") + " · " + final["message"])
+                except Exception:
+                    pass
+            _released_presentations.discard(job_id)
 
     threading.Thread(target=worker, daemon=True).start()
     return job_id
+
+
+def release_presentation(job_id, on_job_state):
+    """Leave the report intact while retiring its foreground avatar cue."""
+    with _lock:
+        job = status(job_id)  # Validate the ID and ensure this is a real job.
+        if job.get("state") == "running":
+            _released_presentations.add(job_id)
+        on_job_state(job_id, "idle", None)
 
 
 def status(job_id):

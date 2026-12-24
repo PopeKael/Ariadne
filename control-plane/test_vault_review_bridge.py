@@ -10,6 +10,44 @@ import vault_review_bridge as bridge
 
 
 class ReviewBridgeTests(unittest.TestCase):
+    def test_leaving_review_releases_presentation_without_acknowledging_or_cancelling(self):
+        entered, release = threading.Event(), threading.Event()
+        payload = {"report": {"title": "Fixture", "operation_status": "complete"}}
+
+        class Process:
+            @property
+            def stdout(self):
+                entered.set()
+                release.wait(5)
+                return [json.dumps(payload) + "\n"]
+
+            @staticmethod
+            def wait():
+                return 0
+
+        with tempfile.TemporaryDirectory() as folder:
+            bridge.configure_job_dir(folder)
+            with bridge._lock:
+                bridge._jobs.clear()
+            events = []
+            notify = lambda *args: events.append(args)
+            with patch.object(bridge, "command", return_value=([], {})), \
+                 patch.object(bridge.subprocess, "Popen", return_value=Process()):
+                job_id = bridge.start((), "a" * 64, "retain", on_job_state=notify)
+                self.assertTrue(entered.wait(5))
+                bridge.release_presentation(job_id, notify)
+                self.assertEqual(bridge.status(job_id)["state"], "running")
+                release.set()
+                for _ in range(200):
+                    if bridge.status(job_id)["state"] != "running":
+                        break
+                    time.sleep(0.01)
+            result = bridge.status(job_id)
+            self.assertEqual(result["state"], "complete")
+            self.assertNotIn("acknowledged_at", result)
+            self.assertEqual([event[1] for event in events], ["working", "idle"])
+            bridge.JOB_DIR = None
+
     def test_refresh_after_core_restart_reports_interruption_and_can_acknowledge(self):
         with tempfile.TemporaryDirectory() as folder:
             bridge.configure_job_dir(folder)

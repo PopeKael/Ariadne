@@ -82,6 +82,7 @@ function harness({acknowledgedJob = null, ackFailOnce = false} = {}) {
       jobs.set(body.job_id, job);
       return response({ok: true, job_id: body.job_id, acknowledged_at: 123});
     }
+    if (path === "/api/vault/review/release-presentation") return response({ok: true});
     throw new Error("Unexpected fixture request " + path);
   }
   let allowConfirm = true;
@@ -89,8 +90,9 @@ function harness({acknowledgedJob = null, ackFailOnce = false} = {}) {
   const window = {confirm: message => { confirmations.push(message); return allowConfirm; }, dispatchEvent() {}, addEventListener() {}};
   const context = vm.createContext({document, window, fetch, localStorage, CustomEvent: class {},
     setTimeout: callback => { queueMicrotask(callback); return 1; }});
-  vm.runInContext(setup + "\nsetupReviewQueue();", context);
+  vm.runInContext(setup + "\nglobalThis.reviewLifecycle = setupReviewQueue();", context);
   return {actions, byId, calls, fetch, localStorage, refresh, rows, jobs, keys, confirmations,
+    lifecycle: context.reviewLifecycle,
     setConfirm(value) { allowConfirm = value; }};
 }
 
@@ -110,6 +112,20 @@ function response(value, ok = true) {
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 (async () => {
+  const leaving = harness();
+  await tick();
+  await leaving.byId("review-list").children[0].handlers.click();
+  await tick();
+  await leaving.actions.find(button => button.dataset.reviewAction === "retain").handlers.click();
+  await tick();
+  const pendingReport = leaving.localStorage.getItem("ariadne-vault-review-operation");
+  leaving.lifecycle.suspend();
+  const releaseCall = leaving.calls.find(call => call.path === "/api/vault/review/release-presentation");
+  assert.equal(JSON.parse(releaseCall.options.body).job_id, pendingReport);
+  assert.equal(releaseCall.options.keepalive, true);
+  assert.equal(leaving.localStorage.getItem("ariadne-vault-review-operation"), pendingReport);
+  assert.equal(leaving.calls.filter(call => call.path === "/api/vault/review/acknowledge").length, 0);
+  leaving.lifecycle.resume();
   const app = harness();
   await tick();
   assert.ok(app.actions.every(button => button.disabled), "actions start disabled until a document is selected");

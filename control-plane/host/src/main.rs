@@ -897,6 +897,10 @@ fn presentation_timing(state: &str) -> PresentationTiming {
     }
 }
 
+fn review_event_allowed(owner: Option<&str>, id: &str, state: &str) -> bool {
+    state == "working" || owner == Some(id)
+}
+
 #[cfg(test)]
 fn presentation_dwell_millis(state: &str) -> Option<u64> {
     match presentation_timing(state) {
@@ -1123,6 +1127,7 @@ struct AvatarOverlay {
     active_webm_asset: Option<PathBuf>,
     test_variant: Option<AvatarTestVariant>,
     terminal_cue_frames: Option<Arc<AtomicUsize>>,
+    review_presentation_id: Option<String>,
     enabled: bool,
     logged_missing: HashSet<String>,
 }
@@ -1325,6 +1330,7 @@ impl AvatarOverlay {
             active_webm_asset: None,
             test_variant: None,
             terminal_cue_frames: None,
+            review_presentation_id: None,
             enabled: settings.enabled,
             logged_missing: HashSet::new(),
         })
@@ -1601,6 +1607,24 @@ impl AvatarOverlay {
             self.status_is_dialogue = false;
             self.render_current_state();
         }
+        // Terminal feedback is a one-shot presentation even when the user has
+        // configured an animation. Otherwise the ordinary animation loop never
+        // returns to idle (including after navigating away from the workspace).
+        if matches!(state, "success" | "warning" | "error") {
+            if self.state == state && (self.terminal_cue_frames.is_some() || self.presentation_hold_active) {
+                return;
+            }
+            self.cancel_presentation("terminal-state");
+            self.stop_idle_webm("terminal-cue-start");
+            self.terminal_cue_frames = Some(Arc::new(AtomicUsize::new(0)));
+            self.apply_state(state);
+            if self.idle_webm_rx.is_none() {
+                self.terminal_cue_frames = None;
+                self.start_presentation_dwell(state, message_hwnd, Some("idle".into()));
+            }
+            return;
+        }
+
         if self.state == state {
             if state == "idle" && self.status_text.is_some() {
                 self.status_text = None;
@@ -1615,15 +1639,6 @@ impl AvatarOverlay {
         if self.manifest.animations.contains_key(state) || self.manifest.animation_variants.contains_key(state) {
             self.cancel_presentation("animated-state");
             self.apply_state(state);
-            return;
-        }
-
-        // Terminal notifications replace stale work and settle back to idle.
-        // A newer state cancels the pending return through the normal generation guard.
-        if matches!(state, "success" | "warning" | "error") {
-            self.cancel_presentation("terminal-state");
-            self.apply_state(state);
-            self.start_presentation_dwell(state, message_hwnd, Some("idle".into()));
             return;
         }
 
@@ -1664,9 +1679,8 @@ impl AvatarOverlay {
                         self.state, return_state
                     ));
                     if return_state == "idle" {
-                        if self.terminal_cue_frames.take().is_none() {
-                            self.activity_status = None;
-                        }
+                        self.terminal_cue_frames = None;
+                        self.activity_status = None;
                     }
                     self.apply_state(&return_state);
                     self.start_presentation_dwell(&return_state, message_hwnd, None);
@@ -1881,8 +1895,7 @@ impl AvatarOverlay {
                     self.playback_status("Static", Some(&error));
                     self.stop_idle_webm("frame-render-failed");
                     if self.terminal_cue_frames.take().is_some() {
-                        let status = self.activity_status.clone();
-                        self.request_state("idle", status.as_deref(), self.message_hwnd);
+                        self.request_state("idle", None, self.message_hwnd);
                         return;
                     }
                     self.finish_test_variant("failed");
@@ -1905,9 +1918,8 @@ impl AvatarOverlay {
             }
             Some(idle_webm::IdleWebmMessage::Completed) => {
                 if self.terminal_cue_frames.take().is_some() {
-                    let status = self.activity_status.clone();
                     self.stop_idle_webm("terminal-cue-complete");
-                    self.request_state("idle", status.as_deref(), self.message_hwnd);
+                    self.request_state("idle", None, self.message_hwnd);
                 } else {
                     self.finish_test_variant("completed");
                 }
@@ -1922,8 +1934,7 @@ impl AvatarOverlay {
                 self.idle_webm_failed = true;
                 self.stop_idle_webm("decode-failed");
                 if self.terminal_cue_frames.take().is_some() {
-                    let status = self.activity_status.clone();
-                    self.request_state("idle", status.as_deref(), self.message_hwnd);
+                    self.request_state("idle", None, self.message_hwnd);
                     return;
                 }
                 self.finish_test_variant("failed");
@@ -3098,9 +3109,9 @@ fn process_events(
             UiEvent::Pipe(_) | UiEvent::CoreLaunched(_) | UiEvent::CoreAvailable | UiEvent::PresenceReadiness(_)
                 if HOST_EXIT_REQUESTED.load(Ordering::Acquire) => {},
             UiEvent::Pipe(message) if avatar.test_variant.is_some()
-                && matches!(message.kind.as_str(), "state" | "say" | "clear_status" | "vault_terminal") => {},
+                && matches!(message.kind.as_str(), "state" | "say" | "clear_status" | "vault_terminal" | "vault_review_state") => {},
             UiEvent::Pipe(message) if LAB_RUNNER_ACTIVE.load(Ordering::Acquire)
-                && matches!(message.kind.as_str(), "state" | "say" | "show" | "reload_avatar" | "vault_terminal") => {},
+                && matches!(message.kind.as_str(), "state" | "say" | "show" | "reload_avatar" | "vault_terminal" | "vault_review_state") => {},
             UiEvent::Pipe(message) => match message.kind.as_str() {
                 "test_variant" => {
                     if let (Some(state), Some(index), Some(id)) = (message.state.as_deref(), message.variant_index, message.run_id.as_deref()) {
@@ -3117,6 +3128,7 @@ fn process_events(
                 "launch_dungeon" => launch_dungeon(message, avatar, queue, runtime),
                 "state" => {
                     if let Some(state) = message.state.as_deref() {
+                        avatar.review_presentation_id = None;
                         if avatar.terminal_cue_frames.take().is_some() {
                             avatar.stop_idle_webm("terminal-cue-replaced");
                         }
@@ -3129,17 +3141,33 @@ fn process_events(
                 }
                 "vault_terminal" => {
                     if let Some(state @ ("success" | "warning" | "error")) = message.state.as_deref() {
-                        avatar.stop_idle_webm("terminal-cue-start");
-                        avatar.terminal_cue_frames = Some(Arc::new(AtomicUsize::new(0)));
+                        avatar.review_presentation_id = None;
                         avatar.request_state(state, message.status.as_deref(), message_hwnd);
-                        avatar.render_current_state();
-                        if avatar.idle_webm_rx.is_none() && !avatar.presentation_hold_active {
-                            avatar.start_presentation_dwell(state, message_hwnd, Some("idle".into()));
+                    }
+                }
+                "vault_review_state" => {
+                    if let (Some(id), Some(state)) = (message.run_id.as_ref(), message.state.as_deref()) {
+                        if state == "idle" {
+                            if review_event_allowed(avatar.review_presentation_id.as_deref(), id, state) {
+                                avatar.review_presentation_id = None;
+                                if avatar.terminal_cue_frames.take().is_some() {
+                                    avatar.stop_idle_webm("review-presentation-released");
+                                }
+                                avatar.request_state("idle", None, message_hwnd);
+                            }
+                        } else if canonical_state(state)
+                            && review_event_allowed(avatar.review_presentation_id.as_deref(), id, state) {
+                            avatar.review_presentation_id = Some(id.clone());
+                            if avatar.terminal_cue_frames.take().is_some() {
+                                avatar.stop_idle_webm("review-presentation-replaced");
+                            }
+                            avatar.request_state(state, message.status.as_deref(), message_hwnd);
                         }
                     }
                 }
                 "say" => {
                     if let Some(text) = message.text {
+                        avatar.review_presentation_id = None;
                         log_line(format!(
                             "avatar say event received: state={}, chars={}",
                             avatar.state,
@@ -3452,6 +3480,16 @@ mod tests {
     };
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn review_cues_cannot_clear_or_replace_another_activity() {
+        assert!(super::review_event_allowed(None, "first", "working"));
+        assert!(super::review_event_allowed(Some("first"), "first", "success"));
+        assert!(super::review_event_allowed(Some("first"), "first", "idle"));
+        assert!(!super::review_event_allowed(Some("second"), "first", "idle"));
+        assert!(!super::review_event_allowed(None, "first", "success"));
+        assert!(!super::review_event_allowed(None, "first", "idle"));
+    }
 
     #[test]
     fn exit_requests_stop_without_waiting_and_restart_remains_distinct() {
