@@ -123,6 +123,8 @@
 #review-detail details{margin:.75rem 0}
 #review-detail button{padding:.55rem .8rem}
 .review-action-help{flex-basis:100%;margin:-.35rem 0 .45rem;color:var(--config-muted);font-size:.9rem}
+.review-discard{color:#ffadb3;border:1px solid #d35e68;background:#321c25;margin-top:.5rem}
+.review-discard:hover{background:#512732}
 .vault-review-result{margin:1rem 0;padding:1rem;border:2px solid #31516e;border-radius:.65rem;background:#0d1a2b}
 .vault-review-result[data-tone="complete"]{border-color:#4bb880;background:#102b24}
 .vault-review-result[data-tone="warning"]{border-color:#c99842;background:#302719}

@@ -14,7 +14,7 @@ function harness({acknowledgedJob = null, ackFailOnce = false} = {}) {
     {key: keys[0], title: "First disposable source"},
     {key: keys[1], title: "Second disposable source"}
   ];
-  const actions = ["retry", "retain", "archive", "defer"].map(action => element("button", {reviewAction: action}));
+  const actions = ["retry", "retain", "archive", "defer", "discard"].map(action => element("button", {reviewAction: action}));
   const refresh = element("button");
   const storage = new Map(acknowledgedJob ? [["ariadne-vault-review-operation", acknowledgedJob]] : []);
   const jobs = new Map();
@@ -84,11 +84,14 @@ function harness({acknowledgedJob = null, ackFailOnce = false} = {}) {
     }
     throw new Error("Unexpected fixture request " + path);
   }
-  const window = {confirm: () => true, dispatchEvent() {}, addEventListener() {}};
+  let allowConfirm = true;
+  const confirmations = [];
+  const window = {confirm: message => { confirmations.push(message); return allowConfirm; }, dispatchEvent() {}, addEventListener() {}};
   const context = vm.createContext({document, window, fetch, localStorage, CustomEvent: class {},
     setTimeout: callback => { queueMicrotask(callback); return 1; }});
   vm.runInContext(setup + "\nsetupReviewQueue();", context);
-  return {actions, byId, calls, fetch, localStorage, refresh, rows, jobs, keys};
+  return {actions, byId, calls, fetch, localStorage, refresh, rows, jobs, keys, confirmations,
+    setConfirm(value) { allowConfirm = value; }};
 }
 
 function element(tag, dataset = {}) {
@@ -148,6 +151,25 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   await continueButton.handlers.click({currentTarget: continueButton});
   await tick();
   assert.equal(ackRetry.byId("review-result").hidden, true, "the first successful acknowledgement clears the report");
+
+  const discard = harness();
+  await tick();
+  await discard.byId("review-list").children[0].handlers.click();
+  await tick();
+  const discardButton = discard.actions.find(button => button.dataset.reviewAction === "discard");
+  discard.setConfirm(false);
+  await discardButton.handlers.click();
+  assert.equal(discard.calls.filter(call => call.path === "/api/vault/review/resolve").length, 0);
+  discard.setConfirm(true);
+  await discardButton.handlers.click();
+  const submission = discard.calls.find(call => call.path === "/api/vault/review/resolve");
+  assert.equal(JSON.parse(submission.options.body).confirmed, true);
+  assert.match(discard.confirmations[0], /Permanently discard/);
+  await discard.byId("review-result-continue").handlers.click({currentTarget: discard.byId("review-result-continue")});
+  await tick();
+  await discard.byId("review-list").children[0].handlers.click();
+  await tick();
+  assert.ok(discard.actions.every(button => !button.disabled), "next document remains actionable after discard");
 
   const refreshed = harness({acknowledgedJob: "3".repeat(32)});
   await tick();

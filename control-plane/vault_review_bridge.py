@@ -38,6 +38,29 @@ def invalidate():
         _cache = None
 
 
+def _redact_discarded_jobs(key, current_id):
+    """Remove document details from earlier local reports for this revision."""
+    with _lock:
+        candidates = dict(_jobs)
+        if JOB_DIR is not None and JOB_DIR.is_dir():
+            for path in JOB_DIR.glob("*.json"):
+                job = json.loads(path.read_text(encoding="utf-8"))
+                candidates.setdefault(path.stem, job)
+        for job_id, job in candidates.items():
+            if job_id == current_id or job.get("key") != key:
+                continue
+            if job.get("state") == "running":
+                raise RuntimeError("An earlier review operation is still running.")
+            clean = {k: job[k] for k in ("job_id", "key", "action", "state", "started_at", "finished_at", "acknowledged_at") if k in job}
+            clean.update(title="Discarded document", message="Document details removed after discard.",
+                         report={"title": "Discarded document", "action": job.get("action"),
+                                 "operation_status": job.get("state"), "review_resolved": True,
+                                 "additional_action_required": False})
+            _save_job(job_id, clean)
+            if job_id in _jobs:
+                _jobs[job_id] = clean
+
+
 def command(system, root, control, model, context, output, ollama, embedding, embedding_context, *args):
     env = os.environ.copy()
     env.update(ARIADNE_VAULT_ROOT=str(root), ARIADNE_CONTROL_PLANE=str(control),
@@ -68,16 +91,18 @@ def listing(config):
     return rows
 
 
-def start(config, key, action, on_state=None, title=None):
+def start(config, key, action, on_state=None, title=None, confirmed=False):
     if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
         raise ValueError("Invalid review key.")
-    if action not in {"retry", "retain", "archive", "defer"}:
+    if action not in {"retry", "retain", "archive", "defer", "discard"}:
         raise ValueError("Invalid disposition.")
+    if action == "discard" and confirmed is not True:
+        raise ValueError("Explicit confirmation is required to discard a document.")
     with _lock:
         if any(j["state"] == "running" for j in _jobs.values()):
             raise RuntimeError("A review operation is already running.")
         job_id = uuid.uuid4().hex
-        job = {"job_id": job_id, "key": key, "action": action, "title": str(title or "Selected document")[:300], "state": "running",
+        job = {"job_id": job_id, "key": key, "action": action, "title": "Discard document" if action == "discard" else str(title or "Selected document")[:300], "state": "running",
                "message": "Action accepted. Preparing the document operation.",
                "started_at": time.time()}
         _jobs[job_id] = job
@@ -90,7 +115,10 @@ def start(config, key, action, on_state=None, title=None):
             pass
 
     def worker():
-        cmd, env = command(*config, "resolve", "--key", key, "--action", action)
+        args = ["resolve", "--key", key, "--action", action]
+        if action == "discard":
+            args.append("--confirm-discard")
+        cmd, env = command(*config, *args)
         lines = []
         try:
             process = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -123,6 +151,13 @@ def start(config, key, action, on_state=None, title=None):
                           "additional_action_required": True}
             else:
                 report = payload["report"]
+            if action == "discard" and report.get("operation_status") == "complete":
+                try:
+                    _redact_discarded_jobs(key, job_id)
+                except Exception as exc:
+                    report = {**report, "operation_status": "warning", "additional_action_required": True,
+                              "local_history_cleanup_pending": True,
+                              "error": "Vault discard completed, but local review history cleanup failed: " + str(exc)}
             state = report.get("operation_status") if report.get("operation_status") in {"complete", "warning"} else "error"
             final = {"job_id": job_id, "key": key, "action": action, "title": job.get("title"), "state": state,
                      "started_at": job.get("started_at"),
@@ -178,6 +213,20 @@ def acknowledge(job_id, on_state=None):
             job = json.loads(path.read_text(encoding="utf-8"))
         if job.get("state") == "running":
             raise RuntimeError("This review operation is still running.")
+        if (job.get("report") or {}).get("local_history_cleanup_pending"):
+            _redact_discarded_jobs(job["key"], job_id)
+            report = {**job["report"], "operation_status": "complete", "additional_action_required": False}
+            report.pop("local_history_cleanup_pending", None)
+            report.pop("error", None)
+            job = {**job, "state": "complete", "report": report, "message": "Local review history cleanup verified."}
+            _jobs[job_id] = job
+            _save_job(job_id, job)
+            if on_state:
+                try:
+                    on_state("success", "Discard history cleanup verified. Review the updated result.")
+                except Exception:
+                    pass
+            return {**job, "cleanup_recovered": True}
         if not job.get("acknowledged_at"):
             job = {**job, "acknowledged_at": time.time()}
             _jobs[job_id] = job

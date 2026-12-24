@@ -541,7 +541,7 @@ async function controlVaultJob(button) {
 function setupReviewQueue() {
   const el = id => document.getElementById(id);
   const storageKey = "ariadne-vault-review-operation";
-  let selected = null, selectedTitle = "", busy = false, reportLocked = Boolean(localStorage.getItem(storageKey));
+  let selected = null, selectedTitle = "", selectedPending = false, busy = false, reportLocked = Boolean(localStorage.getItem(storageKey));
   const status = text => { el("review-status").textContent = text; };
   async function api(path, body) {
     const response = await fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {cache:"no-store"});
@@ -559,7 +559,7 @@ function setupReviewQueue() {
     el("review-result-continue").disabled = false;
     panel.dataset.tone = report.operation_status || "error";
     el("review-result-title").textContent = report.title || "Review operation";
-    const action = ({retry:"Retry extraction", retain:"Retain and index source", archive:"Archive outside retrieval", defer:"Defer decision"})[report.action] || report.action || "Review";
+    const action = ({retry:"Retry extraction", retain:"Retain and index source", archive:"Archive outside retrieval", defer:"Defer decision", discard:"Discard document"})[report.action] || report.action || "Review";
     const state = report.operation_status === "complete" ? "Completed" : report.operation_status === "warning" ? "Completed with a warning" : "Operation failed";
     el("review-result-summary").textContent = state + " · " + action;
     const fields = [
@@ -567,7 +567,9 @@ function setupReviewQueue() {
       ["Review reason", report.review_reason], ["Original ingestion time", report.ingestion_at || "Historical ingestion timestamp unavailable"], ["Final source path", report.final_source_path],
       ["Extraction", report.final_extraction_status],
       ["Retrieval", report.retrieval?.verified ? (report.retrieval.catalogue_active ? "Verified · " + report.retrieval.indexed_chunks + "/" + report.retrieval.expected_chunks + " chunks in " + report.retrieval.index_model : "Verified outside active retrieval") : report.retrieval?.detail || "Not verified"],
-      ["Original preserved", report.original_preserved === true ? "Verified" : report.original_preserved === false ? "Could not verify" : "Not verified"],
+      ...(report.action === "discard" ? [["Source deleted", report.source_deleted === true ? "Verified" : "Not verified"],
+        ["Source copies removed", report.removed_source_copies], ["Index entries removed", report.removed_index_entries],
+        ["Generated stores updated", report.removed_generated_files]] : [["Original preserved", report.original_preserved === true ? "Verified" : report.original_preserved === false ? "Could not verify" : "Not verified"]]),
       ["Review record", report.review_resolved ? "Resolved" : "Still outstanding"],
       ["Outstanding reviews", report.outstanding_review_count == null ? "Unavailable" : String(report.outstanding_review_count)],
       ["Next step", report.additional_action_required ? "Further action required" : "No further action required"],
@@ -625,6 +627,7 @@ function setupReviewQueue() {
       const row = (await api("/api/vault/review/detail?key=" + key)).data;
       selected = key;
       selectedTitle = row.title || row.path || "Selected document";
+      selectedPending = Boolean(row.discard_pending);
       controls();
       el("review-detail-title").textContent = row.title;
       el("review-date").textContent = "Source: " + (row.path || "Path not recorded") + " · Document date: " + (row.date || "Not recorded") + " · Originally ingested: " + (row.ingestion_at || "Historical timestamp unavailable");
@@ -650,7 +653,7 @@ function setupReviewQueue() {
   }
   function controls(disabled) {
     const locked = Boolean(disabled || busy || reportLocked);
-    document.querySelectorAll("[data-review-action]").forEach(button => button.disabled = locked || !selected);
+    document.querySelectorAll("[data-review-action]").forEach(button => button.disabled = locked || !selected || (selectedPending && button.dataset.reviewAction !== "discard"));
     document.querySelectorAll("#review-refresh, #review-list button").forEach(button => button.disabled = locked);
   }
   async function follow(jobId) {
@@ -699,10 +702,11 @@ function setupReviewQueue() {
     if (action === "archive" && !window.confirm("Archive this source outside active retrieval? The original will be preserved.")) return;
     if (action === "retain" && !window.confirm("Index the original source without AI enrichment? Incremental indexing may use the configured embedding service.")) return;
     if (action === "retry" && !window.confirm("Retry extraction for this source only? Successful extraction will be indexed.")) return;
+    if (action === "discard" && !window.confirm("Permanently discard this document and remove its associated Vault records and embeddings? This cannot be undone.")) return;
     busy = true; controls(true);
     status("Request accepted · “" + selectedTitle + "” · starting " + action.replaceAll("_"," ") + "…");
     try {
-      const started = await api("/api/vault/review/resolve", {key:selected, action, title:selectedTitle});
+      const started = await api("/api/vault/review/resolve", {key:selected, action, title:selectedTitle, confirmed:action === "discard"});
       localStorage.setItem(storageKey, started.job_id);
       await follow(started.job_id);
     } catch (error) { status("Operation failed · " + error.message); }
@@ -718,6 +722,11 @@ function setupReviewQueue() {
       status("Acknowledging result and returning Ariadne to ready…");
       try {
         const acknowledged = await api("/api/vault/review/acknowledge", {job_id:jobId});
+        if (acknowledged.cleanup_recovered) {
+          showReport(acknowledged.report);
+          status("Local review history cleanup verified. Read the updated result before continuing.");
+          return;
+        }
         if (!acknowledged.acknowledged_at) throw new Error("The server did not confirm that the acknowledgement was saved.");
       } catch (error) {
         status("Acknowledgement failed · " + error.message);
@@ -728,6 +737,7 @@ function setupReviewQueue() {
     reportLocked = false;
     selected = null;
     selectedTitle = "";
+    selectedPending = false;
     el("review-result").hidden = true;
     localStorage.removeItem(storageKey);
     controls();

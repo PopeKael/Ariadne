@@ -12758,7 +12758,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
             if path == "/api/vault/review/resolve":
                 try:
                     job = vault_review_bridge.start(vault_review_config(), body.get("key"), body.get("action"),
-                                                       on_state=emit_host_state, title=body.get("title"))
+                                                       on_state=emit_host_state, title=body.get("title"),
+                                                       confirmed=body.get("confirmed") is True)
                     self.send_json({"ok": True, "job_id": job}, 202)
                 except (ValueError, RuntimeError) as exc:
                     self.send_json({"ok": False, "message": str(exc)}, 409)
@@ -12767,7 +12768,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 try:
                     job = vault_review_bridge.acknowledge(body.get("job_id"), on_state=emit_host_state)
                     self.send_json({"ok": True, "job_id": job["job_id"],
-                                    "acknowledged_at": job["acknowledged_at"]})
+                                    "acknowledged_at": job.get("acknowledged_at"),
+                                    "cleanup_recovered": job.get("cleanup_recovered", False), "report": job.get("report")})
                 except (ValueError, RuntimeError) as exc:
                     self.send_json({"ok": False, "message": str(exc)}, 409)
                 return

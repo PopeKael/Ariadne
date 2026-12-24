@@ -25,12 +25,24 @@ Open Vault: Review to inspect the source, reason and captured final response.
 Retry runs extraction for one source. A valid result is published through
 incremental indexing. Retain indexes the source without AI enrichment.
 Archive preserves a copy outside active retrieval. Defer records a decision
-while leaving the item outstanding. The history records dispositions and
+while leaving the item outstanding. Discard permanently removes the selected
+revision and its managed data after explicit confirmation. The history records dispositions and
 publication attempts under the private Vault data directory.
 
 Publication requires the existing compatible index and the shared ingestion
 lock. Source hashes and duplicate identities are checked. Failures leave the
 source available for inspection. Avoid running a full rebuild for a review.
+
+Discard blocks the revision before removing its source copies, catalogue and
+index entries, associated relationships, and captured checkpoint data. Shared
+entities and other revisions are preserved. An interrupted cleanup stays in
+the queue as **Discard cleanup pending**. Select it and confirm Discard again
+to resume. Vault writers wait until pending cleanup is complete.
+
+The retained audit contains revision hashes, completion time and cleanup
+counts. Discard checks for committed or staged Git content and stops when it
+finds it. Git history and external backups require separate handling. The
+workflow does not rewrite repository history or erase external backups.
 
 ## Verification and recovery
 

@@ -14,6 +14,43 @@ class ReviewBridgeTests(unittest.TestCase):
         for key, action in [("../source", "archive"), ("a" * 64, "delete")]:
             with self.assertRaises(ValueError):
                 bridge.start((), key, action)
+        with self.assertRaisesRegex(ValueError, "confirmation"):
+            bridge.start((), "a" * 64, "discard")
+
+    def test_discard_redacts_only_matching_historical_jobs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bridge.configure_job_dir(folder)
+            try:
+                old = {"job_id": "1" * 32, "key": "a" * 64, "action": "retry", "state": "warning",
+                       "title": "Synthetic private title", "report": {"error": "Synthetic private content"}}
+                other = {"job_id": "2" * 32, "key": "b" * 64, "state": "complete", "report": {"title": "Other"}}
+                bridge._save_job(old["job_id"], old)
+                bridge._save_job(other["job_id"], other)
+                bridge._redact_discarded_jobs("a" * 64, "3" * 32)
+                redacted = bridge.status(old["job_id"])
+                self.assertNotIn("Synthetic private", json.dumps(redacted))
+                self.assertEqual(bridge.status(other["job_id"]), other)
+            finally:
+                bridge.JOB_DIR = None
+
+    def test_discard_history_cleanup_can_be_retried_before_acknowledgement(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bridge.configure_job_dir(folder)
+            job_id = "4" * 32
+            job = {"job_id": job_id, "key": "a" * 64, "action": "discard", "state": "warning",
+                   "report": {"operation_status": "warning", "local_history_cleanup_pending": True,
+                              "additional_action_required": True}}
+            bridge._save_job(job_id, job)
+            try:
+                with patch.object(bridge, "_redact_discarded_jobs") as redact:
+                    recovered = bridge.acknowledge(job_id)
+                redact.assert_called_once_with("a" * 64, job_id)
+                self.assertTrue(recovered["cleanup_recovered"])
+                self.assertNotIn("acknowledged_at", recovered)
+                self.assertEqual(recovered["report"]["operation_status"], "complete")
+                self.assertIsNotNone(bridge.acknowledge(job_id)["acknowledged_at"])
+            finally:
+                bridge.JOB_DIR = None
 
     def test_list_cache_and_invalidation(self):
         bridge.invalidate()
