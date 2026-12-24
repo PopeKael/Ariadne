@@ -68,7 +68,7 @@ def listing(config):
     return rows
 
 
-def start(config, key, action, on_state=None):
+def start(config, key, action, on_state=None, title=None):
     if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
         raise ValueError("Invalid review key.")
     if action not in {"retry", "retain", "archive", "defer"}:
@@ -77,7 +77,7 @@ def start(config, key, action, on_state=None):
         if any(j["state"] == "running" for j in _jobs.values()):
             raise RuntimeError("A review operation is already running.")
         job_id = uuid.uuid4().hex
-        job = {"job_id": job_id, "key": key, "action": action, "state": "running",
+        job = {"job_id": job_id, "key": key, "action": action, "title": str(title or "Selected document")[:300], "state": "running",
                "message": "Action accepted. Preparing the document operation.",
                "started_at": time.time()}
         _jobs[job_id] = job
@@ -124,11 +124,13 @@ def start(config, key, action, on_state=None):
             else:
                 report = payload["report"]
             state = report.get("operation_status") if report.get("operation_status") in {"complete", "warning"} else "error"
-            final = {"job_id": job_id, "key": key, "action": action, "state": state,
+            final = {"job_id": job_id, "key": key, "action": action, "title": job.get("title"), "state": state,
+                     "started_at": job.get("started_at"),
                      "message": report.get("error") or ("Action complete." if state == "complete" else "Action failed."),
                      "report": report, "finished_at": time.time()}
         except Exception as exc:
-            final = {"job_id": job_id, "key": key, "action": action, "state": "error",
+            final = {"job_id": job_id, "key": key, "action": action, "title": job.get("title"), "state": "error",
+                     "started_at": job.get("started_at"),
                      "message": str(exc), "report": {"title": "Review operation", "action": action,
                      "operation_status": "error", "error": str(exc), "additional_action_required": True},
                      "finished_at": time.time()}

@@ -541,7 +541,7 @@ async function controlVaultJob(button) {
 function setupReviewQueue() {
   const el = id => document.getElementById(id);
   const storageKey = "ariadne-vault-review-operation";
-  let selected = null, busy = false, reportLocked = Boolean(localStorage.getItem(storageKey));
+  let selected = null, selectedTitle = "", busy = false, reportLocked = Boolean(localStorage.getItem(storageKey));
   const status = text => { el("review-status").textContent = text; };
   async function api(path, body) {
     const response = await fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {cache:"no-store"});
@@ -556,6 +556,7 @@ function setupReviewQueue() {
     el("review-detail").hidden = true;
     const panel = el("review-result");
     panel.hidden = false;
+    el("review-result-continue").disabled = false;
     panel.dataset.tone = report.operation_status || "error";
     el("review-result-title").textContent = report.title || "Review operation";
     const action = ({retry:"Retry extraction", retain:"Retain and index source", archive:"Archive outside retrieval", defer:"Defer decision"})[report.action] || report.action || "Review";
@@ -584,7 +585,7 @@ function setupReviewQueue() {
     operations.replaceChildren();
     for (const item of report.operations || []) {
       const li = document.createElement("li");
-      const details = [item.detail, item.reason, item.attempt_count != null ? item.attempt_count + " attempt(s)" : null,
+      const details = [item.detail, item.reason, item.attempt_count != null ? item.attempt_count + " recorded model attempt(s)" : null,
         item.indexed_chunks != null ? item.indexed_chunks + "/" + item.expected_chunks + " chunks" : null,
         item.index_model ? "model " + item.index_model : null].filter(Boolean);
       li.textContent = item.operation + ": " + item.status + (details.length ? " · " + details.join(" · ") : "");
@@ -623,12 +624,23 @@ function setupReviewQueue() {
     try {
       const row = (await api("/api/vault/review/detail?key=" + key)).data;
       selected = key;
+      selectedTitle = row.title || row.path || "Selected document";
       controls();
       el("review-detail-title").textContent = row.title;
       el("review-date").textContent = "Source: " + (row.path || "Path not recorded") + " · Document date: " + (row.date || "Not recorded") + " · Originally ingested: " + (row.ingestion_at || "Historical timestamp unavailable");
       el("review-processing").textContent = "Current extraction status: " + (row.processing_status || "Historical status unavailable") + " · Retrieval status: " + (row.evidence?.retrieval_status || "Historical status unavailable");
       el("review-explanation").textContent = "Why it was flagged: " + row.explanation;
-      el("review-recommendation").textContent = row.recommendation || "No recommendation was recorded.";
+      const assessment = row.assessment;
+      el("review-recommendation").textContent = assessment ? [
+        "Assessment · " + assessment.layer,
+        "What went wrong: " + (assessment.problem || row.explanation || "No explanation recorded."),
+        "Evidence: " + (assessment.evidence_summary || "No additional evidence recorded."),
+        "Source: " + (assessment.source_note || "Source status unavailable."),
+        "Recommended action: " + (assessment.recommendation || "No recommendation recorded."),
+        "Why: " + (assessment.recommendation_reason || "No reason recorded."),
+        "Alternative: " + (assessment.alternative || "No supported alternative recorded."),
+        "Uncertainty: " + (assessment.uncertainty || "Not recorded.")
+      ].join("\n") : row.recommendation || "No recommendation was recorded.";
       el("review-source").textContent = row.source;
       el("review-evidence").textContent = JSON.stringify(row.evidence, null, 2);
       el("review-detail").hidden = false;
@@ -643,10 +655,15 @@ function setupReviewQueue() {
   }
   async function follow(jobId) {
     let result;
+    const started = Date.now();
     do {
       await new Promise(resolve => setTimeout(resolve, 1000));
       result = (await api("/api/vault/review/job?id=" + jobId)).data;
-      if (result.state === "running") status(result.message || "Working on the selected document…");
+      if (result.state === "running") {
+        const elapsed = result.started_at ? Math.max(0, Math.floor(Date.now() / 1000 - result.started_at)) : Math.max(0, Math.floor((Date.now() - started) / 1000));
+        status("Processing “" + (result.title || selectedTitle || "Selected document") + "” · " + result.action + " · " + elapsed + " seconds elapsed" +
+          (result.message ? "\n" + result.message : ""));
+      }
     } while (result.state === "running");
     const report = result.report || {title:"Review operation", action:result.action, operation_status:"error", error:result.message, additional_action_required:true};
     showReport(report);
@@ -683,9 +700,9 @@ function setupReviewQueue() {
     if (action === "retain" && !window.confirm("Index the original source without AI enrichment? Incremental indexing may use the configured embedding service.")) return;
     if (action === "retry" && !window.confirm("Retry extraction for this source only? Successful extraction will be indexed.")) return;
     busy = true; controls(true);
-    status("Request accepted · starting " + action.replaceAll("_"," ") + "…");
+    status("Request accepted · “" + selectedTitle + "” · starting " + action.replaceAll("_"," ") + "…");
     try {
-      const started = await api("/api/vault/review/resolve", {key:selected, action});
+      const started = await api("/api/vault/review/resolve", {key:selected, action, title:selectedTitle});
       localStorage.setItem(storageKey, started.job_id);
       await follow(started.job_id);
     } catch (error) { status("Operation failed · " + error.message); }
@@ -693,20 +710,24 @@ function setupReviewQueue() {
   }));
   el("review-result-continue").addEventListener("click", async buttonEvent => {
     if (busy) return;
+    const button = buttonEvent.currentTarget;
+    if (!button || button.disabled) return;
+    button.disabled = true;
     const jobId = localStorage.getItem(storageKey);
     if (jobId) {
-      buttonEvent.currentTarget.disabled = true;
       status("Acknowledging result and returning Ariadne to ready…");
       try {
-        await api("/api/vault/review/acknowledge", {job_id:jobId});
+        const acknowledged = await api("/api/vault/review/acknowledge", {job_id:jobId});
+        if (!acknowledged.acknowledged_at) throw new Error("The server did not confirm that the acknowledgement was saved.");
       } catch (error) {
         status("Acknowledgement failed · " + error.message);
-        buttonEvent.currentTarget.disabled = false;
+        button.disabled = false;
         return;
       }
     }
     reportLocked = false;
     selected = null;
+    selectedTitle = "";
     el("review-result").hidden = true;
     localStorage.removeItem(storageKey);
     controls();

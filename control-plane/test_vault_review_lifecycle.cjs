@@ -8,7 +8,7 @@ const end = source.indexOf("function setupVaultPageControls()", start);
 assert.ok(start >= 0 && end > start, "review queue setup function must be present");
 const setup = source.slice(start, end);
 
-function harness({acknowledgedJob = null} = {}) {
+function harness({acknowledgedJob = null, ackFailOnce = false} = {}) {
   const keys = ["1".repeat(64), "2".repeat(64)];
   const rows = [
     {key: keys[0], title: "First disposable source"},
@@ -20,6 +20,7 @@ function harness({acknowledgedJob = null} = {}) {
   const jobs = new Map();
   const calls = [];
   let jobNumber = acknowledgedJob ? 1 : 0;
+  let ackFailed = false;
   const nodes = new Map();
   const byId = id => {
     if (!nodes.has(id)) nodes.set(id, element("div"));
@@ -72,6 +73,10 @@ function harness({acknowledgedJob = null} = {}) {
       }});
     }
     if (path === "/api/vault/review/acknowledge") {
+      if (ackFailOnce && !ackFailed) {
+        ackFailed = true;
+        return response({ok: false, message: "Temporary acknowledgement failure."}, false);
+      }
       const job = jobs.get(body.job_id) || {job_id: body.job_id, state: "complete"};
       job.acknowledged_at = 123;
       jobs.set(body.job_id, job);
@@ -95,8 +100,8 @@ function element(tag, dataset = {}) {
     scrollIntoView() {}}
 }
 
-function response(value) {
-  return {ok: true, json: async () => value};
+function response(value, ok = true) {
+  return {ok, json: async () => value};
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -129,13 +134,28 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(app.jobs.size, 2, "both reports remain in the durable job fixture");
   assert.equal(app.calls.filter(call => call.path === "/api/vault/review/acknowledge").length, 2);
 
+  const ackRetry = harness({ackFailOnce: true});
+  await tick();
+  await ackRetry.byId("review-list").children[0].handlers.click();
+  await tick();
+  await ackRetry.actions.find(button => button.dataset.reviewAction === "retain").handlers.click();
+  await tick();
+  const continueButton = ackRetry.byId("review-result-continue");
+  await continueButton.handlers.click({currentTarget: continueButton});
+  assert.match(ackRetry.byId("review-status").textContent, /Acknowledgement failed · Temporary acknowledgement failure/);
+  assert.equal(continueButton.disabled, false, "failed acknowledgement restores a clickable button");
+  assert.equal(ackRetry.byId("review-result").hidden, false, "failed acknowledgement preserves the completion report");
+  await continueButton.handlers.click({currentTarget: continueButton});
+  await tick();
+  assert.equal(ackRetry.byId("review-result").hidden, true, "the first successful acknowledgement clears the report");
+
   const refreshed = harness({acknowledgedJob: "3".repeat(32)});
   await tick();
   assert.equal(refreshed.localStorage.getItem("ariadne-vault-review-operation"), null,
     "refresh observes durable acknowledgement and clears the old UI lock");
   assert.equal(refreshed.byId("review-result").hidden, true,
     "historical completion does not reopen or block the next review");
-  console.log("Two-document review acknowledgement, lock release, and refresh lifecycle passed.");
+  console.log("Two-document review lifecycle, first-click acknowledgement failure recovery, lock release, and refresh lifecycle passed.");
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
