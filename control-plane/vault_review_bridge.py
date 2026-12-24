@@ -27,9 +27,23 @@ def _save_job(job_id, value):
         return
     JOB_DIR.mkdir(parents=True, exist_ok=True)
     path = JOB_DIR / (job_id + ".json")
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=True, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(job_id + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        tmp.write_text(json.dumps(value, ensure_ascii=True, indent=2), encoding="utf-8")
+        # Windows readers and security scanners can briefly hold the destination.
+        for attempt in range(12):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 11:
+                    raise
+                time.sleep(min(0.05 * (attempt + 1), 0.5))
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def invalidate():
@@ -120,12 +134,16 @@ def start(config, key, action, on_state=None, title=None, confirmed=False):
             args.append("--confirm-discard")
         cmd, env = command(*config, *args)
         lines = []
+        last_saved = time.monotonic()
         try:
             process = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                        text=True, encoding="utf-8", errors="replace", bufsize=1)
             with _lock:
                 job["message"] = "Running " + action.replace("_", " ") + " for this document."
-                _save_job(job_id, job)
+                try:
+                    _save_job(job_id, job)
+                except OSError:
+                    job["progress_persistence_delayed"] = True
             for line in process.stdout or ():
                 line = line.strip()
                 if not line:
@@ -133,7 +151,13 @@ def start(config, key, action, on_state=None, title=None, confirmed=False):
                 lines.append(line)
                 with _lock:
                     job["message"] = line[:600]
-                    _save_job(job_id, job)
+                    if time.monotonic() - last_saved >= 5:
+                        try:
+                            _save_job(job_id, job)
+                            last_saved = time.monotonic()
+                        except OSError:
+                            # A progress write must never abandon a live subprocess.
+                            job["progress_persistence_delayed"] = True
             code = process.wait()
             payload = None
             for line in reversed(lines):
@@ -149,15 +173,9 @@ def start(config, key, action, on_state=None, title=None, confirmed=False):
                           "operation_status": "error", "error": "\n".join(lines[-12:]) or
                           f"Review process exited with code {code}.",
                           "additional_action_required": True}
+                report["error"] = f"Review worker exited without a result (code {code}). Refresh the queue to check the operation state."
             else:
                 report = payload["report"]
-            if action == "discard" and report.get("operation_status") == "complete":
-                try:
-                    _redact_discarded_jobs(key, job_id)
-                except Exception as exc:
-                    report = {**report, "operation_status": "warning", "additional_action_required": True,
-                              "local_history_cleanup_pending": True,
-                              "error": "Vault discard completed, but local review history cleanup failed: " + str(exc)}
             state = report.get("operation_status") if report.get("operation_status") in {"complete", "warning"} else "error"
             final = {"job_id": job_id, "key": key, "action": action, "title": job.get("title"), "state": state,
                      "started_at": job.get("started_at"),
@@ -171,7 +189,10 @@ def start(config, key, action, on_state=None, title=None, confirmed=False):
                      "finished_at": time.time()}
         with _lock:
             _jobs[job_id] = final
-            _save_job(job_id, final)
+            try:
+                _save_job(job_id, final)
+            except OSError as exc:
+                final["persistence_warning"] = str(exc)
             invalidate()
         if on_state:
             try:
@@ -194,7 +215,19 @@ def status(job_id):
     if JOB_DIR is not None:
         path = JOB_DIR / (job_id + ".json")
         if path.is_file():
-            return json.loads(path.read_text(encoding="utf-8"))
+            with _lock:
+                job = json.loads(path.read_text(encoding="utf-8"))
+                if job.get("state") == "running":
+                    message = "The core restarted before this review result was recorded. Refresh the queue to check for pending cleanup."
+                    job = {**job, "state": "error", "message": message, "finished_at": time.time(),
+                           "report": {"title": job.get("title", "Review operation"), "action": job.get("action"),
+                                      "operation_status": "error", "error": message, "additional_action_required": True}}
+                    _jobs[job_id] = job
+                    try:
+                        _save_job(job_id, job)
+                    except OSError as exc:
+                        job["persistence_warning"] = str(exc)
+                return dict(job)
     raise ValueError("Review operation is no longer available. Refresh the queue.")
 
 
@@ -210,7 +243,7 @@ def acknowledge(job_id, on_state=None):
             path = JOB_DIR / (job_id + ".json")
             if not path.is_file():
                 raise ValueError("Review operation is no longer available. Refresh the queue.")
-            job = json.loads(path.read_text(encoding="utf-8"))
+            job = status(job_id)
         if job.get("state") == "running":
             raise RuntimeError("This review operation is still running.")
         if (job.get("report") or {}).get("local_history_cleanup_pending"):

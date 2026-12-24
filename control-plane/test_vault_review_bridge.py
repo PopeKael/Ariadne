@@ -10,6 +10,66 @@ import vault_review_bridge as bridge
 
 
 class ReviewBridgeTests(unittest.TestCase):
+    def test_refresh_after_core_restart_reports_interruption_and_can_acknowledge(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bridge.configure_job_dir(folder)
+            job_id = "8" * 32
+            try:
+                bridge._save_job(job_id, {"job_id": job_id, "key": "a" * 64, "action": "discard",
+                                          "state": "running", "message": "Checking snapshots 45/97"})
+                with bridge._lock:
+                    bridge._jobs.clear()
+                result = bridge.status(job_id)
+                self.assertEqual(result["state"], "error")
+                self.assertNotIn("45/97", result["message"])
+                self.assertIn("restarted", result["message"])
+                self.assertIsNotNone(bridge.acknowledge(job_id)["acknowledged_at"])
+            finally:
+                bridge.JOB_DIR = None
+                with bridge._lock:
+                    bridge._jobs.clear()
+
+    def test_windows_replace_retries_and_progress_failure_does_not_abandon_worker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bridge.configure_job_dir(folder)
+            real_replace = bridge.os.replace
+            calls = []
+            def sharing_violation_once(source, destination):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise PermissionError("temporary sharing violation")
+                return real_replace(source, destination)
+            try:
+                with patch.object(bridge.os, "replace", side_effect=sharing_violation_once):
+                    bridge._save_job("1" * 32, {"state": "running"})
+                self.assertEqual(len(calls), 2)
+                save = bridge._save_job
+                writes = []
+                def fail_progress_once(job_id, value):
+                    writes.append(1)
+                    if len(writes) == 2:
+                        raise PermissionError("temporary progress failure")
+                    return save(job_id, value)
+                class Process:
+                    stdout = [json.dumps({"report": {"operation_status": "complete"}}) + "\n"]
+                    @staticmethod
+                    def wait():
+                        return 0
+                with patch.object(bridge, "_save_job", side_effect=fail_progress_once), \
+                     patch.object(bridge, "command", return_value=([], {})), \
+                     patch.object(bridge.subprocess, "Popen", return_value=Process()):
+                    job_id = bridge.start((), "a" * 64, "retain")
+                    for _ in range(100):
+                        result = bridge.status(job_id)
+                        if result["state"] != "running":
+                            break
+                        time.sleep(0.01)
+                self.assertEqual(result["state"], "complete")
+            finally:
+                bridge.JOB_DIR = None
+                with bridge._lock:
+                    bridge._jobs.clear()
+
     def test_rejects_invalid_input(self):
         for key, action in [("../source", "archive"), ("a" * 64, "delete")]:
             with self.assertRaises(ValueError):

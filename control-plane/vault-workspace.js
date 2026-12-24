@@ -567,9 +567,9 @@ function setupReviewQueue() {
       ["Review reason", report.review_reason], ["Original ingestion time", report.ingestion_at || "Historical ingestion timestamp unavailable"], ["Final source path", report.final_source_path],
       ["Extraction", report.final_extraction_status],
       ["Retrieval", report.retrieval?.verified ? (report.retrieval.catalogue_active ? "Verified · " + report.retrieval.indexed_chunks + "/" + report.retrieval.expected_chunks + " chunks in " + report.retrieval.index_model : "Verified outside active retrieval") : report.retrieval?.detail || "Not verified"],
-      ...(report.action === "discard" ? [["Source deleted", report.source_deleted === true ? "Verified" : "Not verified"],
-        ["Source copies removed", report.removed_source_copies], ["Index entries removed", report.removed_index_entries],
-        ["Generated stores updated", report.removed_generated_files]] : [["Original preserved", report.original_preserved === true ? "Verified" : report.original_preserved === false ? "Could not verify" : "Not verified"]]),
+      ...(report.action === "discard" ? [["Source preserved", report.source_preserved === true ? "Verified in Failed/Discarded" : "Not verified"],
+        ["Catalogue entries removed", report.catalogue_entries_removed],
+        ["Historical snapshots", "Unchanged"]] : [["Original preserved", report.original_preserved === true ? "Verified" : report.original_preserved === false ? "Could not verify" : "Not verified"]]),
       ["Review record", report.review_resolved ? "Resolved" : "Still outstanding"],
       ["Outstanding reviews", report.outstanding_review_count == null ? "Unavailable" : String(report.outstanding_review_count)],
       ["Next step", report.additional_action_required ? "Further action required" : "No further action required"],
@@ -702,7 +702,7 @@ function setupReviewQueue() {
     if (action === "archive" && !window.confirm("Archive this source outside active retrieval? The original will be preserved.")) return;
     if (action === "retain" && !window.confirm("Index the original source without AI enrichment? Incremental indexing may use the configured embedding service.")) return;
     if (action === "retry" && !window.confirm("Retry extraction for this source only? Successful extraction will be indexed.")) return;
-    if (action === "discard" && !window.confirm("Permanently discard this document and remove its associated Vault records and embeddings? This cannot be undone.")) return;
+    if (action === "discard" && !window.confirm("Move this document to Failed/Discarded and exclude it from retrieval and future ingestion? Historical snapshots will remain unchanged.")) return;
     busy = true; controls(true);
     status("Request accepted · “" + selectedTitle + "” · starting " + action.replaceAll("_"," ") + "…");
     try {

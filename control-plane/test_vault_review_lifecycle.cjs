@@ -164,7 +164,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   await discardButton.handlers.click();
   const submission = discard.calls.find(call => call.path === "/api/vault/review/resolve");
   assert.equal(JSON.parse(submission.options.body).confirmed, true);
-  assert.match(discard.confirmations[0], /Permanently discard/);
+  assert.match(discard.confirmations[0], /Failed\/Discarded/);
   await discard.byId("review-result-continue").handlers.click({currentTarget: discard.byId("review-result-continue")});
   await tick();
   await discard.byId("review-list").children[0].handlers.click();
