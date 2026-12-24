@@ -20,3 +20,11 @@ to be checked after a full host exit and launch.
 Validation covered the review bridge, simulated navigation and acknowledgement,
 Vault regressions and the Rust host suite. No production review records were
 modified by the tests.
+
+## Page-entry defaults
+
+The shared page shell now requests the idle pose on page entry and refresh when
+the operational snapshot shows no active work. It uses the existing Core
+avatar preview endpoint, so this page-entry behaviour takes effect on the next
+page load without restarting either process. Active work and explicit launches
+retain their own state. Navigation never waits for the avatar request.

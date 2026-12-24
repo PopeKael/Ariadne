@@ -108,6 +108,32 @@
     return runtimePending;
   }
   window.ariadneRuntime = {snapshot: null, operationalState: null, refresh: loadRuntime, modelControl};
+  // Every page enters at its default pose. Actual activity events remain
+  // authoritative while work is in progress.
+  const pageAvatarDefaults = new Map(routes.flatMap(([, , paths]) => paths.map(path => [path, "idle"])));
+  let pageAvatarEntry = 0;
+  document.addEventListener("pointerdown", () => { pageAvatarEntry++; }, true);
+  document.addEventListener("keydown", () => { pageAvatarEntry++; }, true);
+  function avatarWorkIsActive(snapshot) {
+    const state = snapshot?.operational_state;
+    if (!state || !state.conversation || !state.jobs || !state.gpu) return true;
+    if (!["idle", "complete", "error"].includes(state.conversation.state)) return true;
+    if (state.gpu.transition_state !== "IDLE" || state.gpu.current_gpu_owner !== "NONE") return true;
+    return (state.jobs.items || []).some(job => ["running", "starting", "releasing", "pausing", "stopping"].includes(job.state));
+  }
+  async function enterPageAvatar(path, launch = false) {
+    const entry = ++pageAvatarEntry, pose = pageAvatarDefaults.get(path);
+    if (!pose || launch) return;
+    try {
+      const snapshot = await window.ariadneRuntime.refresh();
+      if (entry !== pageAvatarEntry || location.pathname !== path || avatarWorkIsActive(snapshot)) return;
+      // This existing Host preview endpoint also works with the resident Core.
+      // No host or core restart is needed for page-entry synchronization.
+      await fetch("/api/configuration/avatar/preview", {method: "POST",
+        headers: {"Content-Type": "application/json"}, body: JSON.stringify({state: pose})});
+    } catch (_) { /* Presentation must never block navigation. */ }
+  }
+  window.ariadnePageAvatar = {enter: enterPageAvatar};
   function refreshRuntime() { void loadRuntime().catch(() => {}); }
   modelTrigger.addEventListener("click",()=>{panel.hidden=!panel.hidden;modelTrigger.setAttribute("aria-expanded",String(!panel.hidden));if(!panel.hidden)void loadModelControl()});document.addEventListener("click",event=>{if(!modelWrap.contains(event.target)){panel.hidden=true;modelTrigger.setAttribute("aria-expanded","false")}});
   apply.addEventListener("click",async()=>{const model=select.value;if(!model)return;apply.disabled=true;status.className="ariadne-model-status";status.textContent=`Ariadne is loading ${model}…`;try{const response=await fetch("/api/model-control/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model})}),payload=await response.json();if(!response.ok||!payload.ok)throw new Error(payload.message||`HTTP ${response.status}`);status.className="ariadne-model-status success";status.textContent=payload.message;invalidateModelControl();await Promise.all([loadModelControl(),loadRuntime()])}catch(error){status.className="ariadne-model-status error";status.textContent=error.message}finally{apply.disabled=!select.options.length}});
@@ -390,6 +416,7 @@
       if (!next.scope) Object.assign(next, mount(key, next.root, launch));
       else { next.scope.setActive(true); next.scope.resumeReads(); next.lifecycle.resume?.({launch}); }
       current = next; instances.set(key, next);
+      void window.ariadnePageAvatar?.enter(location.pathname, launch);
       updateNav();
       next.root.querySelector("main")?.focus({preventScroll: true});
       window.scrollTo(0, 0);
@@ -495,5 +522,5 @@
 })();
 
 
-  refreshRuntime();window.setInterval(refreshRuntime,5000);window.setInterval(()=>{if(!panel.hidden)void loadModelControl()},30000);
+  refreshRuntime(); void enterPageAvatar(location.pathname); window.setInterval(refreshRuntime,5000);window.setInterval(()=>{if(!panel.hidden)void loadModelControl()},30000);
 })();
