@@ -12763,6 +12763,14 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 except (ValueError, RuntimeError) as exc:
                     self.send_json({"ok": False, "message": str(exc)}, 409)
                 return
+            if path == "/api/vault/review/acknowledge":
+                try:
+                    job = vault_review_bridge.acknowledge(body.get("job_id"), on_state=emit_host_state)
+                    self.send_json({"ok": True, "job_id": job["job_id"],
+                                    "acknowledged_at": job["acknowledged_at"]})
+                except (ValueError, RuntimeError) as exc:
+                    self.send_json({"ok": False, "message": str(exc)}, 409)
+                return
             if path == '/api/media/defaults':
                 if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ('creator', 'project')):
                     self.send_json({'ok': False, 'message': 'Creator and project must be text.'}, 400)

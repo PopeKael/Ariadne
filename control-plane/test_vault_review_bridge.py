@@ -1,6 +1,7 @@
 import unittest
 import json
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -54,6 +55,84 @@ class ReviewBridgeTests(unittest.TestCase):
             self.assertEqual(bridge.status(job_id)["report"], payload["report"])
             self.assertEqual(activity[0][0], "working")
             self.assertEqual(activity[-1][0], "success")
+            ready = []
+            acknowledged = bridge.acknowledge(job_id, lambda *args: ready.append(args))
+            self.assertIsNotNone(acknowledged["acknowledged_at"])
+            self.assertEqual(bridge.status(job_id)["report"], payload["report"])
+            self.assertEqual(ready, [("idle", "Vault review ready for the next document.")])
             bridge.JOB_DIR = None
+
+    def test_two_consecutive_operations_acknowledge_and_reset_avatar(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bridge.configure_job_dir(folder)
+            with bridge._lock:
+                bridge._jobs.clear()
+            titles = ["First document", "Second document"]
+            payloads = [{"report": {"title": title, "action": "retain",
+                                    "operation_status": "complete", "review_resolved": True}}
+                        for title in titles]
+
+            class Process:
+                def __init__(self, payload):
+                    self.stdout = [json.dumps(payload) + "\n"]
+
+                @staticmethod
+                def wait():
+                    return 0
+
+            activity = []
+            with patch.object(bridge, "command", return_value=([], {})), \
+                 patch.object(bridge.subprocess, "Popen", side_effect=[Process(item) for item in payloads]):
+                for number, title in enumerate(titles, start=1):
+                    job_id = bridge.start((), f"{number:x}" * 64, "retain", lambda *args: activity.append(args))
+                    for _ in range(100):
+                        result = bridge.status(job_id)
+                        if result["state"] != "running":
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(result["report"]["title"], title)
+                    self.assertIsNotNone(bridge.acknowledge(job_id,
+                        lambda *args: activity.append(args))["acknowledged_at"])
+                    self.assertEqual(bridge.status(job_id)["report"]["title"], title)
+            self.assertEqual([state for state, _ in activity],
+                             ["working", "success", "idle", "working", "success", "idle"])
+            bridge.JOB_DIR = None
+
+    def test_duplicate_submission_is_blocked_until_active_operation_finishes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bridge.configure_job_dir(folder)
+            entered, release = threading.Event(), threading.Event()
+            payload = {"report": {"title": "Example", "action": "retain", "operation_status": "complete"}}
+
+            class Process:
+                def __init__(self):
+                    self.stdout = self.lines()
+
+                def lines(self):
+                    entered.set()
+                    release.wait(1)
+                    yield json.dumps(payload) + "\n"
+
+                @staticmethod
+                def wait():
+                    return 0
+
+            try:
+                with patch.object(bridge, "command", return_value=([], {})), \
+                     patch.object(bridge.subprocess, "Popen", return_value=Process()):
+                    job_id = bridge.start((), "a" * 64, "retain")
+                    self.assertTrue(entered.wait(1))
+                    with self.assertRaisesRegex(RuntimeError, "already running"):
+                        bridge.start((), "b" * 64, "archive")
+                    release.set()
+                    for _ in range(100):
+                        result = bridge.status(job_id)
+                        if result["state"] != "running":
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(result["state"], "complete")
+            finally:
+                release.set()
+                bridge.JOB_DIR = None
 if __name__ == "__main__":
     unittest.main()

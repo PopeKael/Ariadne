@@ -159,3 +159,31 @@ def status(job_id):
         if path.is_file():
             return json.loads(path.read_text(encoding="utf-8"))
     raise ValueError("Review operation is no longer available. Refresh the queue.")
+
+
+def acknowledge(job_id, on_state=None):
+    """Persist that the operator read a finished report and clear avatar status."""
+    if not isinstance(job_id, str) or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
+        raise ValueError("Invalid review operation ID.")
+    with _lock:
+        job = _jobs.get(job_id)
+        if job is None:
+            if JOB_DIR is None:
+                raise ValueError("Review operation is no longer available. Refresh the queue.")
+            path = JOB_DIR / (job_id + ".json")
+            if not path.is_file():
+                raise ValueError("Review operation is no longer available. Refresh the queue.")
+            job = json.loads(path.read_text(encoding="utf-8"))
+        if job.get("state") == "running":
+            raise RuntimeError("This review operation is still running.")
+        if not job.get("acknowledged_at"):
+            job = {**job, "acknowledged_at": time.time()}
+            _jobs[job_id] = job
+            _save_job(job_id, job)
+        result = dict(job)
+    if on_state:
+        try:
+            on_state("idle", "Vault review ready for the next document.")
+        except Exception:
+            pass
+    return result

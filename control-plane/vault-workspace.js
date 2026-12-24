@@ -552,6 +552,7 @@ function setupReviewQueue() {
   function showReport(report) {
     if (!report) return;
     reportLocked = true;
+    controls();
     el("review-detail").hidden = true;
     const panel = el("review-result");
     panel.hidden = false;
@@ -604,22 +605,25 @@ function setupReviewQueue() {
         button.type = "button";
         button.className = "secondary-button";
         button.textContent = row.title;
-        button.disabled = reportLocked || busy;
         button.addEventListener("click", () => void inspect(row.key));
         el("review-list").append(button);
       }
       if (selected && !rows.some(r => r.key === selected) && !reportLocked) {
         selected = null; el("review-detail").hidden = true;
       }
+      controls();
       if (!reportLocked) status(rows.length ? "Select a source to inspect its evidence and available actions." : "No outstanding reviews.");
     } catch (error) { status(error.message); el("review-count").textContent = "Unavailable"; }
   }
   async function inspect(key) {
     if (busy || reportLocked) return;
+    selected = null;
+    controls();
     status("Loading source and ingestion evidence…");
     try {
       const row = (await api("/api/vault/review/detail?key=" + key)).data;
       selected = key;
+      controls();
       el("review-detail-title").textContent = row.title;
       el("review-date").textContent = "Source: " + (row.path || "Path not recorded") + " · Document date: " + (row.date || "Not recorded") + " · Originally ingested: " + (row.ingestion_at || "Historical timestamp unavailable");
       el("review-processing").textContent = "Current extraction status: " + (row.processing_status || "Historical status unavailable") + " · Retrieval status: " + (row.evidence?.retrieval_status || "Historical status unavailable");
@@ -633,7 +637,9 @@ function setupReviewQueue() {
     } catch (error) { status(error.message); }
   }
   function controls(disabled) {
-    document.querySelectorAll("[data-review-action], #review-refresh, #review-list button").forEach(b => b.disabled = disabled || reportLocked);
+    const locked = Boolean(disabled || busy || reportLocked);
+    document.querySelectorAll("[data-review-action]").forEach(button => button.disabled = locked || !selected);
+    document.querySelectorAll("#review-refresh, #review-list button").forEach(button => button.disabled = locked);
   }
   async function follow(jobId) {
     let result;
@@ -652,6 +658,13 @@ function setupReviewQueue() {
       const jobId = localStorage.getItem(storageKey);
       if (!jobId) return;
       const result = (await api("/api/vault/review/job?id=" + jobId)).data;
+      if (result.acknowledged_at) {
+        localStorage.removeItem(storageKey);
+        reportLocked = false;
+        status("Previous result was acknowledged. Review queue ready.");
+        await load();
+        return;
+      }
       if (result.state === "running") {
         busy = true; controls(true); status(result.message || "A review operation is still running.");
         await follow(jobId);
@@ -678,10 +691,25 @@ function setupReviewQueue() {
     } catch (error) { status("Operation failed · " + error.message); }
     finally { busy = false; controls(false); }
   }));
-  el("review-result-continue").addEventListener("click", () => {
+  el("review-result-continue").addEventListener("click", async buttonEvent => {
+    if (busy) return;
+    const jobId = localStorage.getItem(storageKey);
+    if (jobId) {
+      buttonEvent.currentTarget.disabled = true;
+      status("Acknowledging result and returning Ariadne to ready…");
+      try {
+        await api("/api/vault/review/acknowledge", {job_id:jobId});
+      } catch (error) {
+        status("Acknowledgement failed · " + error.message);
+        buttonEvent.currentTarget.disabled = false;
+        return;
+      }
+    }
     reportLocked = false;
+    selected = null;
     el("review-result").hidden = true;
     localStorage.removeItem(storageKey);
+    controls();
     status("Result retained in Disposition history. Select the next document when ready.");
     void load();
   });
