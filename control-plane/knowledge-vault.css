@@ -41,6 +41,7 @@
 .vault-job-monitor pre{max-height:340px;overflow:auto;margin:12px 0 0;white-space:pre-wrap;color:#d8e2f3;font:12px/1.5 Consolas,"Cascadia Code",monospace}
 .vault-status{white-space:pre-wrap;color:var(--muted);font-size:12px;margin:13px 20px 0}
 .vault-status.error{color:#ff9ba9}
+.vault-status.warning{color:#ffd27a}
 .vault-status.success{color:var(--green)}
 .vault-panel .badge.online{color:var(--green);background:rgba(54,142,95,.15)}
 .vault-panel .badge.offline{color:#ff9ba9;background:rgba(228,79,103,.12)}
@@ -121,3 +122,14 @@
 #review-detail pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:28rem;overflow:auto;background:#0a1524;padding:1rem;border-radius:.5rem}
 #review-detail details{margin:.75rem 0}
 #review-detail button{padding:.55rem .8rem}
+.review-action-help{flex-basis:100%;margin:-.35rem 0 .45rem;color:var(--config-muted);font-size:.9rem}
+.vault-review-result{margin:1rem 0;padding:1rem;border:2px solid #31516e;border-radius:.65rem;background:#0d1a2b}
+.vault-review-result[data-tone="complete"]{border-color:#4bb880;background:#102b24}
+.vault-review-result[data-tone="warning"]{border-color:#c99842;background:#302719}
+.vault-review-result[data-tone="error"]{border-color:#d35e68;background:#321c25}
+#review-result-fields{display:grid;grid-template-columns:minmax(10rem,1fr) 2fr;gap:.4rem 1rem}
+#review-result-fields dt{color:var(--config-muted)}
+#review-result-fields dd{margin:0;overflow-wrap:anywhere}
+#review-result-operations{padding-left:1.4rem}
+#review-result-continue{margin-top:.75rem}
+#review-detail[aria-busy="true"]{opacity:.75}

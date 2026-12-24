@@ -527,7 +527,7 @@ async function controlVaultJob(button) {
         status.textContent = job.message || "Working…";
         renderVaultJob(job);
       });
-      status.className = finished.state === "error" ? "vault-status error" : "vault-status";
+    status.className = finished.state === "error" ? "vault-status error" : finished.state === "warning" ? "vault-status warning" : "vault-status";
       status.textContent = finished.message;
       setVaultControlsDisabled(!vaultSessionId);
     }
@@ -540,13 +540,58 @@ async function controlVaultJob(button) {
 
 function setupReviewQueue() {
   const el = id => document.getElementById(id);
-  let selected = null, busy = false;
+  const storageKey = "ariadne-vault-review-operation";
+  let selected = null, busy = false, reportLocked = Boolean(localStorage.getItem(storageKey));
   const status = text => { el("review-status").textContent = text; };
   async function api(path, body) {
     const response = await fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {cache:"no-store"});
     const data = await response.json();
-    if (!response.ok || !data.ok) throw new Error(data.message || "Review request failed.");
+    if (!response.ok || !data.ok) throw new Error(data.message || data.report?.error || "Review request failed.");
     return data;
+  }
+  function showReport(report) {
+    if (!report) return;
+    reportLocked = true;
+    el("review-detail").hidden = true;
+    const panel = el("review-result");
+    panel.hidden = false;
+    panel.dataset.tone = report.operation_status || "error";
+    el("review-result-title").textContent = report.title || "Review operation";
+    const action = ({retry:"Retry extraction", retain:"Retain and index source", archive:"Archive outside retrieval", defer:"Defer decision"})[report.action] || report.action || "Review";
+    const state = report.operation_status === "complete" ? "Completed" : report.operation_status === "warning" ? "Completed with a warning" : "Operation failed";
+    el("review-result-summary").textContent = state + " · " + action;
+    const fields = [
+      ["Document", report.title], ["Original path", report.source_path], ["Document date", report.date],
+      ["Review reason", report.review_reason], ["Original ingestion time", report.ingestion_at || "Historical ingestion timestamp unavailable"], ["Final source path", report.final_source_path],
+      ["Extraction", report.final_extraction_status],
+      ["Retrieval", report.retrieval?.verified ? (report.retrieval.catalogue_active ? "Verified · " + report.retrieval.indexed_chunks + "/" + report.retrieval.expected_chunks + " chunks in " + report.retrieval.index_model : "Verified outside active retrieval") : report.retrieval?.detail || "Not verified"],
+      ["Original preserved", report.original_preserved === true ? "Verified" : report.original_preserved === false ? "Could not verify" : "Not verified"],
+      ["Review record", report.review_resolved ? "Resolved" : "Still outstanding"],
+      ["Outstanding reviews", report.outstanding_review_count == null ? "Unavailable" : String(report.outstanding_review_count)],
+      ["Next step", report.additional_action_required ? "Further action required" : "No further action required"],
+      ["Error", report.error]
+    ];
+    const list = el("review-result-fields");
+    list.replaceChildren();
+    for (const [label, value] of fields) {
+      if (value == null || value === "") continue;
+      const term = document.createElement("dt"), detail = document.createElement("dd");
+      term.textContent = label; detail.textContent = String(value);
+      list.append(term, detail);
+    }
+    const operations = el("review-result-operations");
+    operations.replaceChildren();
+    for (const item of report.operations || []) {
+      const li = document.createElement("li");
+      const details = [item.detail, item.reason, item.attempt_count != null ? item.attempt_count + " attempt(s)" : null,
+        item.indexed_chunks != null ? item.indexed_chunks + "/" + item.expected_chunks + " chunks" : null,
+        item.index_model ? "model " + item.index_model : null].filter(Boolean);
+      li.textContent = item.operation + ": " + item.status + (details.length ? " · " + details.join(" · ") : "");
+      operations.append(li);
+    }
+    if (!report.operations?.length) {
+      const li = document.createElement("li"); li.textContent = "No completed operations were reported."; operations.append(li);
+    }
   }
   async function load() {
     try {
@@ -559,65 +604,99 @@ function setupReviewQueue() {
         button.type = "button";
         button.className = "secondary-button";
         button.textContent = row.title;
+        button.disabled = reportLocked || busy;
         button.addEventListener("click", () => void inspect(row.key));
         el("review-list").append(button);
       }
-      if (selected && !rows.some(r => r.key === selected)) {
+      if (selected && !rows.some(r => r.key === selected) && !reportLocked) {
         selected = null; el("review-detail").hidden = true;
       }
-      status(rows.length ? "Select a source to inspect its evidence and available actions." : "No outstanding reviews.");
+      if (!reportLocked) status(rows.length ? "Select a source to inspect its evidence and available actions." : "No outstanding reviews.");
     } catch (error) { status(error.message); el("review-count").textContent = "Unavailable"; }
   }
   async function inspect(key) {
-    if (busy) return;
-    status("Loading source…");
+    if (busy || reportLocked) return;
+    status("Loading source and ingestion evidence…");
     try {
       const row = (await api("/api/vault/review/detail?key=" + key)).data;
       selected = key;
       el("review-detail-title").textContent = row.title;
-      el("review-date").textContent = row.date || "Date not recorded";
-      el("review-explanation").textContent = row.explanation;
-      el("review-recommendation").textContent = row.recommendation;
+      el("review-date").textContent = "Source: " + (row.path || "Path not recorded") + " · Document date: " + (row.date || "Not recorded") + " · Originally ingested: " + (row.ingestion_at || "Historical timestamp unavailable");
+      el("review-processing").textContent = "Current extraction status: " + (row.processing_status || "Historical status unavailable") + " · Retrieval status: " + (row.evidence?.retrieval_status || "Historical status unavailable");
+      el("review-explanation").textContent = "Why it was flagged: " + row.explanation;
+      el("review-recommendation").textContent = row.recommendation || "No recommendation was recorded.";
       el("review-source").textContent = row.source;
       el("review-evidence").textContent = JSON.stringify(row.evidence, null, 2);
       el("review-detail").hidden = false;
-      status("Source loaded.");
+      status("Source and available evidence loaded.");
       el("review-detail").scrollIntoView({block:"nearest"});
     } catch (error) { status(error.message); }
   }
   function controls(disabled) {
-    document.querySelectorAll("[data-review-action], #review-refresh, #review-list button").forEach(b => b.disabled = disabled);
+    document.querySelectorAll("[data-review-action], #review-refresh, #review-list button").forEach(b => b.disabled = disabled || reportLocked);
+  }
+  async function follow(jobId) {
+    let result;
+    do {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      result = (await api("/api/vault/review/job?id=" + jobId)).data;
+      if (result.state === "running") status(result.message || "Working on the selected document…");
+    } while (result.state === "running");
+    const report = result.report || {title:"Review operation", action:result.action, operation_status:"error", error:result.message, additional_action_required:true};
+    showReport(report);
+    await load();
+    window.dispatchEvent(new CustomEvent("ariadne:review-refresh"));
+  }
+  async function resumeLastOperation() {
+    try {
+      const jobId = localStorage.getItem(storageKey);
+      if (!jobId) return;
+      const result = (await api("/api/vault/review/job?id=" + jobId)).data;
+      if (result.state === "running") {
+        busy = true; controls(true); status(result.message || "A review operation is still running.");
+        await follow(jobId);
+        busy = false;
+      } else {
+        showReport(result.report || {title:"Review operation", action:result.action, operation_status:"error", error:result.message, additional_action_required:true});
+      }
+      await load();
+    } catch (error) { status("Previous operation report unavailable · " + error.message); }
+    finally { busy = false; controls(false); }
   }
   document.querySelectorAll("[data-review-action]").forEach(button => button.addEventListener("click", async () => {
-    if (!selected || busy) return;
+    if (!selected || busy || reportLocked) return;
     const action = button.dataset.reviewAction;
     if (action === "archive" && !window.confirm("Archive this source outside active retrieval? The original will be preserved.")) return;
     if (action === "retain" && !window.confirm("Index the original source without AI enrichment? Incremental indexing may use the configured embedding service.")) return;
     if (action === "retry" && !window.confirm("Retry extraction for this source only? Successful extraction will be indexed.")) return;
-    busy = true; controls(true); status("Review operation in progress…");
+    busy = true; controls(true);
+    status("Request accepted · starting " + action.replaceAll("_"," ") + "…");
     try {
-      const job = await api("/api/vault/review/resolve", {key:selected, action});
-      let result;
-      do {
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        result = (await api("/api/vault/review/job?id=" + job.job_id)).data;
-      } while (result.state === "running");
-      await load();
-      status(result.message);
-      window.dispatchEvent(new CustomEvent("ariadne:review-refresh"));
-    } catch (error) { status(error.message); }
+      const started = await api("/api/vault/review/resolve", {key:selected, action});
+      localStorage.setItem(storageKey, started.job_id);
+      await follow(started.job_id);
+    } catch (error) { status("Operation failed · " + error.message); }
     finally { busy = false; controls(false); }
   }));
+  el("review-result-continue").addEventListener("click", () => {
+    reportLocked = false;
+    el("review-result").hidden = true;
+    localStorage.removeItem(storageKey);
+    status("Result retained in Disposition history. Select the next document when ready.");
+    void load();
+  });
   el("review-history").parentElement.addEventListener("toggle", async event => {
     if (!event.target.open) return;
-    try { el("review-history").textContent = JSON.stringify((await api("/api/vault/review/history")).data, null, 2); }
-    catch (error) { el("review-history").textContent = error.message; }
+    try {
+      const history = (await api("/api/vault/review/history")).data;
+      el("review-history").textContent = JSON.stringify(history.map(item => item.report || item), null, 2);
+    } catch (error) { el("review-history").textContent = error.message; }
   });
   el("review-refresh").addEventListener("click", () => void load());
   window.addEventListener("ariadne:vault-refresh", () => void load());
   void load();
+  void resumeLastOperation();
 }
-
 function setupVaultPageControls() {
   document.querySelector("#vault-dismiss-completion")?.addEventListener("click", () => {
     document.querySelector("#knowledge-vault")?.scrollIntoView({block:"start"});

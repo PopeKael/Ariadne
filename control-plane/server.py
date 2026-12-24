@@ -11588,6 +11588,7 @@ import vault_review_bridge
 
 
 def vault_review_config():
+    vault_review_bridge.configure_job_dir(ROOT / "runtime" / "vault-review-jobs")
     return (VAULT_CODE_SYSTEM, VAULT_ROOT, ROOT, VAULT_INGESTION_MODEL,
             VAULT_INGESTION_CONTEXT_TOKENS, int(VAULT_RUNTIME["ingestion_output_tokens"]), OLLAMA_URL,
             VAULT_RUNTIME["embedding_model"], VAULT_RUNTIME["embedding_context_tokens"])
@@ -12756,7 +12757,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
             body = self.read_json()
             if path == "/api/vault/review/resolve":
                 try:
-                    job = vault_review_bridge.start(vault_review_config(), body.get("key"), body.get("action"))
+                    job = vault_review_bridge.start(vault_review_config(), body.get("key"), body.get("action"),
+                                                       on_state=emit_host_state)
                     self.send_json({"ok": True, "job_id": job}, 202)
                 except (ValueError, RuntimeError) as exc:
                     self.send_json({"ok": False, "message": str(exc)}, 409)

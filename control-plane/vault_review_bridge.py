@@ -1,17 +1,35 @@
-"""Ariadne bridge for the framework's durable human review queue."""
+"""Durable Ariadne bridge for the framework's human review queue."""
 from __future__ import annotations
 
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 
 _lock = threading.RLock()
 _cache = None
 _cache_at = 0.0
 _jobs = {}
+JOB_DIR = None
+
+
+def configure_job_dir(path):
+    global JOB_DIR
+    JOB_DIR = Path(path)
+
+
+def _save_job(job_id, value):
+    if JOB_DIR is None:
+        return
+    JOB_DIR.mkdir(parents=True, exist_ok=True)
+    path = JOB_DIR / (job_id + ".json")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=True, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def invalidate():
@@ -28,14 +46,14 @@ def command(system, root, control, model, context, output, ollama, embedding, em
                ARIADNE_NUM_PREDICT=str(output), ARIADNE_OLLAMA_URL=str(ollama),
                VAULT_ENRICHMENT_OLLAMA_URL=str(ollama), ARIADNE_EMBEDDING_MODEL=str(embedding),
                ARIADNE_EMBEDDING_CONTEXT=str(embedding_context), PYTHONIOENCODING="utf-8")
-    return [__import__("sys").executable, str(system / "vault_review.py"), "--vault", str(root), *args], env
+    return [sys.executable, "-u", str(system / "vault_review.py"), "--vault", str(root), *args], env
 
 
-def read(system, root, control, model, context, output, ollama, *args):
-    cmd, env = command(system, root, control, model, context, output, ollama, *args)
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=90)
+def read(system, root, control, model, context, output, ollama, embedding, embedding_context, *args):
+    cmd, env = command(system, root, control, model, context, output, ollama, embedding, embedding_context, *args)
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120)
     if proc.returncode:
-        raise RuntimeError(proc.stderr[-1200:] or "Review queue could not be read.")
+        raise RuntimeError(proc.stderr[-1600:] or "Review queue could not be read.")
     return json.loads(proc.stdout)
 
 
@@ -50,7 +68,7 @@ def listing(config):
     return rows
 
 
-def start(config, key, action):
+def start(config, key, action, on_state=None):
     if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
         raise ValueError("Invalid review key.")
     if action not in {"retry", "retain", "archive", "defer"}:
@@ -59,24 +77,85 @@ def start(config, key, action):
         if any(j["state"] == "running" for j in _jobs.values()):
             raise RuntimeError("A review operation is already running.")
         job_id = uuid.uuid4().hex
-        _jobs[job_id] = {"state": "running", "message": "Review operation in progress."}
+        job = {"job_id": job_id, "key": key, "action": action, "state": "running",
+               "message": "Action accepted. Preparing the document operation.",
+               "started_at": time.time()}
+        _jobs[job_id] = job
+        _save_job(job_id, job)
+
+    if on_state:
+        try:
+            on_state("working", "Vault review · " + action.replace("_", " "))
+        except Exception:
+            pass
+
     def worker():
         cmd, env = command(*config, "resolve", "--key", key, "--action", action)
+        lines = []
         try:
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8")
-            message = "Disposition recorded." if proc.returncode == 0 else (proc.stderr[-1200:] or "Review operation failed.")
-            result = {"state": "complete" if proc.returncode == 0 else "error", "message": message}
+            process = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, encoding="utf-8", errors="replace", bufsize=1)
+            with _lock:
+                job["message"] = "Running " + action.replace("_", " ") + " for this document."
+                _save_job(job_id, job)
+            for line in process.stdout or ():
+                line = line.strip()
+                if not line:
+                    continue
+                lines.append(line)
+                with _lock:
+                    job["message"] = line[:600]
+                    _save_job(job_id, job)
+            code = process.wait()
+            payload = None
+            for line in reversed(lines):
+                try:
+                    candidate = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(candidate, dict) and "report" in candidate:
+                    payload = candidate
+                    break
+            if payload is None:
+                report = {"title": "Review operation", "action": action,
+                          "operation_status": "error", "error": "\n".join(lines[-12:]) or
+                          f"Review process exited with code {code}.",
+                          "additional_action_required": True}
+            else:
+                report = payload["report"]
+            state = report.get("operation_status") if report.get("operation_status") in {"complete", "warning"} else "error"
+            final = {"job_id": job_id, "key": key, "action": action, "state": state,
+                     "message": report.get("error") or ("Action complete." if state == "complete" else "Action failed."),
+                     "report": report, "finished_at": time.time()}
         except Exception as exc:
-            result = {"state": "error", "message": str(exc)}
+            final = {"job_id": job_id, "key": key, "action": action, "state": "error",
+                     "message": str(exc), "report": {"title": "Review operation", "action": action,
+                     "operation_status": "error", "error": str(exc), "additional_action_required": True},
+                     "finished_at": time.time()}
         with _lock:
-            _jobs[job_id] = result
+            _jobs[job_id] = final
+            _save_job(job_id, final)
             invalidate()
+        if on_state:
+            try:
+                tone = "success" if final["state"] == "complete" else "warning"
+                final_report = final.get("report") or {}
+                on_state(tone, final_report.get("title", "Vault review") + " · " + final["message"])
+            except Exception:
+                pass
+
     threading.Thread(target=worker, daemon=True).start()
     return job_id
 
 
 def status(job_id):
+    if not isinstance(job_id, str) or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
+        raise ValueError("Invalid review operation ID.")
     with _lock:
-        if job_id not in _jobs:
-            raise ValueError("Review operation is no longer available. Refresh the queue.")
-        return dict(_jobs[job_id])
+        if job_id in _jobs:
+            return dict(_jobs[job_id])
+    if JOB_DIR is not None:
+        path = JOB_DIR / (job_id + ".json")
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    raise ValueError("Review operation is no longer available. Refresh the queue.")

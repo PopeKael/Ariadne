@@ -41,17 +41,28 @@
         <div class="section-head"><div><h2 id="review-heading">Review Queue</h2><p>Inspect held sources and record a decision. Deferred records remain outstanding.</p></div><span id="review-count" class="active-vault-badge">Checking</span></div>
         <p id="review-status" role="status" aria-live="polite"></p>
         <details><summary>Disposition history</summary><pre id="review-history">Open to load history.</pre></details>
+        <section id="review-result" class="vault-review-result" data-tone="quiet" role="status" aria-live="polite" hidden>
+          <h3 id="review-result-title">Review operation</h3>
+          <p id="review-result-summary"></p>
+          <dl id="review-result-fields"></dl>
+          <h4>Verified operations</h4><ul id="review-result-operations"></ul>
+          <button id="review-result-continue" class="secondary-button" type="button">I have read this result. Continue to another document.</button>
+        </section>
         <button id="review-refresh" class="secondary-button" type="button">Refresh queue</button>
         <div id="review-list" class="review-list"></div>
         <section id="review-detail" hidden aria-labelledby="review-detail-title">
-          <h3 id="review-detail-title"></h3><p id="review-date"></p><p id="review-explanation"></p><p id="review-recommendation"></p>
+          <h3 id="review-detail-title"></h3><p id="review-date"></p><p id="review-processing"></p><p id="review-explanation"></p><p id="review-recommendation"></p>
           <details open><summary>Original source</summary><pre id="review-source"></pre></details>
           <details><summary>Diagnostic evidence</summary><pre id="review-evidence"></pre></details>
           <div class="cleanup-run-actions">
             <button type="button" data-review-action="retry">Retry extraction</button>
+            <p class="review-action-help">Run extraction for this document and index only if validation succeeds.</p>
             <button type="button" data-review-action="retain">Retain and index source</button>
+            <p class="review-action-help">Keep the original text without AI enrichment, then verify catalogue and index coverage.</p>
             <button type="button" data-review-action="archive">Archive outside retrieval</button>
+            <p class="review-action-help">Copy the source to the review archive and verify it is outside active retrieval.</p>
             <button type="button" data-review-action="defer">Defer decision</button>
+            <p class="review-action-help">Record that you postponed the decision. The item stays in the outstanding queue.</p>
           </div>
         </section>
       </section>
