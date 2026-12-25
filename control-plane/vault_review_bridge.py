@@ -107,9 +107,9 @@ def listing(config):
 
 
 def start(config, key, action, on_state=None, title=None, confirmed=False, on_job_state=None):
-    if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+    if action != "reassess" and (not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key)):
         raise ValueError("Invalid review key.")
-    if action not in {"retry", "retain", "archive", "defer", "discard"}:
+    if action not in {"retry", "retain", "archive", "defer", "discard", "quarantine", "reassess"}:
         raise ValueError("Invalid disposition.")
     if action == "discard" and confirmed is not True:
         raise ValueError("Explicit confirmation is required to discard a document.")
@@ -136,7 +136,7 @@ def start(config, key, action, on_state=None, title=None, confirmed=False, on_jo
             pass
 
     def worker():
-        args = ["resolve", "--key", key, "--action", action]
+        args = ["reassess", "--apply"] if action == "reassess" else ["resolve", "--key", key, "--action", action]
         if action == "discard":
             args.append("--confirm-discard")
         cmd, env = command(*config, *args)
@@ -180,7 +180,6 @@ def start(config, key, action, on_state=None, title=None, confirmed=False, on_jo
                           "operation_status": "error", "error": "\n".join(lines[-12:]) or
                           f"Review process exited with code {code}.",
                           "additional_action_required": True}
-                report["error"] = f"Review worker exited without a result (code {code}). Refresh the queue to check the operation state."
             else:
                 report = payload["report"]
             state = report.get("operation_status") if report.get("operation_status") in {"complete", "warning"} else "error"

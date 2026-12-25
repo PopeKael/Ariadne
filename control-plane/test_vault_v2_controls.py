@@ -41,6 +41,7 @@ class VaultV2ControlTests(unittest.TestCase):
                     patch.object(server.VAULT_STATUS_STORE, "write"), \
                     patch.object(server, "_vault_ingest_recovery", return_value=None), \
                     patch.object(server, "VAULT_SYSTEM", system), \
+                    patch.object(server, "VAULT_CODE_SYSTEM", system), \
                     patch.object(server, "VAULT_ROOT", system.parent), \
                     patch.object(server, "JOBS", {}), \
                     patch.object(server, "SESSIONS", {"test": {"last_seen": time.monotonic(), "jobs": set()}}), \

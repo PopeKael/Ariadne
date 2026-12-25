@@ -500,6 +500,13 @@
   });
   window.addEventListener("popstate", event => {
     if (undoPop) { undoPop = false; return; }
+    // Native fragment navigation stays inside the current workspace.
+    if (current && location.pathname + location.search === current.key) {
+      if (!Number.isInteger(event.state?.ariadneIndex)) {
+        history.replaceState({...history.state, ariadneIndex: index}, "", location.href);
+      }
+      return;
+    }
     if (!current || !routes[location.pathname] || !Number.isInteger(event.state?.ariadneIndex)) { location.reload(); return; }
     void navigate(new URL(location.href), "pop", event.state.ariadneIndex);
   });

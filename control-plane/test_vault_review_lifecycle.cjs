@@ -14,7 +14,8 @@ function harness({acknowledgedJob = null, ackFailOnce = false} = {}) {
     {key: keys[0], title: "First disposable source"},
     {key: keys[1], title: "Second disposable source"}
   ];
-  const actions = ["retry", "retain", "archive", "defer", "discard"].map(action => element("button", {reviewAction: action}));
+  const actions = ["retain", "retry", "archive", "defer", "discard", "quarantine"].map(action => element("button", {reviewAction: action}));
+  actions[0].id = "review-primary";
   const refresh = element("button");
   const storage = new Map(acknowledgedJob ? [["ariadne-vault-review-operation", acknowledgedJob]] : []);
   const jobs = new Map();
@@ -35,6 +36,7 @@ function harness({acknowledgedJob = null, ackFailOnce = false} = {}) {
       return [];
     }
   };
+  nodes.set("review-primary", actions[0]);
   byId("review-detail").scrollIntoView = () => {};
   byId("review-result").hidden = true;
   byId("review-history").parentElement = element("details");
@@ -52,7 +54,7 @@ function harness({acknowledgedJob = null, ackFailOnce = false} = {}) {
       const row = rows.find(item => item.key === key);
       return response({ok: Boolean(row), data: {...row, path: "Inbox/disposable.md", date: "2026-12-24",
         ingestion_at: null, processing_status: "manual_review", explanation: "Fixture reason",
-        recommendation: "Inspect the fixture", source: "Disposable source", evidence: {}}});
+        recommendation: "Inspect the fixture", assessment: {recommended_action:"retain", layer:"validation", rule:"fixture"}, source: "Disposable source", evidence: {}}});
     }
     if (path === "/api/vault/review/resolve") {
       jobNumber += 1;
@@ -112,89 +114,50 @@ function response(value, ok = true) {
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 (async () => {
-  const leaving = harness();
-  await tick();
-  await leaving.byId("review-list").children[0].handlers.click();
-  await tick();
-  await leaving.actions.find(button => button.dataset.reviewAction === "retain").handlers.click();
-  await tick();
-  const pendingReport = leaving.localStorage.getItem("ariadne-vault-review-operation");
-  leaving.lifecycle.suspend();
-  const releaseCall = leaving.calls.find(call => call.path === "/api/vault/review/release-presentation");
-  assert.equal(JSON.parse(releaseCall.options.body).job_id, pendingReport);
-  assert.equal(releaseCall.options.keepalive, true);
-  assert.equal(leaving.localStorage.getItem("ariadne-vault-review-operation"), pendingReport);
-  assert.equal(leaving.calls.filter(call => call.path === "/api/vault/review/acknowledge").length, 0);
-  leaving.lifecycle.resume();
   const app = harness();
   await tick();
-  assert.ok(app.actions.every(button => button.disabled), "actions start disabled until a document is selected");
-  const first = app.byId("review-list").children[0];
-  await first.handlers.click();
-  await tick();
-  assert.ok(app.actions.every(button => !button.disabled), "first selected document enables all actions");
-  await app.actions.find(button => button.dataset.reviewAction === "retain").handlers.click();
-  await tick();
-  assert.ok(app.actions.every(button => button.disabled), "completed report locks actions pending acknowledgement");
-  assert.equal(app.byId("review-result").hidden, false);
-  await app.byId("review-result-continue").handlers.click({currentTarget: app.byId("review-result-continue")});
-  await tick();
-  assert.equal(app.localStorage.getItem("ariadne-vault-review-operation"), null);
-  assert.ok(app.byId("review-list").children.every(button => !button.disabled), "acknowledgement releases queue lock");
-  assert.ok(app.actions.every(button => button.disabled), "actions wait for the next document selection");
+  assert.ok(app.actions.every(button => button.disabled), "actions start disabled");
   await app.byId("review-list").children[0].handlers.click();
   await tick();
-  assert.ok(app.actions.every(button => !button.disabled), "second selected document enables all actions");
+  assert.equal(app.byId("review-primary").textContent, "Retain and index source");
+  assert.equal(app.byId("review-detail").hidden, false);
+  await app.byId("review-primary").handlers.click();
+  await tick();
+  assert.equal(app.localStorage.getItem("ariadne-vault-review-operation"), null);
+  assert.equal(app.byId("review-detail-title").textContent, "Second disposable source", "next document opens after verified acknowledgement");
+  assert.equal(app.byId("review-count").textContent, "1 outstanding");
+  assert.equal(app.calls.filter(call => call.path === "/api/vault/review/acknowledge").length, 1);
   await app.actions.find(button => button.dataset.reviewAction === "archive").handlers.click();
   await tick();
-  await app.byId("review-result-continue").handlers.click({currentTarget: app.byId("review-result-continue")});
-  await tick();
   assert.equal(app.byId("review-count").textContent, "0 outstanding");
-  assert.equal(app.jobs.size, 2, "both reports remain in the durable job fixture");
-  assert.equal(app.calls.filter(call => call.path === "/api/vault/review/acknowledge").length, 2);
-
+  assert.equal(app.jobs.size, 2);
   const ackRetry = harness({ackFailOnce: true});
   await tick();
   await ackRetry.byId("review-list").children[0].handlers.click();
   await tick();
-  await ackRetry.actions.find(button => button.dataset.reviewAction === "retain").handlers.click();
+  await ackRetry.byId("review-primary").handlers.click();
   await tick();
-  const continueButton = ackRetry.byId("review-result-continue");
-  await continueButton.handlers.click({currentTarget: continueButton});
-  assert.match(ackRetry.byId("review-status").textContent, /Acknowledgement failed · Temporary acknowledgement failure/);
-  assert.equal(continueButton.disabled, false, "failed acknowledgement restores a clickable button");
-  assert.equal(ackRetry.byId("review-result").hidden, false, "failed acknowledgement preserves the completion report");
-  await continueButton.handlers.click({currentTarget: continueButton});
-  await tick();
-  assert.equal(ackRetry.byId("review-result").hidden, true, "the first successful acknowledgement clears the report");
-
+  assert.ok(ackRetry.localStorage.getItem("ariadne-vault-review-operation"), "failed acknowledgement retains durable job reference");
+  assert.match(ackRetry.byId("review-status").textContent, /Temporary acknowledgement failure/);
+  const retryButton = ackRetry.byId("review-result-continue");
+  assert.equal(retryButton.disabled, false);
+  await retryButton.handlers.click({currentTarget: retryButton});
+  assert.equal(ackRetry.localStorage.getItem("ariadne-vault-review-operation"), null);
   const discard = harness();
   await tick();
   await discard.byId("review-list").children[0].handlers.click();
   await tick();
-  const discardButton = discard.actions.find(button => button.dataset.reviewAction === "discard");
+  const button = discard.actions.find(item => item.dataset.reviewAction === "discard");
   discard.setConfirm(false);
-  await discardButton.handlers.click();
+  await button.handlers.click();
   assert.equal(discard.calls.filter(call => call.path === "/api/vault/review/resolve").length, 0);
   discard.setConfirm(true);
-  await discardButton.handlers.click();
+  await button.handlers.click();
   const submission = discard.calls.find(call => call.path === "/api/vault/review/resolve");
   assert.equal(JSON.parse(submission.options.body).confirmed, true);
   assert.match(discard.confirmations[0], /Failed\/Discarded/);
-  await discard.byId("review-result-continue").handlers.click({currentTarget: discard.byId("review-result-continue")});
-  await tick();
-  await discard.byId("review-list").children[0].handlers.click();
-  await tick();
-  assert.ok(discard.actions.every(button => !button.disabled), "next document remains actionable after discard");
-
   const refreshed = harness({acknowledgedJob: "3".repeat(32)});
   await tick();
-  assert.equal(refreshed.localStorage.getItem("ariadne-vault-review-operation"), null,
-    "refresh observes durable acknowledgement and clears the old UI lock");
-  assert.equal(refreshed.byId("review-result").hidden, true,
-    "historical completion does not reopen or block the next review");
-  console.log("Two-document review lifecycle, first-click acknowledgement failure recovery, lock release, and refresh lifecycle passed.");
-})().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+  assert.equal(refreshed.localStorage.getItem("ariadne-vault-review-operation"), null);
+  console.log("Review recommendation, verified advance, acknowledgement failure, discard confirmation and refresh passed.");
+})().catch(error => { console.error(error); process.exitCode = 1; });

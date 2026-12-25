@@ -501,7 +501,14 @@ HOME_ACTIVITY_STREAM = ActivityStateStream(
     emit_avatar_state=emit_state,
 )
 VAULT_SYSTEM = VAULT_ROOT / "00_System"
-VAULT_CODE_SYSTEM = Path(os.environ.get("ARIADNE_VAULT_FRAMEWORK_ROOT", str(VAULT_ROOT))) / "00_System"
+def vault_framework_system() -> Path:
+    """Keep executable framework code separate from the private vault archive."""
+    configured = os.environ.get("ARIADNE_VAULT_FRAMEWORK_ROOT", "").strip()
+    framework = Path(configured) if configured else PROJECT_ROOT.parent / "KnowledgeVault-Framework"
+    return framework / "00_System"
+
+
+VAULT_CODE_SYSTEM = vault_framework_system()
 # Home uses the application’s chat adapter. The configured framework may be
 # an independently deployed MCP server with a different chat API.
 MCP_MODULE_PATH = PROJECT_ROOT / "00_System" / "ariadne_mcp.py"
@@ -731,7 +738,7 @@ def apply_runtime_configuration() -> dict[str, object]:
     VAULT_ROOT = Path(str(snapshot["storage"]["knowledge_vault"]))
     VAULT_ROOT_SOURCE = str(snapshot["sources"]["knowledge_vault"])
     VAULT_SYSTEM = VAULT_ROOT / "00_System"
-    VAULT_CODE_SYSTEM = Path(os.environ.get("ARIADNE_VAULT_FRAMEWORK_ROOT", str(VAULT_ROOT))) / "00_System"
+    VAULT_CODE_SYSTEM = vault_framework_system()
     MCP_MODULE_PATH = PROJECT_ROOT / "00_System" / "ariadne_mcp.py"
     sys.modules.pop("ariadne_mcp_active_vault", None)
     HOME_EVENTS_PATH = VAULT_ROOT / "Journal" / "Ariadne Home Events.md"

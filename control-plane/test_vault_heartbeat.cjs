@@ -16,6 +16,7 @@ async function check() {
     vaultHeartbeat: null, vaultSessionId: null, vaultHeartbeatInFlight: false,
     persistVaultWorkspaceState() {}, clearVaultWorkspaceState() {},
     document: {querySelector: () => null},
+    window: {location: {hash: "#task/ingest"}},
     clearInterval() {}, setInterval(fn) { heartbeat = fn; return 1; },
     vaultSessionLabel() {}, setVaultControlsDisabled() {}, updateSessionButtons() {}, setVaultGateReady() {},
     postJson: async (url, data) => {

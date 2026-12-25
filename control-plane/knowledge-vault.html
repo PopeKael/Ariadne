@@ -7,7 +7,7 @@
 
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/knowledge-vault.css">
+  <link rel="stylesheet" href="/knowledge-vault.css?v=operator-views-1">
   <link rel="stylesheet" href="/page-shell.css">
 </head>
 <body class="ariadne-page vault-workspace-page">
@@ -29,15 +29,17 @@
       </div>
       <div class="vault-header-actions"><a class="vault-page-link" href="/chat?vault_mode=always">Chat with Vault</a><a class="vault-page-link" href="/configuration?plugin=knowledge-vault">Plugin setup</a></div>
     </header>
-    <section id="vault-operation-banner" class="vault-operation-banner" data-tone="quiet" role="status" aria-live="polite" aria-atomic="true">
+    <section id="vault-operation-banner" hidden class="vault-operation-banner" data-tone="quiet" role="status" aria-live="polite" aria-atomic="true">
       <span class="vault-operation-indicator" aria-hidden="true"></span>
       <div><strong id="vault-operation-title">Knowledge Vault ready</strong><p id="vault-operation-detail">No operation is running.</p><a id="vault-operation-link" href="#review-queue">Open Review Queue</a></div>
     </section>
     <nav class="vault-local-nav" aria-label="Knowledge Vault sections">
-      <a href="#review-queue" id="review-nav">Review Queue</a><a href="#knowledge-vault">Ingestion</a><a id="vault-results-link" href="#vault-completion" hidden>Latest results</a><a href="#filing-assistant">Filing Assistant</a><a href="#live-vault-evidence">Live evidence</a><a href="/chat?vault_mode=always">Chat with Vault</a><a href="/plugins">Tools &amp; Plugins</a>
+      <a href="#knowledge-vault">Task launcher</a><a href="#review-queue" id="review-nav">Review Queue</a>
+      <a href="#filing-assistant">Filing Assistant</a><a href="#live-vault-evidence">Vault evidence</a>
+      <a href="/chat?vault_mode=always">Chat with Vault</a><a href="/plugins">Tools &amp; Plugins</a>
     </nav>
     <main>
-      <section class="panel vault-extra" id="review-queue" aria-labelledby="review-heading">
+      <section class="panel vault-extra" id="review-queue" data-vault-view="review" hidden aria-labelledby="review-heading">
         <div class="section-head"><div><h2 id="review-heading">Review Queue</h2><p>Inspect held sources and record a decision. Deferred records remain outstanding.</p></div><span id="review-count" class="active-vault-badge">Checking</span></div>
         <p id="review-status" role="status" aria-live="polite"></p>
         <details><summary>Disposition history</summary><pre id="review-history">Open to load history.</pre></details>
@@ -49,11 +51,15 @@
           <button id="review-result-continue" class="secondary-button" type="button">I have read this result. Continue to another document.</button>
         </section>
         <button id="review-refresh" class="secondary-button" type="button">Refresh queue</button>
+        <button id="review-reassess" class="secondary-button" type="button">Reassess outstanding records</button>
         <div id="review-list" class="review-list"></div>
         <section id="review-detail" hidden aria-labelledby="review-detail-title">
+          <button id="review-back" class="secondary-button" type="button">Back to queue</button>
           <h3 id="review-detail-title"></h3><p id="review-date"></p><p id="review-processing"></p><p id="review-explanation"></p><p id="review-recommendation"></p>
-          <details open><summary>Original source</summary><pre id="review-source"></pre></details>
+          <details><summary>Original source</summary><pre id="review-source"></pre></details>
           <details><summary>Diagnostic evidence</summary><pre id="review-evidence"></pre></details>
+          <button id="review-primary" class="primary-button" type="button" data-review-action="retain">Retain and index source</button>
+          <details><summary>Other actions</summary>
           <div class="cleanup-run-actions">
             <button type="button" data-review-action="retry">Retry extraction</button>
             <p class="review-action-help">Run extraction for this document and index only if validation succeeds.</p>
@@ -65,13 +71,29 @@
             <p class="review-action-help">Record that you postponed the decision. The item stays in the outstanding queue.</p>
             <button type="button" class="review-discard" data-review-action="discard">Discard document</button>
             <p class="review-action-help">Move the original to Failed/Discarded, exclude it from retrieval and future ingestion, and resolve this review. Historical snapshots remain unchanged.</p>
-          </div>
+          </div></details>
         </section>
       </section>
-      <section class="panel vault-panel" id="knowledge-vault" aria-labelledby="vault-workspace-heading">
-        <div class="section-head">
-          <div><h2 id="vault-workspace-heading">Ingestion workspace</h2><p>Independent from Ariadne Home chat and the Knowledge Vault MCP interface.</p></div>
-          <span class="badge" id="vault-session-state">Starting session</span>
+      <section class="panel vault-panel" id="knowledge-vault" data-vault-view="launcher" aria-labelledby="vault-workspace-heading">
+        <div class="section-head"><div><h2 id="vault-workspace-heading">Vault tasks</h2><p>Choose an operation to open its status view.</p></div></div>
+        <div class="vault-management-head"><h3>Knowledge Vault ingestion plugin</h3><p>Local GPT-OSS 20B is fixed at an 8,192-token total context budget, including instructions, source input, reasoning, and generated output. <a href="/configuration?plugin=knowledge-vault">Configure plugin runtime</a></p></div>
+        <div class="vault-grid">
+          <article class="vault-card"><div><h3>Process Inbox</h3><p>Run the v2 intake for genuinely new Inbox files.</p></div><button data-vault-action="ingest">Run intake</button></article>
+          <article class="vault-card"><div><h3>Embedding Index</h3><p>Check the local semantic-search index without changing vault notes.</p></div><button data-vault-action="embedding_status">Check status</button></article>
+          <article class="vault-card"><div><h3>Evaluate Retrieval</h3><p>Run the versioned chunk-retrieval benchmark.</p></div><button data-vault-action="retrieval_evaluation">Run evaluation</button></article>
+          <article class="vault-card"><div><h3>Regression Tests</h3><p>Validate current v2 ingestion, chronology, catalogue, retrieval and publication safeguards.</p></div><button data-vault-action="regression_tests">Run tests</button></article>
+          <article class="vault-card"><div><h3>Failure Audit</h3><p>Audit current v2 unresolved, retryable and manual-review state.</p></div><button data-vault-action="audit_failures">Run audit</button></article>
+          <article class="vault-card warning-card"><div><h3>Rebuild Embeddings</h3><p>Regenerate accepted-record embeddings and publish only a complete replacement. Source Markdown is not altered.</p></div><button data-vault-action="embedding_rebuild" data-confirm="Rebuild the local embedding index now?">Rebuild index</button></article>
+          <article class="vault-card warning-card"><div><h3>Calibrate Embedding Profile</h3><p>Explicitly calibrate an unknown full GPU profile through Rust Host, then rebuild the local embedding index. The 1 GiB reserve remains enforced.</p></div><button data-vault-action="embedding_calibrate" data-confirm="Release idle models, calibrate the configured embedding model through Rust Host, and rebuild the local index? This uses GPU memory and keeps the 1 GiB reserve.">Calibrate and rebuild</button></article>
+          <article class="vault-card warning-card"><div><h3>Full Vault Rebuild</h3><p>Run the maintained v2 rebuild over every canonical Markdown file through the extraction model, oldest dated source first. Rebuild chronology, lineage, relationships and search indexes. Progress is shown here; checkpoints let it resume. Source Markdown is preserved.</p></div><button data-vault-action="full_rebuild" data-confirm="Start the full Knowledge Vault rebuild? This can run overnight. It will not edit source Markdown.">Full rebuild</button></article>
+        </div>
+      </section>
+      <section class="panel vault-panel" id="vault-task-view" data-vault-view="task" hidden aria-labelledby="vault-task-heading">
+        <div class="section-head"><div><h2 id="vault-task-heading">Task status</h2><p id="vault-task-description">Current operation</p></div><a class="view-back" href="#knowledge-vault">Task launcher</a></div>
+        <div class="vault-task-progress" role="status" aria-live="polite">
+          <p id="vault-task-progress-text">Waiting for task status.</p>
+          <progress id="vault-task-progress" hidden></progress>
+          <p id="vault-task-counts"></p>
         </div>
         <div class="vault-workspace-actions"><span class="badge muted-badge" id="vault-query-model">MODEL · CONFIGURED</span><span id="vault-active-navigation" hidden><a class="view-back" href="/">Home (keep job running)</a><button class="view-back" id="vault-stop-session" type="button">Stop job and return to Tools</button></span></div>
         <p id="vault-query-status" class="vault-status" role="status" aria-live="polite">Preparing the configured runtime…</p>
@@ -92,19 +114,8 @@
           </div>
           <details class="vault-log"><summary>Diagnostic log</summary><pre id="vault-job-output"></pre></details>
         </div>
-        <div class="vault-management-head"><h3>Knowledge Vault ingestion plugin</h3><p>Local GPT-OSS 20B is fixed at an 8,192-token total context budget, including instructions, source input, reasoning, and generated output. <a href="/configuration?plugin=knowledge-vault">Configure plugin runtime</a></p></div>
-        <div class="vault-grid">
-          <article class="vault-card"><div><h3>Process Inbox</h3><p>Run the v2 intake for genuinely new Inbox files.</p></div><button data-vault-action="ingest">Run intake</button></article>
-          <article class="vault-card"><div><h3>Embedding Index</h3><p>Check the local semantic-search index without changing vault notes.</p></div><button data-vault-action="embedding_status">Check status</button></article>
-          <article class="vault-card"><div><h3>Evaluate Retrieval</h3><p>Run the versioned chunk-retrieval benchmark.</p></div><button data-vault-action="retrieval_evaluation">Run evaluation</button></article>
-          <article class="vault-card"><div><h3>Regression Tests</h3><p>Validate current v2 ingestion, chronology, catalogue, retrieval and publication safeguards.</p></div><button data-vault-action="regression_tests">Run tests</button></article>
-          <article class="vault-card"><div><h3>Failure Audit</h3><p>Audit current v2 unresolved, retryable and manual-review state.</p></div><button data-vault-action="audit_failures">Run audit</button></article>
-          <article class="vault-card warning-card"><div><h3>Rebuild Embeddings</h3><p>Regenerate accepted-record embeddings and publish only a complete replacement. Source Markdown is not altered.</p></div><button data-vault-action="embedding_rebuild" data-confirm="Rebuild the local embedding index now?">Rebuild index</button></article>
-          <article class="vault-card warning-card"><div><h3>Calibrate Embedding Profile</h3><p>Explicitly calibrate an unknown full GPU profile through Rust Host, then rebuild the local embedding index. The 1 GiB reserve remains enforced.</p></div><button data-vault-action="embedding_calibrate" data-confirm="Release idle models, calibrate the configured embedding model through Rust Host, and rebuild the local index? This uses GPU memory and keeps the 1 GiB reserve.">Calibrate and rebuild</button></article>
-          <article class="vault-card warning-card"><div><h3>Full Vault Rebuild</h3><p>Run the maintained v2 rebuild over every canonical Markdown file through the extraction model, oldest dated source first. Rebuild chronology, lineage, relationships and search indexes. Progress is shown here; checkpoints let it resume. Source Markdown is preserved.</p></div><button data-vault-action="full_rebuild" data-confirm="Start the full Knowledge Vault rebuild? This can run overnight. It will not edit source Markdown.">Full rebuild</button></article>
-        </div>
       </section>
-      <section class="panel vault-extra" id="filing-assistant" aria-labelledby="cleanup-run-heading">
+      <section class="panel vault-extra" id="filing-assistant" data-vault-view="filing" hidden aria-labelledby="cleanup-run-heading">
         <div class="section-head"><div><h2 id="cleanup-run-heading">Filing Assistant</h2><p>Preview or apply the saved filing configuration.</p></div><span id="cleanup-run-state" class="active-vault-badge">Idle</span></div>
         <p class="configuration-note">Preview makes no filesystem changes. Apply moves matching files, skips collisions and never overwrites.</p>
         <div class="cleanup-run-actions"><button id="cleanup-preview-run" class="secondary-button" type="button" disabled>Preview Filing</button><button id="cleanup-apply-run" class="primary-button" type="button" disabled>Run Filing Assistant</button><a class="vault-page-link" href="/configuration?plugin=cleanup">Configure Filing Assistant</a></div>
@@ -114,7 +125,7 @@
         <section id="cleanup-filing-report-wrap" class="cleanup-filing-report-wrap" hidden aria-labelledby="cleanup-filing-report-heading"><div class="cleanup-report-heading"><h3 id="cleanup-filing-report-heading">Filing report</h3><span id="cleanup-filing-report-count"></span></div><div id="cleanup-filing-report" class="cleanup-filing-report"></div></section>
         <details id="cleanup-run-output-wrap" class="cleanup-run-output-wrap" hidden><summary>Technical details</summary><pre id="cleanup-run-output"></pre></details>
       </section>
-      <section class="panel vault-extra" id="live-vault-evidence" aria-labelledby="vault-evidence-heading">
+      <section class="panel vault-extra" id="live-vault-evidence" data-vault-view="evidence" hidden aria-labelledby="vault-evidence-heading">
         <div class="section-head"><div><h2 id="vault-evidence-heading">Live Vault evidence</h2><p id="vault-source-note">Checking the active source…</p></div><span class="active-vault-badge" id="vault-active-badge">Checking</span></div>
         <div class="metric-grid"><div><span>Catalogue records</span><strong id="catalogue-count">—</strong></div><div><span>Embedding documents</span><strong id="embedding-documents">—</strong></div><div><span>Embedding chunks</span><strong id="embedding-chunks">—</strong></div><div><span>Last ingest / rebuild</span><strong id="last-ingest">—</strong></div></div>
         <button id="vault-evidence-refresh" class="secondary-button" type="button">Refresh evidence</button><p id="vault-evidence-status" role="status"></p>
@@ -122,7 +133,7 @@
     </main>
     <footer class="vault-page-footer">Knowledge Vault ingestion plugin · Rust Host manages model and GPU ownership</footer>
   </div>
-  <script src="/page-shell.js"></script>
-  <script src="/vault-workspace.js"></script>
+  <script src="/page-shell.js?v=operator-views-1"></script>
+  <script src="/vault-workspace.js?v=operator-views-1"></script>
 </body>
 </html>

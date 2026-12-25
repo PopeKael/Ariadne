@@ -5,14 +5,16 @@ const source = fs.readFileSync(__dirname + "/vault-workspace.js", "utf8");
 let factory;
 const requests = [];
 const node = {
-  hidden: false, textContent: "", classList: {add() {}, remove() {}, toggle() {}},
+  hidden: false, textContent: "", dataset: {}, classList: {add() {}, remove() {}, toggle() {}},
   querySelector() { return this; }, addEventListener() {}
 };
+node.parentElement = node;
 const window = {
-  addEventListener() {}, dispatchEvent() {}, confirm: () => false
+  location: {hash: ""}, addEventListener() {}, dispatchEvent() {}, confirm: () => false
 };
 const context = vm.createContext({
   window: {ariadneWorkspaceRuntime: {define(name, fn) { assert.equal(name, "vault"); factory = fn; }}},
+  localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
   CustomEvent: class {}, Blob, setTimeout, clearTimeout, setInterval, clearInterval,
   Date, URL, console
 });

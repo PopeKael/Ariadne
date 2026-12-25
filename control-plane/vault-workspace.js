@@ -9,6 +9,37 @@ let vaultActiveJobId = null;
 let vaultActiveJobAction = null;
 let vaultIngestionModel = null;
 let vaultSessionTransition = 0;
+let vaultLastJob = null;
+const vaultTaskNames = {
+  ingest:"Process Inbox", embedding_status:"Embedding Index", retrieval_evaluation:"Evaluate Retrieval",
+  regression_tests:"Regression Tests", audit_failures:"Failure Audit", embedding_rebuild:"Rebuild Embeddings",
+  embedding_calibrate:"Calibrate Embedding Profile", full_rebuild:"Full Vault Rebuild"
+};
+function openVaultTask(action) {
+  window.history.replaceState(window.history.state, "", "#task/" + encodeURIComponent(action));
+  showVaultView();
+}
+function showVaultView() {
+  const hash = window.location.hash.slice(1);
+  const action = hash.startsWith("task/") ? decodeURIComponent(hash.slice(5)) : null;
+  const view = action ? "task" : hash === "review-queue" ? "review" :
+    hash === "filing-assistant" ? "filing" : hash === "live-vault-evidence" ? "evidence" : "launcher";
+  document.querySelectorAll("[data-vault-view]").forEach(panel => panel.hidden = panel.dataset.vaultView !== view);
+  const banner = document.querySelector("#vault-operation-banner");
+  if (banner) banner.hidden = view !== "task";
+  if (action) {
+    document.querySelector("#vault-task-heading").textContent = vaultTaskNames[action] || action;
+    document.querySelector("#vault-task-description").textContent = "Current task status";
+    const monitor = document.querySelector("#vault-job-monitor");
+    if (monitor) monitor.hidden = vaultLastJob?.action !== action;
+    if (vaultLastJob?.action === action) renderVaultJob(vaultLastJob);
+    else {
+      document.querySelector("#vault-task-progress-text").textContent = "Waiting for this task to start.";
+      document.querySelector("#vault-task-counts").textContent = "";
+      document.querySelector("#vault-task-progress").hidden = true;
+    }
+  }
+}
 
 function renderVaultPresentation(job) {
   const view = job.presentation;
@@ -175,6 +206,7 @@ function markVaultSessionUnavailable(message, gate = false) {
 }
 
 function renderVaultJob(job) {
+  vaultLastJob = job;
   if (job.job_id && vaultActiveJobId && job.job_id !== vaultActiveJobId) return;
   renderVaultPresentation(job);
   const monitor = document.querySelector("#vault-job-monitor");
@@ -182,6 +214,21 @@ function renderVaultJob(job) {
   const state = document.querySelector("#vault-job-state");
   const output = document.querySelector("#vault-job-output");
   if (!monitor || !title || !state || !output) return;
+  const progressText = document.querySelector("#vault-task-progress-text");
+  const countsText = document.querySelector("#vault-task-counts");
+  const bar = document.querySelector("#vault-task-progress");
+  if (progressText) progressText.textContent = [job.stage || job.state, job.source,
+    job.segment && job.segments ? `Segment ${job.segment} of ${job.segments}` : ""].filter(Boolean).join(" · ");
+  const counts = job.outcome_counts || job.result?.outcome_counts || {};
+  const total = job.total_records ?? job.result?.total_records;
+  const processed = job.processed_records ?? job.result?.total_records;
+  if (bar) {
+    bar.hidden = !(total > 0 && processed != null);
+    if (!bar.hidden) { bar.max = total; bar.value = processed; }
+  }
+  if (countsText) countsText.textContent = total != null && processed != null
+    ? `${processed}/${total} sources · ${Object.entries(counts).map(([key, value]) => key.replaceAll("_", " ") + " " + value).join(" · ")}`
+    : "";
   monitor.hidden = false;
   if (job.job_id) vaultActiveJobId = job.job_id;
   if (job.action) vaultActiveJobAction = job.action;
@@ -350,6 +397,8 @@ function activateVaultSession(session, surface) {
 
 function monitorAttachedVaultJob(job) {
   if (!job) return;
+  if (["starting", "running", "paused", "pausing", "stopping", "releasing", "verifying"].includes(job.state) &&
+      !window.location.hash) openVaultTask(job.action);
   renderVaultJob(job);
   const status = document.querySelector("#vault-query-status");
   if (status) status.textContent = job.message || "Restored Knowledge Vault job.";
@@ -470,6 +519,7 @@ async function runVaultAction(button) {
   const status = document.querySelector("#vault-query-status");
   status.className = "vault-status";
   const action = button.dataset.vaultAction || button.dataset.pluginAction;
+  openVaultTask(action);
   const preparingIngestion = action === "ingest";
   status.textContent = preparingIngestion
     ? `GPU preparation: checking for competing Ariadne work, clearing idle models, then loading ${vaultIngestionModel || "the configured ingestion model"}. The file batch has not started yet.`
@@ -636,10 +686,11 @@ function setupReviewQueue() {
       }
       controls();
       if (!reportLocked) status(rows.length ? "Select a source to inspect its evidence and available actions." : "No outstanding reviews.");
+      return rows;
     } catch (error) { status(error.message); el("review-count").textContent = "Unavailable"; }
   }
-  async function inspect(key) {
-    if (busy || reportLocked) return;
+  async function inspect(key, advance = false) {
+    if ((busy && !advance) || reportLocked) return;
     selected = null;
     controls();
     status("Loading source and ingestion evidence…");
@@ -650,31 +701,38 @@ function setupReviewQueue() {
       selectedPending = Boolean(row.discard_pending);
       controls();
       el("review-detail-title").textContent = row.title;
-      el("review-date").textContent = "Source: " + (row.path || "Path not recorded") + " · Document date: " + (row.date || "Not recorded") + " · Originally ingested: " + (row.ingestion_at || "Historical timestamp unavailable");
-      el("review-processing").textContent = "Current extraction status: " + (row.processing_status || "Historical status unavailable") + " · Retrieval status: " + (row.evidence?.retrieval_status || "Historical status unavailable");
-      el("review-explanation").textContent = "Why it was flagged: " + row.explanation;
+      el("review-date").textContent = "Document date: " + (row.date || "Not recorded");
+      el("review-processing").textContent = "Stage: " + (row.assessment?.layer || "Unknown") + " · Rule: " + (row.assessment?.rule || "Not recorded");
+      el("review-explanation").textContent = row.explanation;
       const assessment = row.assessment;
+      const primary = el("review-primary");
+      primary.dataset.reviewAction = assessment?.recommended_action || "defer";
+      primary.textContent = ({retain:"Retain and index source", quarantine:"Quarantine source", defer:"Defer for inspection"})[primary.dataset.reviewAction];
       el("review-recommendation").textContent = assessment ? [
-        "Assessment · " + assessment.layer,
-        "What went wrong: " + (assessment.problem || row.explanation || "No explanation recorded."),
-        "Evidence: " + (assessment.evidence_summary || "No additional evidence recorded."),
         "Source: " + (assessment.source_note || "Source status unavailable."),
-        "Recommended action: " + (assessment.recommendation || "No recommendation recorded."),
-        "Why: " + (assessment.recommendation_reason || "No reason recorded."),
-        "Alternative: " + (assessment.alternative || "No supported alternative recorded."),
-        "Uncertainty: " + (assessment.uncertainty || "Not recorded.")
+        "Confidence: " + (assessment.confidence || "Uncertain") + " · " + (assessment.recommendation_reason || ""),
+        "Recommendation: " + (assessment.recommendation || "Inspect the source.")
       ].join("\n") : row.recommendation || "No recommendation was recorded.";
       el("review-source").textContent = row.source;
       el("review-evidence").textContent = JSON.stringify(row.evidence, null, 2);
       el("review-detail").hidden = false;
+      el("review-list").hidden = true;
+      el("review-refresh").hidden = true;
+      el("review-reassess").hidden = true;
+      el("review-history").parentElement.hidden = true;
+      controls();
       status("Source and available evidence loaded.");
       el("review-detail").scrollIntoView({block:"nearest"});
     } catch (error) { status(error.message); }
   }
   function controls(disabled) {
     const locked = Boolean(disabled || busy || reportLocked);
-    document.querySelectorAll("[data-review-action]").forEach(button => button.disabled = locked || !selected || (selectedPending && button.dataset.reviewAction !== "discard"));
-    document.querySelectorAll("#review-refresh, #review-list button").forEach(button => button.disabled = locked);
+    document.querySelectorAll("[data-review-action]").forEach(button => {
+      button.disabled = locked || !selected || (selectedPending && button.dataset.reviewAction !== "discard");
+      if (button.id === "review-primary") button.hidden = selectedPending;
+      else button.hidden = Boolean(selected && button.dataset.reviewAction === el("review-primary").dataset.reviewAction);
+    });
+    document.querySelectorAll("#review-refresh, #review-reassess, #review-list button").forEach(button => button.disabled = locked);
   }
   async function follow(jobId) {
     let result;
@@ -689,6 +747,28 @@ function setupReviewQueue() {
       }
     } while (result.state === "running");
     const report = result.report || {title:"Review operation", action:result.action, operation_status:"error", error:result.message, additional_action_required:true};
+    if (report.operation_status === "complete" && report.review_resolved) {
+      try {
+        const acknowledged = await api("/api/vault/review/acknowledge", {job_id:jobId});
+        if (!acknowledged.acknowledged_at) throw new Error("Review acknowledgement was not saved.");
+      } catch (error) {
+        showReport(report);
+        status("Acknowledgement failed · " + error.message + " · Retry from the result panel.");
+        return;
+      }
+      localStorage.removeItem(storageKey);
+      selected = null;
+      el("review-detail").hidden = true;
+      el("review-list").hidden = false;
+      el("review-refresh").hidden = false;
+      el("review-reassess").hidden = false;
+      el("review-history").parentElement.hidden = false;
+      const rows = await load();
+      if (rows?.length) await inspect(rows[0].key, true);
+      status(report.title + " · verified and resolved. " + (rows?.length ? "Next document opened." : "Queue clear."));
+      window.dispatchEvent(new CustomEvent("ariadne:review-refresh"));
+      return;
+    }
     showReport(report);
     await load();
     window.dispatchEvent(new CustomEvent("ariadne:review-refresh"));
@@ -760,6 +840,10 @@ function setupReviewQueue() {
     selectedTitle = "";
     selectedPending = false;
     el("review-result").hidden = true;
+    el("review-list").hidden = false;
+    el("review-refresh").hidden = false;
+    el("review-reassess").hidden = false;
+    el("review-history").parentElement.hidden = false;
     localStorage.removeItem(storageKey);
     controls();
     status("Result retained in Disposition history. Select the next document when ready.");
@@ -773,6 +857,26 @@ function setupReviewQueue() {
     } catch (error) { el("review-history").textContent = error.message; }
   });
   el("review-refresh").addEventListener("click", () => void load());
+  el("review-reassess").addEventListener("click", async () => {
+    if (busy || reportLocked || !window.confirm("Reassess outstanding revisions and retain readable sources or quarantine empty and corrupt captures?")) return;
+    busy = true; controls(true);
+    status("Reassessing outstanding revisions…");
+    try {
+      const started = await api("/api/vault/review/resolve", {action:"reassess", title:"Outstanding record reassessment"});
+      localStorage.setItem(storageKey, started.job_id);
+      await follow(started.job_id);
+    } catch (error) { status("Reassessment needs attention · " + error.message); }
+    finally { busy = false; controls(false); }
+  });
+  el("review-back").addEventListener("click", () => {
+    selected = null;
+    el("review-detail").hidden = true;
+    el("review-list").hidden = false;
+    el("review-refresh").hidden = false;
+    el("review-reassess").hidden = false;
+    el("review-history").parentElement.hidden = false;
+    controls();
+  });
   window.addEventListener("ariadne:vault-refresh", () => void load());
   void load();
   void resumeLastOperation();
@@ -783,7 +887,13 @@ function setupReviewQueue() {
 }
 function setupVaultPageControls() {
   document.querySelector("#vault-dismiss-completion")?.addEventListener("click", () => {
-    document.querySelector("#knowledge-vault")?.scrollIntoView({block:"start"});
+    window.location.hash = "knowledge-vault";
+  });
+  document.querySelector("#vault-operation-link")?.addEventListener("click", event => {
+    if (event.currentTarget.getAttribute("href") === "#vault-completion") {
+      event.preventDefault();
+      document.querySelector("#vault-completion")?.scrollIntoView({block:"start"});
+    }
   });
   document.querySelector("#vault-stop-session")?.addEventListener("click", () => {
     closeVaultSession();
@@ -1016,6 +1126,8 @@ async function confirmCleanupApply() {
 })();
 
   const reviewPresentation = setupReviewQueue();
+  window.addEventListener("hashchange", showVaultView);
+  showVaultView();
   setupVaultControls();
   setupVaultPageControls();
   void startVaultSession("knowledge-vault");
