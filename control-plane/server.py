@@ -6530,6 +6530,52 @@ def _vault_completion_result(run_dir: object) -> dict | None:
         return None
 
 
+def _vault_failure_recovery(job: dict) -> dict | None:
+    """Describe durable work without treating a stale worker status as a live job."""
+    if job.get("action") != "ingest":
+        return None
+    status = _vault_control_status(job)
+    run_dir = status.get("run_dir") or job.get("run_dir")
+    if not run_dir and job.get("job_id"):
+        path = VAULT_JOB_ROOT / (str(job["job_id"]) + ".control.json.status.json")
+        status = _vault_control_status({"control_status_path": path})
+        run_dir = status.get("run_dir")
+    if not run_dir:
+        return None
+    try:
+        run = Path(run_dir).resolve()
+        base = (VAULT_ROOT / "00_System/Data/vault-v2").resolve()
+        relative = run.relative_to(base)
+        if not (relative == Path("daily-current") or
+                (len(relative.parts) == 2 and relative.parts[0] == "daily")):
+            return None
+        state = json.loads((run / "state.json").read_text(encoding="utf-8-sig"))
+        manifest = json.loads((run / "source-manifest.json").read_text(encoding="utf-8-sig"))
+        ids = {row["stable_source_id"] for row in manifest["records"]}
+        completed = state.get("completed") or {}
+        if not ids or not set(completed).issubset(ids) or _vault_completion_result(run):
+            return None
+        from collections import Counter
+        counts = Counter(item["outcome"]["status"] for item in completed.values())
+        output = str(job.get("output") or "")
+        if "Incremental embedding update not published:" in output:
+            explanation = ("The embedding update was not published. The previous search index is unchanged. "
+                           "Saved ingestion work can be resumed to retry publication.")
+            if " First error: " in output:
+                explanation += "\nEmbedding error: " + output.rsplit(" First error: ", 1)[1].splitlines()[0]
+        else:
+            exception = next((line.strip() for line in reversed(output.splitlines())
+                              if line.startswith(("RuntimeError:", "ValueError:", "OSError:", "TimeoutError:"))), "")
+            explanation = ((exception or "The worker stopped before publication was verified.") +
+                           " A saved checkpoint is available to resume.")
+        return {"can_resume": True, "run_dir": str(run), "processed": len(completed),
+                "total": len(ids), "outcomes": dict(counts),
+                "integration_complete": bool(state.get("integration_complete")),
+                "explanation": explanation}
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 def _completed_vault_checkpoint(job: dict, status: dict | None = None) -> dict | None:
     """Reconcile an obsolete checkpoint with the committed result for its exact run."""
     if job.get("action") != "ingest":
@@ -6613,6 +6659,10 @@ def _saved_vault_operation() -> dict | None:
                      "message": "Ariadne restarted before the operation finished."}
     if not saved:
         saved = _saved_vault_job()
+    if saved and saved.get("state") == "error":
+        recovery = _vault_failure_recovery(saved)
+        if recovery:
+            saved.update(recovery=recovery, controllable=True, run_dir=recovery["run_dir"])
     return saved
 
 
@@ -6678,6 +6728,9 @@ def control_vault_action(session_id: str, job_id: str, command: str) -> dict:
         if exited:
             if _completed_vault_checkpoint(job, status):
                 raise RuntimeError("This ingest is already complete. No resume is needed.")
+            recovery = _vault_failure_recovery({**job, "job_id": job_id}) if job.get("state") == "error" else None
+            if recovery:
+                status = {"state": "interrupted", "run_dir": recovery["run_dir"]}
             if command != "resume" or status.get("state") not in {"stopped", "paused", "interrupted"}:
                 raise RuntimeError("This ingest has already ended.")
             run_dir = Path(status["run_dir"]).resolve()
@@ -7138,6 +7191,10 @@ def job_payload(job_id: str) -> dict[str, object] | None:
         result["job_id"] = job_id
         result.pop("started", None)
         if job.get("action") in VAULT_ACTIONS:
+            if result.get("state") == "error":
+                recovery = _vault_failure_recovery({**result, "control_status_path": job.get("control_status_path")})
+                if recovery:
+                    result.update(recovery=recovery, controllable=True, run_dir=recovery["run_dir"])
             if result.get("state") == "running" and not control_status and job.get("action") == "ingest":
                 result["stage"] = "initialisation"
             result["presentation"] = vault_presentation(result)

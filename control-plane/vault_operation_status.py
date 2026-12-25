@@ -50,7 +50,13 @@ def presentation(job):
     elif state in {"stopped", "interrupted", "cancelled"}:
         title, detail, tone, avatar, speech = "Process stopped", "Review the checkpoint before continuing.", "review", "warning", "The Vault process has stopped."
     elif state == "error":
-        title, detail, tone, avatar, speech = "Process failed", "Review the results before continuing.", "error", "error", "Something went wrong. Please review the results."
+        recovery = job.get("recovery") or {}
+        error_line = next((line.strip() for line in reversed(str(job.get("output") or "").splitlines())
+                           if line.startswith(("RuntimeError:", "ValueError:", "OSError:", "TimeoutError:"))), "")
+        title, detail, tone, avatar, speech = (
+            f"{name} needs attention",
+            recovery.get("explanation") or error_line or job.get("message") or "The worker stopped before reporting a result. Review the diagnostic log.",
+            "error", "error", "The Vault operation needs attention. Review the recovery options.")
     elif state == "complete":
         title, tone, avatar = "PROCESS FINISHED", "success", "success"
         detail = (f"{result.get('total_records')} processed · {result.get('accepted', 0)} accepted · {review} require manual review"

@@ -18,6 +18,12 @@ function renderVaultPresentation(job) {
     banner.dataset.tone = view.tone;
     document.querySelector("#vault-operation-title").textContent = view.title;
     document.querySelector("#vault-operation-detail").textContent = view.detail;
+    const link = document.querySelector("#vault-operation-link");
+    if (link) {
+      const attention = job.state === "error" || job.state === "interrupted";
+      link.href = attention ? "#vault-completion" : "#review-queue";
+      link.textContent = attention ? "View outcome and recovery" : "Open Review Queue";
+    }
   }
   document.querySelectorAll("[data-vault-action]").forEach(button => {
     const local = button.parentElement.querySelector(".vault-local-status");
@@ -186,6 +192,8 @@ function renderVaultJob(job) {
   const completed = job.action === "ingest" && job.state === "complete" && Boolean(job.result);
   const hasResults = completed || (Boolean(job.presentation) && ["complete", "error", "stopped", "interrupted", "cancelled"].includes(job.state));
   if (completion) completion.hidden = !hasResults;
+  const recoveryButton = document.querySelector("#vault-recovery-resume");
+  if (recoveryButton) recoveryButton.hidden = !(job.state === "error" && job.recovery?.can_resume);
   const resultsLink = document.querySelector("#vault-results-link");
   if (resultsLink) resultsLink.hidden = !hasResults;
   if (completed && job.job_id && window.ariadneLastVaultResult !== job.job_id) {
@@ -214,20 +222,27 @@ function renderVaultJob(job) {
     ].join("\n");
   } else if (hasResults && completion) {
     document.querySelector("#vault-completion-title").textContent = job.presentation.title;
-    document.querySelector("#vault-completion-summary").textContent = job.presentation.detail;
-    document.querySelector("#vault-completion-details").textContent = job.output || job.message || "No additional details.";
+    const recovery = job.recovery;
+    const counts = recovery?.outcomes || {};
+    document.querySelector("#vault-completion-summary").textContent = recovery
+      ? `${recovery.processed} of ${recovery.total} sources checkpointed · ${counts.accepted || 0} accepted · ${counts.manual_review || 0} manual review. Publication is unverified.`
+      : job.presentation.detail;
+    document.querySelector("#vault-completion-details").textContent = recovery
+      ? `${job.presentation.detail}\nResume saved work to retry. Accepted sources are retained.`
+      : job.message || "No additional details.";
   }
   const controls = document.querySelector("#vault-job-controls");
   if (controls) {
-    controls.hidden = !job.controllable || ["complete", "error", "cancelled"].includes(job.state);
+    controls.hidden = !job.controllable || ["complete", "cancelled", "error"].includes(job.state);
     const paused = job.state === "paused";
     const stopped = ["stopped", "interrupted"].includes(job.state);
     controls.querySelector('[data-vault-control="pause"]').disabled = !["running"].includes(job.state);
-    controls.querySelector('[data-vault-control="resume"]').disabled = !(paused || stopped);
+    controls.querySelector('[data-vault-control="resume"]').disabled = !(paused || stopped || (job.state === "error" && job.recovery?.can_resume));
     controls.querySelector('[data-vault-control="stop"]').disabled = !["running", "paused", "pausing"].includes(job.state);
     const note = document.querySelector("#vault-job-control-note");
     note.textContent = job.state === "pausing" || job.state === "stopping"
       ? "Waiting for the current model call to save its segment…"
+      : job.state === "error" && job.recovery?.can_resume ? "Resume retries from the saved checkpoint."
       : paused || stopped ? "Checkpoint saved. Resume keeps accepted work."
       : "Pause or Stop saves the current segment before taking effect.";
   }
@@ -260,7 +275,7 @@ function renderVaultJob(job) {
   state.classList.toggle("monitor-warning", ["status unavailable", "error", "interrupted"].includes(job.state));
   state.classList.toggle("monitor-reconnecting", job.stage === "monitor reconnecting");
   state.classList.toggle("monitor-stalled", quietSeconds >= 60 && !job.stage);
-  output.hidden = hasResults;
+  output.hidden = hasResults && job.state !== "error";
   output.textContent = visibleProgress || "Waiting for worker output…";
   output.scrollTop = output.scrollHeight;
 }

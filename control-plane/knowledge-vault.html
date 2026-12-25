@@ -31,7 +31,7 @@
     </header>
     <section id="vault-operation-banner" class="vault-operation-banner" data-tone="quiet" role="status" aria-live="polite" aria-atomic="true">
       <span class="vault-operation-indicator" aria-hidden="true"></span>
-      <div><strong id="vault-operation-title">Knowledge Vault ready</strong><p id="vault-operation-detail">No operation is running.</p><a href="#review-queue">Open Review Queue</a></div>
+      <div><strong id="vault-operation-title">Knowledge Vault ready</strong><p id="vault-operation-detail">No operation is running.</p><a id="vault-operation-link" href="#review-queue">Open Review Queue</a></div>
     </section>
     <nav class="vault-local-nav" aria-label="Knowledge Vault sections">
       <a href="#review-queue" id="review-nav">Review Queue</a><a href="#knowledge-vault">Ingestion</a><a id="vault-results-link" href="#vault-completion" hidden>Latest results</a><a href="#filing-assistant">Filing Assistant</a><a href="#live-vault-evidence">Live evidence</a><a href="/chat?vault_mode=always">Chat with Vault</a><a href="/plugins">Tools &amp; Plugins</a>
@@ -79,6 +79,7 @@
           <section id="vault-completion" hidden aria-labelledby="vault-completion-title">
             <h2 id="vault-completion-title">Ingestion Complete</h2>
             <p id="vault-completion-summary"></p>
+            <button id="vault-recovery-resume" data-vault-control="resume" type="button" hidden>Resume saved work</button>
             <pre id="vault-completion-details"></pre>
             <div class="vault-workspace-actions"><a class="view-back" href="/">Home</a><a class="view-back" href="/plugins">Return to Tools</a><button class="view-back" id="vault-dismiss-completion" type="button">Back to Vault controls</button></div>
           </section>
