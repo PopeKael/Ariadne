@@ -4523,6 +4523,14 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
             managed_process = IMAGE_ENGINE_PROCESS
         if not image_gpu_lease_id or managed_process is None or managed_process.poll() is not None:
             return {"ok": False, "message": "The image process is not admitted by a live Rust Host GPU lease. Stop and restart it from Create before generating.", "image": current}, 409
+        reference_id = str(body.get("reference_id") or "")
+        reference_file = ""
+        if reference_id:
+            import vrl_bridge
+            try:
+                reference_file = vrl_bridge.upload_comfy(reference_id, IMAGE_ENGINE_URL)
+            except (ValueError, OSError, KeyError) as exc:
+                return {"ok": False, "message": f"Could not load approved reference: {exc}"}, 503
         IMAGE_GENERATION_ACTIVE = True
         announce_media_lifecycle('Image', 'BUSY', 'Generating image.')
         client_id = str(uuid.uuid4())
@@ -4531,7 +4539,13 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
         with (comfy_progress(IMAGE_ENGINE_URL, client_id, on_progress) if on_progress else nullcontext()):
             if on_progress:
                 on_progress(stage="Submitting image workflow")
-            queued = post_json(f"{IMAGE_ENGINE_URL}/prompt", {"client_id": client_id, "prompt_id": client_id, "prompt": image_prompt_workflow(str(model["filename"]), prompt, negative_prompt, width, height, seed)}, timeout=30.0)
+            workflow = image_prompt_workflow(str(model["filename"]), prompt, negative_prompt, width, height, seed)
+            if reference_file:
+                workflow["10"] = {"class_type": "LoadImage", "inputs": {"image": reference_file}}
+                workflow["11"] = {"class_type": "ImageScale", "inputs": {"image": ["10", 0], "upscale_method": "lanczos", "width": width, "height": height, "crop": "center"}}
+                workflow["5"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["11", 0], "vae": ["4", 2]}}
+                workflow["3"]["inputs"]["denoise"] = 0.65
+            queued = post_json(f"{IMAGE_ENGINE_URL}/prompt", {"client_id": client_id, "prompt_id": client_id, "prompt": workflow}, timeout=30.0)
             prompt_id = str(queued.get("prompt_id") or "")
             if not prompt_id:
                 return {"ok": False, "message": "ComfyUI did not accept the image workflow."}, 502
@@ -4573,6 +4587,9 @@ def generate_image(body: dict[str, object], on_progress=None) -> tuple[dict[str,
                 return {"ok": False, "message": f"The image rendered, but Ariadne could not save the output: {exc}", "job_id": prompt_id}, 500
             provenance = image_provenance(prompt=prompt, negative_prompt=negative_prompt, model_id=model_id, model=model, width=width, height=height, seed=seed, job_id=prompt_id)
             provenance.update(identity)
+            if reference_id:
+                provenance["reference"] = {"vrl_asset_id": reference_id, "denoise": 0.65}
+                provenance["engine"]["workflow"] = "ariadne.image-to-image/v1"
             try:
                 with target.open('xb') as stream:
                     stream.write(media_assets.embed_png(payload, provenance))
@@ -11865,6 +11882,33 @@ class AriadneHandler(BaseHTTPRequestHandler):
             raise ValueError("A source image is required.")
         return result
 
+    def vrl_request(self) -> bool:
+        if not urlparse(self.path).path.startswith("/vrl/"):
+            return False
+        import vrl_bridge
+        if self.headers.get("Sec-Fetch-Site") == "cross-site" or (
+            self.command != "GET" and not self._camera_request_origin_is_trusted(require_origin=True)
+        ):
+            self.send_json({"error": "Untrusted VRL request."}, 403)
+            return True
+        try:
+            target = vrl_bridge.proxy_path(self.path)
+            data = None
+            content_type = None
+            if self.command != "GET":
+                content_type = self.headers.get_content_type()
+                length = int(self.headers.get("Content-Length", "0"))
+                if content_type != "application/json" or not 0 < length <= 34 * 1024 * 1024:
+                    raise ValueError("Invalid VRL request body.")
+                data = self.rfile.read(length)
+            status, mime, payload = vrl_bridge.request(target, self.command, data, content_type)
+            self.send_bytes(payload, mime, status)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, 400)
+        except OSError:
+            self.send_json({"error": "VRL service unavailable. Start the standalone library."}, 503)
+        return True
+
     def workspace_request(self) -> bool:
         for prefix, origin, timeout in (("/workspaces/video/", VIDEO_RENDERER_URL, 30),
                                         ("/workspaces/gods-eye-view/", GODS_EYE_VIEW_URL, 30),
@@ -11883,6 +11927,8 @@ class AriadneHandler(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self) -> None:  # noqa: N802
+        if self.vrl_request():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/api/configuration/avatar/test-status":
@@ -12081,7 +12127,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
         # Browser entry points must retain the canonical secure origin. The
         # owned TLS gateway marks its loopback requests to avoid a redirect loop.
         if (not LOCAL_HTTP_ONLY
-                and path in {"/news-service", "/", "/home", "/chat", "/configuration", "/setup", "/plugins", "/rabbit-hole", "/watchlist", "/create", "/image", "/system", "/system-details", "/details", "/knowledge-vault", "/music", "/sequence", "/configuration/avatar", "/workshop", "/model-lab", "/index.html", "/about"}
+                and path in {"/news-service", "/", "/home", "/chat", "/configuration", "/setup", "/plugins", "/rabbit-hole", "/watchlist", "/create", "/image", "/visual-reference-library", "/system", "/system-details", "/details", "/knowledge-vault", "/music", "/sequence", "/configuration/avatar", "/workshop", "/model-lab", "/index.html", "/about"}
                 and self.headers.get("X-Forwarded-Proto") != "https"):
             self.send_redirect(PUBLIC_ORIGIN + self.path)
             return
@@ -12617,6 +12663,10 @@ class AriadneHandler(BaseHTTPRequestHandler):
             content_type = "text/html" if name.endswith(".html") else "text/javascript" if name.endswith(".js") else "text/css"
             self.send_asset(name, content_type + "; charset=utf-8")
             return
+        if path in {"/visual-reference-library", "/vrl-picker.js"}:
+            name = "vrl-workspace.html" if path == "/visual-reference-library" else "vrl-picker.js"
+            self.send_asset(name, ("text/html" if name.endswith(".html") else "text/javascript") + "; charset=utf-8")
+            return
         if path == "/create":
             self.send_asset("create.html", "text/html; charset=utf-8")
             return
@@ -12771,7 +12821,13 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         self.send_bytes(b"Not found", "text/plain; charset=utf-8", 404)
 
+    def do_PATCH(self) -> None:  # noqa: N802
+        if not self.vrl_request():
+            self.send_json({"error": "Route not found."}, 404)
+
     def do_POST(self) -> None:  # noqa: N802
+        if self.vrl_request():
+            return
         global IDLE_SHUTDOWN_DONE, HOME_MODEL_PRELOAD_STATUS
         path = urlparse(self.path).path
         cancel = re.fullmatch(r'/api/video/job/([a-f0-9]{32})/cancel', path)

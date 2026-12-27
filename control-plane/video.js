@@ -161,6 +161,20 @@ window.ariadneWorkspaceRuntime.define("video", function (scope) {
       if (error.name !== "AbortError") feedback.textContent = "Reconnecting to job status…";
     } finally { polling = false; }
   }
+  let librarySource = false;
+  window.ariadneVRL.mount(el("source"), async item => {
+    if (!item) {
+      if (librarySource) { el("source").value = ""; el("source").dispatchEvent(new Event("change")); }
+      librarySource = false; return;
+    }
+    const response = await fetch("/vrl/api/v1/assets/" + item.id + "/content");
+    if (!response.ok) throw new Error("Reference unavailable.");
+    const blob = await response.blob(), transfer = new DataTransfer();
+    const ext = {"image/png":"png","image/jpeg":"jpg","image/webp":"webp"}[blob.type] || "png";
+    transfer.items.add(new File([blob], "vrl-" + item.id + "." + ext, {type:blob.type}));
+    el("source").files = transfer.files; librarySource = true;
+    el("source").dispatchEvent(new Event("change"));
+  });
   form.addEventListener("submit", async event => {
     event.preventDefault(); if (busy || !canRender() || button.disabled) return;
     const data = new FormData(form);

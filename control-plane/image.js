@@ -83,6 +83,8 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
       previewImage.hidden = false;
       previewMeta.hidden = false;
       previewMeta.textContent = `${payload.model} · seed ${payload.seed} · ${payload.image.width} × ${payload.image.height}${payload.project ? " · project candidate" : " · unassigned candidate"}`;
+      latestVRLOutput = {url:payload.image.url, provenance:{source:"ariadne", job_id:payload.job_id, model:payload.model, seed:payload.seed}};
+      document.querySelector("#vrl-register").hidden = false;
       latestCandidate = payload.project && payload.asset ? { projectId: payload.project, assetId: payload.asset.asset_id } : null;
       imageAccept.hidden = !latestCandidate;
       imageAccept.disabled = false;
@@ -192,6 +194,12 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
     }
   }
 
+  let selectedReference = null, latestVRLOutput = null;
+  window.ariadneVRL.mount(imagePrompt, item => { selectedReference = item; });
+  const registerVRL = document.querySelector("#vrl-register");
+  registerVRL.onclick = () => {
+    if (latestVRLOutput) void window.ariadneVRL.register(latestVRLOutput.url, latestVRLOutput.provenance);
+  };
   async function generate() {
     if (activeJob) return;
     saveDraft();
@@ -201,7 +209,7 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
     const download = document.querySelector('#image-download');
     if (download) download.hidden = true;
     imageAccept.hidden = true;
-    latestCandidate = null;
+    latestCandidate = null; latestVRLOutput = null; registerVRL.hidden = true;
     imageFeedback.className = "card-feedback";
     imageFeedback.textContent = "Rendering image… ComfyUI is using the shared GPU.";
     try {
@@ -210,6 +218,7 @@ window.ariadneWorkspaceRuntime.define("image", function (scope) {
       activeJob = requestId;
       localStorage.setItem("ariadne.imageJob", requestId);
       const body = { ...names?.values(), request_id: requestId, model: imageModel.value, prompt: imagePrompt.value, negative_prompt: imageNegative.value, width, height };
+      if (selectedReference) body.reference_id = selectedReference.id;
       if (imageProject.value) body.project_id = imageProject.value;
       if (imageSeed.value.trim()) body.seed = Number(imageSeed.value);
       const response = await fetch("/api/image/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });

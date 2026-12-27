@@ -1,6 +1,6 @@
 (function () {
   "use strict";
-  const routes = [["Home","/home",["/","/home"]],["Chat","/chat",["/chat"]],["Create","/create",["/create","/image","/video","/music","/sequence","/speech"]],["Vault","/knowledge-vault",["/knowledge-vault"],"vault-nav-link"],["Tools","/plugins",["/plugins","/rabbit-hole","/watchlist","/camera-console","/news-service"]],["Workshop","/workshop",["/workshop"],"workshop-link"],["Model Lab","/model-lab",["/model-lab"],"model-lab-link"],["System","/system-details",["/system-details","/details","/index.html","/configuration","/setup","/configuration/avatar"]],["About","/about",["/about"]]];
+  const routes = [["Home","/home",["/","/home"]],["Chat","/chat",["/chat"]],["Create","/create",["/create","/image","/video","/music","/sequence","/speech","/visual-reference-library"]],["Vault","/knowledge-vault",["/knowledge-vault"],"vault-nav-link"],["Tools","/plugins",["/plugins","/rabbit-hole","/watchlist","/camera-console","/news-service"]],["Workshop","/workshop",["/workshop"],"workshop-link"],["Model Lab","/model-lab",["/model-lab"],"model-lab-link"],["System","/system-details",["/system-details","/details","/index.html","/configuration","/setup","/configuration/avatar"]],["About","/about",["/about"]]];
   window.ariadneNavigationRoutes = routes;
   function make(tag,className,text){const node=document.createElement(tag);if(className)node.className=className;if(text!==undefined)node.textContent=text;return node}
   function addRuntimeChip(root,label,value,id){const chip=make("span","ariadne-runtime-chip");chip.id=id;chip.append(make("span","chip-label",label),make("span","chip-value",value));root.append(chip);return chip}
@@ -198,9 +198,10 @@
     "/configuration": {name: "configuration", scripts: ["/configuration-state.js", "/configuration.js"]},
     "/setup": {name: "configuration", scripts: ["/configuration-state.js", "/configuration.js"]},
     "/workshop": {name: "workshop", scripts: ["/workshop.js"]},
+    "/visual-reference-library": {name: "vrl", scripts: []},
     "/create": {name: "create", scripts: ["/create.js"]},
-    "/image": {name: "image", scripts: ["/media-workspace.js", "/media-job-monitor.js", "/image.js"]},
-    "/video": {name: "video", scripts: ["/media-workspace.js", "/media-job-monitor.js", "/video.js"]},
+    "/image": {name: "image", scripts: ["/vrl-picker.js", "/media-workspace.js", "/media-job-monitor.js", "/image.js"]},
+    "/video": {name: "video", scripts: ["/vrl-picker.js", "/media-workspace.js", "/media-job-monitor.js", "/video.js"]},
     "/model-lab": {name: "model-lab", scripts: ["/model-lab.js"]}
   };
   const factories = new Map(), instances = new Map(), pages = new Map(), styles = new Map();
