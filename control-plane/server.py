@@ -11898,7 +11898,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
             if self.command != "GET":
                 content_type = self.headers.get_content_type()
                 length = int(self.headers.get("Content-Length", "0"))
-                if content_type != "application/json" or not 0 < length <= 34 * 1024 * 1024:
+                if content_type != "application/json" or not 0 < length <= 36 * 1024 * 1024:
                     raise ValueError("Invalid VRL request body.")
                 data = self.rfile.read(length)
             status, mime, payload = vrl_bridge.request(target, self.command, data, content_type)

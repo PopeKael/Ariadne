@@ -16,9 +16,10 @@ const source = fs.readFileSync(__dirname + '/create.js', 'utf8');
 const createHtml = fs.readFileSync(__dirname + '/create.html', 'utf8');
 const panelCount = (createHtml.match(/<article class="production-card\b/g) || []).length;
 assert.equal(panelCount, 4, 'Create must present all four media panels');
-for (const title of ['Music Engine', 'Image', 'Video', 'Speech Studio']) {
+for (const title of ['Music Studio', 'Image Studio', 'Video Studio', 'Speech Studio']) {
   assert.ok(createHtml.includes(`<h3>${title}</h3>`), `Create is missing its ${title} panel`);
 }
+assert.ok(createHtml.indexOf('vrl-banner') < createHtml.indexOf('production-grid'));
 assert.match(createHtml, /id="speech-open"[^>]*href="\/speech"/);
 const context = {
   document: { querySelector: element, createElement: () => ({}) },

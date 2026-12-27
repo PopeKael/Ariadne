@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import uuid
 
 BASE = os.environ.get("ARIADNE_VRL_URL", "http://127.0.0.1:18791").rstrip("/")
-MAX_RESPONSE = 34 * 1024 * 1024
+MAX_RESPONSE = 36 * 1024 * 1024
 _lock = threading.Lock()
 _child = None
 
@@ -114,7 +114,7 @@ def proxy_path(path):
         raise ValueError("Invalid VRL path.")
     target = "/" + parsed.path.removeprefix("/vrl/")
     ident = r"[0-9a-f-]{36}"
-    if not re.fullmatch(rf"/(?:app\.js|style\.css|api/v1/(?:info|assets(?:/{ident}(?:/(?:content|thumbnail|history))?)?|references(?:/{ident}(?:/history)?)?))?", target):
+    if not re.fullmatch(rf"/(?:app\.js|style\.css|api/v1/(?:info|inspect|assets(?:/{ident}(?:/(?:content|thumbnail|history))?)?|references(?:/{ident}(?:/history)?)?))?", target):
         raise ValueError("Unknown VRL route.")
     return target + ("?" + parsed.query if parsed.query else "")
 
