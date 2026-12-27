@@ -1,0 +1,34 @@
+"""Ariadne-only adapter. The host owns admission and release of GPU residency."""
+import base64
+import io
+import json
+import os
+from urllib.request import Request, urlopen
+
+from PIL import Image, ImageOps
+
+PROMPT = '''Describe this image factually. Return JSON with description, short_name,
+category (people, places, documents, food, nature, technology, screenshots, vehicles, receipts, other),
+subcategory (short factual label), confidence (0 to 1), tags (array of factual objects and scene terms),
+alternatives (array of category and confidence objects).
+Use low confidence for ambiguous images. Never identify a person by name.'''
+
+
+def classify(path):
+    from ollama_runtime import DEFAULT_ENDPOINT, inference_lease
+    model = os.environ.get('ARIADNE_IRL_MODEL', 'qwen2.5vl:7b')
+    with Image.open(path) as im:
+        im = ImageOps.exif_transpose(im); im.thumbnail((768, 768))
+        buf = io.BytesIO(); im.convert('RGB').save(buf, 'JPEG', quality=85)
+    payload = {'model': model, 'prompt': PROMPT, 'images': [base64.b64encode(buf.getvalue()).decode('ascii')],
+               'stream': False, 'format': 'json', 'options': {'temperature': 0, 'num_ctx': 4096}}
+    # A denied lease pauses the job. No model request is sent without admission.
+    with inference_lease(model, DEFAULT_ENDPOINT, context_length=4096, allow_calibration=False):
+        req = Request(DEFAULT_ENDPOINT + '/api/generate', data=json.dumps(payload).encode(),
+                      headers={'Content-Type': 'application/json'})
+        with urlopen(req, timeout=120) as response:
+            result = json.loads(json.load(response)['response'])
+    if not isinstance(result, dict) or not isinstance(result.get('tags', []), list):
+        raise ValueError('Invalid vision response.')
+    result['confidence'] = max(0, min(1, float(result.get('confidence', 0))))
+    return result, model

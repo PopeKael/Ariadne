@@ -88,3 +88,11 @@
 @media(max-width:650px){.create-page .workspace-shell{width:calc(100% - 28px)}.create-page .production-grid{grid-template-columns:1fr}
   .create-page .vrl-banner{flex-wrap:wrap;gap:8px;padding:12px}.create-page .vrl-banner .ws-button{margin-left:0}
   .create-page .lane-note{display:none}}
+
+.create-page .library-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.create-page .library-pair .vrl-banner{min-height:100px;gap:10px;padding:14px;min-width:0}
+.create-page .library-pair .vrl-banner-mark{width:36px;flex-shrink:0;font-size:28px}
+.create-page .library-pair h2{font-size:clamp(17px,1.5vw,23px)}
+.create-page .irl-banner{border-color:#8667a8;background:linear-gradient(115deg,#29243d,#101d2b)}
+@media(max-width:950px){.create-page .library-pair{grid-template-columns:1fr}}
+@media(max-width:650px){.create-page .library-pair .vrl-banner{flex-wrap:wrap}}

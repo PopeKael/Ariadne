@@ -1,0 +1,132 @@
+"""HTTP adapter shared by the Ariadne control plane and isolated test server."""
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import threading
+from urllib.parse import parse_qs, urlsplit
+
+from .catalogue import Catalogue
+from .jobs import Jobs
+
+WEB = Path(__file__).with_name('web')
+_instance = None
+_lock = threading.Lock()
+_host = False
+ID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+
+
+def enable_host():
+    global _host
+    _host = True
+
+
+def configure(data, roots, classifier=None, allow_writes=False, allow_cleanup=False):
+    """Set an isolated instance before serving. Existing workers are stopped."""
+    global _instance
+    with _lock:
+        if _instance:
+            _instance[1].close()
+        catalogue = Catalogue(data, roots)
+        _instance = catalogue, Jobs(catalogue, classifier, allow_writes, allow_cleanup)
+    return _instance
+
+
+def instance():
+    global _instance
+    with _lock:
+        if _instance is None:
+            config_path = os.environ.get('ARIADNE_IRL_CONFIG')
+            default_data = Path('D:/AriadneData/irl') if os.name == 'nt' and Path('D:/').exists() else Path.home() / 'AriadneData' / 'irl'
+            if not config_path:
+                candidate = Path(os.environ.get('ARIADNE_IRL_DATA') or default_data) / 'config.json'
+                config_path = str(candidate) if candidate.is_file() else None
+            config = json.loads(Path(config_path).read_text(encoding='utf-8')) if config_path else {}
+            data = config.get('data') or os.environ.get('ARIADNE_IRL_DATA') or str(default_data)
+            roots = config.get('roots', {})
+            classifier = None
+            if _host:
+                from .ariadne_ai import classify
+                classifier = classify
+            cat = Catalogue(data, roots)
+            _instance = cat, Jobs(cat, classifier, config.get('allow_archive_writes') is True,
+                                  config.get('allow_inbox_cleanup') is True)
+        return _instance
+
+
+def handles(path):
+    return path in ('/image-reference-library', '/irl-ui.js', '/irl-ui.css', '/visual-reference-library/discover') or path.startswith('/irl/api/v1/')
+
+
+def dispatch(method, url, body=None, importer=None):
+    parsed = urlsplit(url); path = parsed.path; query = parse_qs(parsed.query)
+    get = lambda key, default='': query.get(key, [default])[0]
+    if method == 'GET' and path in ('/image-reference-library', '/visual-reference-library/discover'):
+        return 200, 'text/html; charset=utf-8', (WEB / 'index.html').read_bytes()
+    if method == 'GET' and path in ('/irl-ui.js', '/irl-ui.css'):
+        name = 'app.js' if path.endswith('.js') else 'style.css'
+        return 200, ('text/javascript' if name.endswith('.js') else 'text/css') + '; charset=utf-8', (WEB / name).read_bytes()
+    cat, jobs = instance()
+    body = body or {}
+    result = None
+    if method == 'GET' and path == '/irl/api/v1/info':
+        result = {'roots': list(cat.roots), 'classification': jobs.classifier is not None, 'filing': jobs.allow_writes,
+                  'cleanup': jobs.allow_cleanup}
+    elif method == 'GET' and path == '/irl/api/v1/assets':
+        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')))
+    elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})(?:/(thumbnail|content))?', path)):
+        ident, part = m.groups()
+        if part == 'thumbnail': return 200, 'image/jpeg', cat.thumbnail(ident)
+        if part == 'content':
+            p = cat.content(ident)
+            return 200, mimetypes.guess_type(p.name)[0] or 'application/octet-stream', p.read_bytes()
+        result = cat.get(ident)
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/review', path)):
+        result = cat.review(m[1], body)
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/undo-review', path)):
+        result = cat.undo_review(m[1])
+    elif method == 'GET' and path == '/irl/api/v1/jobs':
+        result = jobs.list()
+    elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/jobs/({ID})', path)):
+        result = jobs.detail(m[1])
+    elif method == 'POST' and path == '/irl/api/v1/jobs':
+        result = {'id': jobs.submit(body.get('kind'), body.get('root', ''), body.get('ids'), body.get('mode', 'assisted'), body.get('rules'))}
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/jobs/({ID})/(pause|resume|cancel|retry)', path)):
+        jobs.action(m[1], m[2]); result = {'ok': True}
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/import', path)):
+        if importer is None: raise ValueError('VRL integration is unavailable.')
+        p = cat.content(m[1]); item = cat.get(m[1])
+        if p.stat().st_size > 24 * 1024 * 1024: raise ValueError('VRL accepts images up to 24 MiB.')
+        result = importer(item, p.read_bytes(), body)
+    else:
+        return 404, 'application/json', {'error': 'Route not found.'}
+    return 200, 'application/json; charset=utf-8', result
+
+
+def handle(handler, importer=None):
+    if not handles(urlsplit(handler.path).path): return False
+    try:
+        method = handler.command
+        body = None
+        if handler.headers.get('Sec-Fetch-Site') == 'cross-site':
+            handler.send_json({'error': 'Cross-site request denied.'}, 403); return True
+        if method != 'GET':
+            # Ariadne supplies its trusted-origin check for all writes.
+            if not handler._camera_request_origin_is_trusted(require_origin=True):
+                handler.send_json({'error': 'Untrusted request.'}, 403); return True
+            if handler.headers.get_content_type() != 'application/json': raise ValueError('JSON required.')
+            length = int(handler.headers.get('Content-Length', '0'))
+            if not 0 < length <= 1024 * 1024: raise ValueError('Invalid request size.')
+            body = json.loads(handler.rfile.read(length))
+            if not isinstance(body, dict): raise ValueError('JSON object required.')
+        status, mime, data = dispatch(method, handler.path, body, importer)
+        if isinstance(data, bytes): handler.send_bytes(data, mime, status)
+        else: handler.send_json(data, status)
+    except (ValueError, TypeError) as exc:
+        handler.send_json({'error': str(exc)}, 400)
+    except KeyError as exc:
+        handler.send_json({'error': str(exc)}, 404)
+    except OSError:
+        handler.send_json({'error': 'Source or catalogue storage unavailable.'}, 503)
+    return True

@@ -12130,9 +12130,12 @@ class AriadneHandler(BaseHTTPRequestHandler):
         # Browser entry points must retain the canonical secure origin. The
         # owned TLS gateway marks its loopback requests to avoid a redirect loop.
         if (not LOCAL_HTTP_ONLY
-                and path in {"/news-service", "/", "/home", "/chat", "/configuration", "/setup", "/plugins", "/rabbit-hole", "/watchlist", "/create", "/image", "/visual-reference-library", "/system", "/system-details", "/details", "/knowledge-vault", "/music", "/sequence", "/configuration/avatar", "/workshop", "/model-lab", "/index.html", "/about"}
+                and path in {"/news-service", "/", "/home", "/chat", "/configuration", "/setup", "/plugins", "/rabbit-hole", "/watchlist", "/create", "/image", "/visual-reference-library", "/image-reference-library", "/visual-reference-library/discover", "/system", "/system-details", "/details", "/knowledge-vault", "/music", "/sequence", "/configuration/avatar", "/workshop", "/model-lab", "/index.html", "/about"}
                 and self.headers.get("X-Forwarded-Proto") != "https"):
             self.send_redirect(PUBLIC_ORIGIN + self.path)
+            return
+        import irl_bridge
+        if irl_bridge.handle(self):
             return
         if self.workspace_request():
             return
@@ -12842,6 +12845,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "state": "stopping", "message": "Ariadne is shutting down; new work is not being accepted."}, 503)
             return
         if self.workspace_request():
+            return
+        import irl_bridge
+        if irl_bridge.handle(self):
             return
         from news_sync_api import handle_post
         if handle_post(self, path, ROOT / "runtime" / "news-service.sqlite3"):

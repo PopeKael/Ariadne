@@ -1,0 +1,271 @@
+"""Durable, single-worker queue. Jobs pause on restart and on inference denial."""
+import json
+import os
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from PIL import Image
+
+from .catalogue import dump, stamp
+from .filing import file_asset, cleanup_inbox
+
+
+class WorkerLock:
+    """A process-scoped lock prevents two hosts from recovering the same queue."""
+    def __init__(self, path):
+        self.file = path.open('a+b')
+        if self.file.seek(0, 2) == 0:
+            self.file.write(b'0'); self.file.flush()
+        self.file.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.file.close()
+            raise
+
+    def close(self):
+        self.file.close()
+
+
+class Jobs:
+    def __init__(self, catalogue, classifier=None, allow_writes=False, allow_cleanup=False, maintenance=False):
+        self.catalogue = catalogue
+        self.classifier = classifier
+        self.allow_writes = allow_writes
+        self.allow_cleanup = allow_cleanup and allow_writes
+        self.maintenance = maintenance
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, name='irl-worker', daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set(); self.wake.set(); self.thread.join(timeout=5)
+
+    def submit(self, kind, root='', ids=None, mode='assisted', rules=None):
+        if kind not in ('inventory', 'scan', 'classify', 'file', 'cleanup'):
+            raise ValueError('Unknown job kind.')
+        if kind in ('scan', 'inventory') and root not in self.catalogue.roots:
+            raise ValueError('Unknown root.')
+        if kind not in ('scan', 'inventory') and (not isinstance(ids, list) or not ids or len(ids) > 10000):
+            raise ValueError('Select between 1 and 10000 assets.')
+        if kind == 'classify' and self.classifier is None:
+            raise ValueError('Local inference is unavailable.')
+        if kind == 'file' and not self.allow_writes:
+            raise ValueError('Archive writes are disabled.')
+        if kind == 'cleanup' and not self.allow_cleanup:
+            raise ValueError('Inbox cleanup is disabled.')
+        if mode not in ('assisted', 'autonomous'):
+            raise ValueError('Invalid processing mode.')
+        if mode == 'autonomous':
+            if kind != 'classify' or not isinstance(rules, dict) or rules.get('enabled') is not True:
+                raise ValueError('Autonomous classification requires explicit rules.')
+            if rules.get('version') != 1 or not isinstance(rules.get('categories'), list) or not rules['categories']:
+                raise ValueError('Versioned allowed categories are required.')
+            threshold = float(rules.get('threshold', 1))
+            if not 0.9 <= threshold <= 1:
+                raise ValueError('Autonomous threshold must be between 0.9 and 1.')
+        ident = str(uuid.uuid4())
+        request = {'root': root, 'ids': ids or [], 'mode': mode, 'rules': rules or {}}
+        with self.catalogue.connect() as db:
+            db.execute('INSERT INTO jobs(id,kind,state,request,created,updated) VALUES(?,?,?,?,?,?)',
+                       (ident, kind, 'queued', dump(request), stamp(), stamp()))
+            if kind not in ('scan', 'inventory'):
+                db.executemany('INSERT OR IGNORE INTO job_items(job_id,item) VALUES(?,?)', ((ident, str(i)) for i in ids))
+        self.wake.set()
+        return ident
+
+    def list(self):
+        with self.catalogue.connect() as db:
+            rows = db.execute('''SELECT j.id,j.kind,j.state,j.created,j.updated,j.error,
+             count(i.item) total, sum(CASE WHEN i.state='done' THEN 1 ELSE 0 END) done,
+             sum(CASE WHEN i.state='error' THEN 1 ELSE 0 END) failed
+             FROM jobs j LEFT JOIN job_items i ON i.job_id=j.id GROUP BY j.id ORDER BY j.created DESC LIMIT 100''')
+            return [dict(r) for r in rows]
+
+    def action(self, ident, action):
+        if action == 'retry':
+            with self.catalogue.connect() as db:
+                old = db.execute('SELECT state FROM jobs WHERE id=?', (ident,)).fetchone()
+                if not old or old[0] != 'completed': raise ValueError('Only completed jobs can retry errors.')
+                count = db.execute("UPDATE job_items SET state='pending',error='' WHERE job_id=? AND state='error'", (ident,)).rowcount
+                if not count: raise ValueError('No failed items to retry.')
+                db.execute("UPDATE jobs SET state='queued',error='',updated=? WHERE id=?", (stamp(), ident))
+            self.wake.set(); return
+        state = {'pause': 'paused', 'resume': 'queued', 'cancel': 'cancelled'}.get(action)
+        if not state:
+            raise ValueError('Unknown job action.')
+        with self.catalogue.connect() as db:
+            old = db.execute('SELECT state FROM jobs WHERE id=?', (ident,)).fetchone()
+            if not old or old[0] not in ('queued', 'running', 'paused'):
+                raise ValueError('Job cannot be changed in its current state.')
+            if action == 'resume' and old[0] != 'paused':
+                raise ValueError('Only paused jobs can be resumed.')
+            db.execute('UPDATE jobs SET state=?,error=\'\',updated=? WHERE id=?', (state, stamp(), ident))
+        self.wake.set()
+
+    def detail(self, ident):
+        with self.catalogue.connect() as db:
+            job = db.execute('SELECT id,kind,state,error,created,updated FROM jobs WHERE id=?', (ident,)).fetchone()
+            if not job: raise KeyError('Job not found.')
+            errors = [dict(r) for r in db.execute("SELECT item,error FROM job_items WHERE job_id=? AND state='error' ORDER BY item LIMIT 100", (ident,))]
+            return {'job':dict(job), 'errors':errors}
+
+    def run(self):
+        owner = None
+        try:
+            while not self.stop.is_set() and owner is None:
+                try:
+                    owner = WorkerLock(self.catalogue.data / 'worker.lock')
+                except OSError:
+                    self.stop.wait(1)
+            if owner is None: return
+            with self.catalogue.connect() as db:
+                db.execute("UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.' WHERE state='running'")
+                db.execute("UPDATE job_items SET state='pending' WHERE state='running'")
+            self._run_owned()
+        finally:
+            if owner: owner.close()
+
+    def _run_owned(self):
+        while not self.stop.is_set():
+            self.wake.wait(1); self.wake.clear()
+            if self.stop.is_set(): break
+            with self.catalogue.connect() as db:
+                restriction = " AND kind IN ('scan','inventory')" if self.maintenance else ''
+                job = db.execute("SELECT * FROM jobs WHERE state='queued'" + restriction +
+                    " ORDER BY CASE kind WHEN 'scan' THEN 2 WHEN 'inventory' THEN 1 ELSE 0 END,created LIMIT 1").fetchone()
+                if job:
+                    db.execute("UPDATE jobs SET state='running',updated=? WHERE id=?", (stamp(), job['id']))
+            if not job: continue
+            try:
+                self.process(dict(job))
+            except Exception as exc:
+                with self.catalogue.connect() as db:
+                    db.execute("UPDATE jobs SET state='paused',error=?,updated=? WHERE id=? AND state='running'",
+                               (str(exc)[:1000], stamp(), job['id']))
+                    db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND state='running'", (job['id'],))
+            self.wake.set()
+
+    def active(self, ident):
+        with self.catalogue.connect() as db:
+            row = db.execute('SELECT state FROM jobs WHERE id=?', (ident,)).fetchone()
+            return not self.stop.is_set() and row and row[0] == 'running'
+
+    def process(self, job):
+        ident, kind, request = job['id'], job['kind'], json.loads(job['request'])
+        if kind == 'inventory':
+            batch = []
+            def commit(entries):
+                with self.catalogue.connect() as db:
+                    self.catalogue.inventory_batch(db, request['root'], entries)
+                    db.executemany("INSERT OR REPLACE INTO job_items(job_id,item,state) VALUES(?,?,'done')",
+                                   ((ident, relative) for relative, _ in entries))
+            for entry in self.catalogue.discover_entries(request['root']):
+                batch.append(entry)
+                if len(batch) >= 500:
+                    if not self.active(ident): return
+                    commit(batch); batch.clear()
+            if batch and self.active(ident): commit(batch)
+            with self.catalogue.connect() as db:
+                db.execute("UPDATE jobs SET state='completed',updated=? WHERE id=? AND state='running'", (stamp(), ident))
+            return
+        if kind == 'scan' and not request.get('discovered'):
+            batch = []
+            for relative in self.catalogue.discover(request['root']):
+                batch.append((ident, relative))
+                if len(batch) >= 500:
+                    if not self.active(ident): return
+                    with self.catalogue.connect() as db:
+                        db.executemany('INSERT OR IGNORE INTO job_items(job_id,item) VALUES(?,?)', batch)
+                    batch.clear()
+            if batch:
+                with self.catalogue.connect() as db:
+                    db.executemany('INSERT OR IGNORE INTO job_items(job_id,item) VALUES(?,?)', batch)
+            request['discovered'] = True
+            with self.catalogue.connect() as db:
+                db.execute('UPDATE jobs SET request=? WHERE id=?', (dump(request), ident))
+        if kind == 'scan':
+            self.process_scan(ident, request['root'])
+            return
+        while self.active(ident):
+            with self.catalogue.connect() as db:
+                row = db.execute("SELECT item FROM job_items WHERE job_id=? AND state='pending' ORDER BY item LIMIT 1", (ident,)).fetchone()
+                if row:
+                    db.execute("UPDATE job_items SET state='running' WHERE job_id=? AND item=?", (ident, row[0]))
+            if not row: break
+            item = row[0]
+            try:
+                if kind == 'scan':
+                    self.catalogue.index(request['root'], item)
+                elif kind == 'file':
+                    file_asset(self.catalogue, item, self.allow_writes)
+                elif kind == 'cleanup':
+                    cleanup_inbox(self.catalogue, item, self.allow_cleanup)
+                else:
+                    result, model = self.classifier(self.catalogue.content(item))
+                    if not isinstance(result, dict): raise ValueError('Invalid classifier response.')
+                    with self.catalogue.connect() as db:
+                        db.execute('INSERT OR REPLACE INTO suggestions VALUES(?,?,?,?)', (item, dump(result), model, stamp()))
+                        db.execute("UPDATE assets SET status='needs_review' WHERE id=? AND status='indexed'", (item,))
+                        self.catalogue.event(db, 'suggested', item, {'model': model, 'job': ident})
+                    if (request['mode'] == 'autonomous'
+                            and result.get('category') in request['rules']['categories']
+                            and float(result.get('confidence', 0)) >= float(request['rules']['threshold'])):
+                        category = result.get('category', '')
+                        if result.get('subcategory'): category += '/' + str(result['subcategory'])[:80].replace('/', '-')
+                        self.catalogue.review(item, {'category': category, 'description': result.get('description', ''),
+                                                     'tags': result.get('tags', []), 'status': 'reviewed'})
+                state, error = 'done', ''
+            except (ValueError, OSError, KeyError) as exc:
+                if kind == 'classify':
+                    with self.catalogue.connect() as db:
+                        db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND item=?", (ident, item))
+                    raise RuntimeError('Inference paused: ' + str(exc)) from exc
+                state, error = 'error', str(exc)[:1000]
+            except Exception:
+                with self.catalogue.connect() as db:
+                    db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND item=?", (ident, item))
+                raise
+            with self.catalogue.connect() as db:
+                db.execute('UPDATE job_items SET state=?,error=? WHERE job_id=? AND item=?', (state, error, ident, item))
+        with self.catalogue.connect() as db:
+            db.execute("UPDATE jobs SET state='completed',updated=? WHERE id=? AND state='running'", (stamp(), ident))
+
+    def process_scan(self, ident, root):
+        # Bounded parallel reads hide SMB latency without using GPU resources.
+        workers = max(1, min(8, int(os.environ.get('ARIADNE_IRL_SCAN_WORKERS', '4'))))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while self.active(ident):
+                with self.catalogue.connect() as db:
+                    if db.execute("SELECT 1 FROM jobs WHERE state='queued' AND kind<>'scan' LIMIT 1").fetchone():
+                        db.execute("UPDATE jobs SET state='queued',updated=? WHERE id=? AND state='running'", (stamp(), ident))
+                        if self.maintenance: self.stop.set()
+                        return
+                    rows = db.execute("SELECT item FROM job_items WHERE job_id=? AND state='pending' ORDER BY item LIMIT ?", (ident,workers * 4)).fetchall()
+                    db.executemany("UPDATE job_items SET state='running' WHERE job_id=? AND item=?", ((ident,r[0]) for r in rows))
+                    keys = [r[0].replace('\\', '/').casefold() for r in rows]
+                    old = {}
+                    if keys:
+                        sql = 'SELECT * FROM assets WHERE root=? AND path_key IN (' + ','.join('?' for _ in keys) + ')'
+                        old = {r['path_key']:r for r in db.execute(sql, [root, *keys])}
+                if not rows: break
+                futures = {pool.submit(self.catalogue.prepare_index, root, r[0], old.get(k)):r[0] for r,k in zip(rows,keys)}
+                results, prepared = [], []
+                for future in as_completed(futures):
+                    item = futures[future]
+                    try:
+                        prepared.append(future.result()); results.append(('done', '', ident, item))
+                    except (OSError, ValueError, KeyError, Image.DecompressionBombError) as exc:
+                        results.append(('error', str(exc)[:1000], ident, item))
+                with self.catalogue.connect() as db:
+                    for item in prepared: self.catalogue.store_index(db, item)
+                    db.executemany('UPDATE job_items SET state=?,error=? WHERE job_id=? AND item=?', results)
+        with self.catalogue.connect() as db:
+            db.execute("UPDATE jobs SET state='completed',updated=? WHERE id=? AND state='running'", (stamp(), ident))
