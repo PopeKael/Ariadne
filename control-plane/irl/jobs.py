@@ -379,6 +379,7 @@ class Jobs:
                     if not isinstance(result, dict): raise ValueError('Invalid classifier response.')
                     with self.catalogue.connect() as db:
                         db.execute('INSERT OR REPLACE INTO suggestions VALUES(?,?,?,?)', (item, dump(result), model, stamp()))
+                        self.catalogue.store_enrichment(db,item,result,model,existing)
                         db.execute("UPDATE assets SET status=? WHERE id=? AND status='indexed'",
                                    ('analysed' if request['mode']=='analysis_only' else 'needs_review', item))
                         self.catalogue.event(db, 'suggested', item, {'model': model, 'job': ident})

@@ -68,6 +68,15 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <details class="timing-details"><summary>Page load timings</summary><pre id="timing-report">Waiting for the gallery…</pre></details>
 </div></details></div>
 <nav id="nav" aria-label="Library views"></nav><div id="notice" role="status" aria-live="polite"></div>
+<section id="batch-results" class="panel" hidden><h2>Completed analysis batches</h2>
+<label>Analysis group<select id="batch-select"></select></label>
+<p id="batch-status" role="status" aria-live="polite"></p>
+<div id="batch-actions" hidden><div class="actions">
+<button id="batch-file" class="primary" type="button" disabled>Approve and file batch</button>
+<button id="batch-review" type="button">Review individually</button>
+<button id="batch-defer" type="button">Defer selected images</button></div>
+<label><input id="batch-ack" type="checkbox"> I have reviewed the displayed classification concerns for all images included in this filing.</label>
+</div><div id="batch-cards"></div></section>
 <section id="browser"><p id="inbox-total" role="status" hidden></p>
  <div class="toolbar"><input id="search" placeholder="Search titles, descriptions and tags" aria-label="Search library">
  <select id="category" aria-label="Category"><option value="">All categories</option></select>

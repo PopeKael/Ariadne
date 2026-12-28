@@ -62,9 +62,9 @@ def remove_verified(path, expected):
             raise ctypes.WinError(ctypes.get_last_error())
 
 
-def plan_asset(catalogue, ident, preview=False):
+def plan_asset(catalogue, ident, preview=False, item_override=None):
     started = time.perf_counter()
-    item = catalogue.get(ident)
+    item = item_override if item_override is not None else catalogue.get(ident)
     if item['root'] != 'inbox': raise ValueError('Only inbox assets may be filed.')
     if preview and item['status'] in ('needs_review','analysed') and item.get('suggestion'):
         from .filing_policy import inferred_type

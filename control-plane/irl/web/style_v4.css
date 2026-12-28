@@ -77,6 +77,15 @@ button.primary:hover,button.primary:focus-visible{background:#8ce0dc;color:#0820
 .extra-filters[open]>div{position:absolute;z-index:3;right:0;top:100%;display:flex;gap:6px;
  background:#10232e;border:1px solid #33515d;border-radius:8px;padding:8px;box-shadow:0 8px 20px #0008}
 .card{position:relative}
+.batch-group{margin:16px 0}
+.batch-card{display:grid;grid-template-columns:120px minmax(0,1fr);gap:14px;padding:12px;margin:8px 0;
+ border:1px solid #33515d;border-radius:8px;background:#10232e;overflow-wrap:anywhere}
+.batch-card img{width:120px;height:120px;object-fit:contain;background:#0a1922;border-radius:6px}
+.batch-card h4,.batch-card p{margin:3px 0 7px}
+.batch-card .button,.batch-card button{margin:4px 6px}
+.batch-warning{border-left:3px solid #d2a358;padding:5px 10px;color:#efd4a4}
+#batch-ack{width:auto}
+@media(max-width:600px){.batch-card{grid-template-columns:72px minmax(0,1fr)}.batch-card img{width:72px;height:72px}}
 .card .actions input[type=checkbox]{position:absolute;top:17px;left:17px;z-index:1;width:24px;height:24px;
  margin:0;padding:0;cursor:pointer;accent-color:#69ceca;box-shadow:0 1px 5px #000b}
 @media(max-width:720px){

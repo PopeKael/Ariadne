@@ -127,7 +127,37 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'POST' and path == '/irl/api/v1/taxonomy':
         result = cat.taxonomy(body.get('subject'), body.get('enabled'))
     elif method == 'POST' and path == '/irl/api/v1/approve':
+        from .batches import describe
+        ids = body.get('ids')
+        if not isinstance(ids,list) or not 1 <= len(ids) <= 100: raise ValueError('Select 1–100 images.')
+        if any((r['blocking'] or r['concerns']) for r in (describe(cat,i) for i in ids)):
+            raise ValueError('Review classification concerns in Batch results or individual review first.')
         result = cat.approve_suggestions(body.get('ids'))
+    elif method == 'GET' and path == '/irl/api/v1/batches':
+        from .batches import list_batches
+        result = list_batches(cat)
+    elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})', path)):
+        from .batches import results
+        result = results(cat,m[1])
+    elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/plan/({ID})', path)):
+        from .batches import members, describe
+        _, ids, deferred = members(cat,m[1])
+        if m[2] not in ids or m[2] in deferred: raise ValueError('Image is outside the active batch.')
+        entry = describe(cat,m[2])
+        if entry['blocking']: raise ValueError('; '.join(entry['blocking']))
+        item = dict(cat.get(m[2]), **entry['fields'])
+        result = dict(plan_asset(cat,m[2],item_override=item), token=entry['token'])
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/defer', path)):
+        from .batches import defer
+        result = defer(cat,m[1],body.get('ids'),body.get('deferred'))
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/approve-and-file', path)):
+        from .batches import approve
+        if not jobs.allow_writes: raise ValueError('Archive writes are disabled.')
+        ids = approve(cat,m[1],body.get('entries'))
+        try:
+            result = {'approved':ids,'job':jobs.submit('file',ids=ids)}
+        except (ValueError, OSError) as exc:
+            result = {'approved':ids,'job':None,'error':'Approved, but filing could not be queued: '+str(exc)}
     elif method == 'GET' and path == '/irl/api/v1/summary':
         result = cat.workflow()
     elif method == 'GET' and path == '/irl/api/v1/exceptions':

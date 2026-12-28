@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS job_items(job_id TEXT REFERENCES jobs(id), item TEXT 
 CREATE INDEX IF NOT EXISTS job_items_state ON job_items(job_id,state,item);
 CREATE INDEX IF NOT EXISTS job_items_item ON job_items(item,job_id);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state,created);
+CREATE TABLE IF NOT EXISTS batch_deferrals(job_id TEXT NOT NULL REFERENCES jobs(id),
+ asset_id TEXT NOT NULL REFERENCES assets(id), created TEXT NOT NULL, PRIMARY KEY(job_id,asset_id));
 CREATE TABLE IF NOT EXISTS asset_details(
  asset_id TEXT PRIMARY KEY REFERENCES assets(id), asset_type TEXT NOT NULL DEFAULT 'image',
  origin TEXT NOT NULL DEFAULT 'unknown', details TEXT NOT NULL DEFAULT '{}');
@@ -430,10 +432,21 @@ class Catalogue:
             else:
                 result['filing_operations'] = []
             result['duplicates'] = [r[0] for r in db.execute('SELECT id FROM assets WHERE sha256=? AND id<>?', (row['sha256'], ident))] if row['sha256'] else []
+            if result['suggestion'] and result['status'] in ('needs_review','analysed'):
+                from .batches import candidate
+                result['proposed_fields'] = candidate(result,result['suggestion'])
             return result
 
+    def store_enrichment(self, db, ident, result, model, item):
+        from .semantic import proposal
+        payload = proposal(result, item)
+        eid = str(uuid.uuid4())
+        db.execute('INSERT INTO enrichments VALUES(?,?,?,?,?)', (eid,ident,dump(payload),model,stamp()))
+        self.event(db,'enrichment_suggested',ident,{'enrichment':eid,'model':model})
+        return eid
+
     def save_enrichment(self, ident, result, model, baseline):
-        from .semantic import proposal, snapshot
+        from .semantic import snapshot
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM assets WHERE id=?', (ident,)).fetchone()
@@ -441,10 +454,7 @@ class Catalogue:
             d = db.execute('SELECT details FROM asset_details WHERE asset_id=?', (ident,)).fetchone()
             item = self.unpack(row); item['details'] = json.loads(d[0]) if d else {}
             if snapshot(item) != baseline: raise ValueError('Catalogue changed during analysis. Generate again.')
-            payload = proposal(result, item)
-            eid = str(uuid.uuid4())
-            db.execute('INSERT INTO enrichments VALUES(?,?,?,?,?)', (eid,ident,dump(payload),model,stamp()))
-            self.event(db,'enrichment_suggested',ident,{'enrichment':eid,'model':model})
+            eid = self.store_enrichment(db,ident,result,model,item)
         return eid
 
     def accept_enrichment(self, ident, eid, fields):
