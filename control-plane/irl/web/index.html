@@ -5,13 +5,18 @@
 <nav id="nav" aria-label="Library views"></nav><div id="notice" role="status" aria-live="polite"></div>
 <section id="operation-panel" class="panel" aria-label="Library operations" hidden>
 <h2>Library activity</h2><div id="operation-list" role="status" aria-live="polite"></div></section>
+<section id="summary-panel" class="panel" hidden><h2>Inbox workflow</h2><div id="summary-actions" class="actions"></div>
+<div id="exception-list"></div></section>
 <section id="browser" hidden><p id="inbox-total" role="status" hidden></p>
  <div class="toolbar"><input id="search" placeholder="Search titles, descriptions and tags" aria-label="Search library">
  <select id="category" aria-label="Category"><option value="">All categories</option></select>
- <select id="status" aria-label="Status"><option value="">All statuses</option><option value="unverified">Awaiting verification</option><option value="indexed">Indexed</option><option value="needs_review">Needs review</option><option value="reviewed">Reviewed</option></select>
+ <select id="type-filter" aria-label="Asset type"><option value="">All asset types</option></select>
+ <select id="origin-filter" aria-label="Origin"><option value="">All origins</option></select>
+ <select id="status" aria-label="Status"><option value="">All statuses</option><option value="awaiting_analysis">Awaiting analysis</option><option value="unverified">Awaiting verification</option><option value="indexed">Indexed</option><option value="needs_review">Needs review</option><option value="reviewed">Reviewed</option><option value="source_removed">Filed</option></select>
  <select id="sort" aria-label="Sort images"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="recently_added">Recently added</option><option value="alphabetical">Alphabetical</option><option value="relevance">Search relevance</option></select>
  <button id="find">Search</button></div>
  <div class="actions"><button id="scan">Scan this source</button><button id="select-all">Select results</button><button id="clear">Clear selection</button><button id="classify">Analyse selected</button><button id="file">File reviewed selection</button><button id="cleanup" hidden>Clean up filed inbox copies</button><span id="selected"></span></div>
+ <div class="actions"><button id="approve-selected">Approve selected suggestions</button><button id="plan-selected">Preview filing destinations</button><button id="import-selected">Add selected to VRL</button></div><div id="plan-results" role="status"></div>
  <details id="rules" hidden><summary>Autonomous classification rules</summary><label>Minimum confidence (0.9–1)<input id="threshold" type="number" min="0.9" max="1" step="0.01" value="0.95"></label><label>Accepted category<select id="allowed-category"></select></label><button id="auto">Run selected with these rules</button></details>
  <p id="browse-state" role="status" aria-live="polite"></p><div id="gallery" class="gallery"></div><div class="pager"><button id="prev">Previous</button><span id="count"></span><button id="next">Next</button></div>
 </section>
@@ -19,9 +24,20 @@
 <form id="review-form" class="panel"><span class="kicker">REVIEW</span><h2>Classification</h2><p id="suggestion"></p>
 <label>Title<input id="title" required></label><label>Category<select id="review-category"></select></label><label>Subcategory<input id="subcategory" placeholder="Optional"></label>
 <label>Description<textarea id="description" rows="4"></textarea></label><label>Tags, separated by commas<input id="tags"></label>
-<button class="primary" type="submit">Save reviewed metadata</button><button id="undo-review" type="button">Undo last review</button><a class="button" id="review-back" href="?view=review">Back to queue</a></form></div></section>
+<label>Asset type<select id="review-type"></select></label><label>Origin<select id="review-origin"></select></label>
+<label>Origin evidence<select id="origin-basis"><option value="unknown">Unknown</option><option value="inferred">Inferred</option><option value="confirmed">Confirmed</option></select></label>
+<label>Secondary categories<input id="secondary"></label><label>Collections<input id="collections"></label><label>People and entities<input id="entities"></label>
+<button class="primary" type="submit">Save reviewed metadata</button><button id="save-next" type="button">Save and next</button><button id="inspect-metadata" type="button">Inspect source metadata</button><button id="review-import" type="button">Add to VRL</button><button id="undo-review" type="button">Undo last review</button><a class="button" id="review-back" href="?view=review">Back to queue</a></form></div></section>
 <section id="jobs" hidden><div class="panel"><h2>Bulk processing</h2><p>Jobs run in the background and pause on resource denial or restart.</p>
 <div class="actions"><button id="scan-archive">Inventory archive</button><button id="scan-inbox">Inventory inbox</button><button id="verify-archive">Verify archive contents</button><button id="refresh">Refresh jobs</button></div></div><div id="job-list"></div></section>
+<section id="bulk-controls" class="panel" hidden><h2>Queue analysis</h2>
+<label>Source<select id="bulk-root"><option value="inbox">Inbox</option><option value="archive">Archive</option></select></label>
+<label>Mode<select id="bulk-mode"><option value="analysis_only">Analyse only</option><option value="assisted">Analyse and review</option><option value="autonomous_file" disabled>Analyse and file automatically</option></select></label>
+<label>Unattended minimum confidence<input id="bulk-threshold" type="number" min="0.9" max="1" step="0.01" value="0.95"></label>
+<label>Unattended allowed category<select id="bulk-category"></select></label><p>Confidence is a heuristic. Unattended filing requires separate configuration and acceptance.</p>
+<label>Maximum images, blank for all<input id="bulk-size" type="number" min="1" max="1000000"></label><button id="bulk-start">Queue eligible images</button></section>
+<section id="taxonomy-controls" class="panel" hidden><h2>Categories</h2><label>New subject category<input id="new-category" maxlength="60"></label><button id="add-category">Add category</button>
+<label>Existing category<select id="manage-category"></select></label><button id="toggle-category">Enable or disable category</button></section>
 <section id="import" hidden><div class="panel"><h2>Import selected image</h2><p>Copy into VRL managed storage. Approval remains a separate VRL decision.</p>
 <label>Reference name<input id="import-title"></label><label>Origin<select id="import-origin"><option value="other">Unspecified</option><option value="photograph">Photograph</option><option value="generated">Generated</option></select></label><button id="import-go" class="primary">Import for review</button></div></section>
 </main><script src="/page-shell.js"></script><script src="/reference-viewer.js" defer></script><script src="/irl-ui.js" defer></script></body></html>

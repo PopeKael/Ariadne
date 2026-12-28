@@ -8,7 +8,7 @@
     return el;
   };
   class Viewer {
-    constructor(host, {source, metadata = {}, errorHint = ""}) {
+    constructor(host, {source, metadata = {}, errorHint = "", actions = []}) {
       if (!source) throw new TypeError("An image source is required.");
       this.host = host;
       this.source = source;
@@ -34,6 +34,10 @@
       button("−", () => this.zoom(this.scale / 1.25, 0, 0)).setAttribute("aria-label", "Zoom out");
       button("+", () => this.zoom(this.scale * 1.25, 0, 0)).setAttribute("aria-label", "Zoom in");
       this.fullButton = button("Fullscreen", () => this.fullscreen());
+      for (const action of actions) {
+        if (typeof action.label === "string" && typeof action.run === "function")
+          button(action.label, action.run);
+      }
       this.readout = make("span", "rv-readout");
       this.bar.append(this.readout);
       this.root.append(this.stage, this.bar);

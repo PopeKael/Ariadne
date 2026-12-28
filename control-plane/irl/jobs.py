@@ -35,11 +35,12 @@ class WorkerLock:
 
 
 class Jobs:
-    def __init__(self, catalogue, classifier=None, allow_writes=False, allow_cleanup=False, maintenance=False):
+    def __init__(self, catalogue, classifier=None, allow_writes=False, allow_cleanup=False, maintenance=False, allow_unattended=False):
         self.catalogue = catalogue
         self.classifier = classifier
         self.allow_writes = allow_writes
         self.allow_cleanup = allow_cleanup and allow_writes
+        self.allow_unattended = allow_unattended and self.allow_cleanup
         self.maintenance = maintenance
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -60,22 +61,34 @@ class Jobs:
     def close(self):
         self.stop.set(); self.wake.set(); self.thread.join(timeout=5)
 
-    def submit(self, kind, root='', ids=None, mode='assisted', rules=None):
+    def submit(self, kind, root='', ids=None, mode='assisted', rules=None, batch_size=None):
         if kind not in ('inventory', 'scan', 'classify', 'file', 'cleanup'):
             raise ValueError('Unknown job kind.')
         if kind in ('scan', 'inventory') and root not in self.catalogue.roots:
             raise ValueError('Unknown root.')
-        if kind not in ('scan', 'inventory') and (not isinstance(ids, list) or not ids or len(ids) > 10000):
+        scoped = kind == 'classify' and ids is None and root in self.catalogue.roots
+        if kind not in ('scan', 'inventory') and not scoped and (not isinstance(ids, list) or not ids or len(ids) > 10000):
             raise ValueError('Select between 1 and 10000 assets.')
+        if batch_size is not None and (not isinstance(batch_size,int) or not 1 <= batch_size <= 1000000):
+            raise ValueError('Invalid batch size.')
         if kind == 'classify' and self.classifier is None:
             raise ValueError('Local inference is unavailable.')
         if kind == 'file' and not self.allow_writes:
             raise ValueError('Archive writes are disabled.')
         if kind == 'cleanup' and not self.allow_cleanup:
             raise ValueError('Inbox cleanup is disabled.')
-        if mode not in ('assisted', 'autonomous'):
+        if mode not in ('analysis_only', 'assisted', 'autonomous', 'autonomous_file'):
             raise ValueError('Invalid processing mode.')
-        if mode == 'autonomous':
+        if mode == 'autonomous_file' and (not self.allow_unattended or root == 'archive' or kind != 'classify'):
+            raise ValueError('Unattended filing is disabled or the source is not the inbox.')
+        if mode == 'autonomous_file' and not scoped:
+            with self.catalogue.connect() as db:
+                for ident in ids or []:
+                    row = db.execute('SELECT root FROM assets WHERE id=?', (str(ident),)).fetchone()
+                    if not row or row[0] != 'inbox': raise ValueError('Unattended filing accepts inbox assets only.')
+        if mode == 'autonomous_file' and scoped and root != 'inbox':
+            raise ValueError('Unattended filing accepts the inbox only.')
+        if mode in ('autonomous','autonomous_file'):
             if kind != 'classify' or not isinstance(rules, dict) or rules.get('enabled') is not True:
                 raise ValueError('Autonomous classification requires explicit rules.')
             if rules.get('version') != 1 or not isinstance(rules.get('categories'), list) or not rules['categories']:
@@ -83,6 +96,8 @@ class Jobs:
             threshold = float(rules.get('threshold', 1))
             if not 0.9 <= threshold <= 1:
                 raise ValueError('Autonomous threshold must be between 0.9 and 1.')
+            if any(c not in self.catalogue.taxonomy()['subjects'] for c in rules['categories']):
+                raise ValueError('Unknown allowed category.')
         ident = str(uuid.uuid4())
         request = {'root': root, 'ids': ids or [], 'mode': mode, 'rules': rules or {}}
         with self.catalogue.connect() as db:
@@ -93,7 +108,14 @@ class Jobs:
                         return old['id']
             db.execute('INSERT INTO jobs(id,kind,state,request,created,updated) VALUES(?,?,?,?,?,?)',
                        (ident, kind, 'queued', dump(request), stamp(), stamp()))
-            if kind not in ('scan', 'inventory'):
+            if scoped:
+                db.execute('''INSERT INTO job_items(job_id,item)
+                  SELECT ?,a.id FROM assets a WHERE a.root=? AND a.status IN ('indexed','unverified')
+                  AND NOT EXISTS(SELECT 1 FROM suggestions s WHERE s.asset_id=a.id)
+                  AND NOT EXISTS(SELECT 1 FROM job_items i JOIN jobs j ON j.id=i.job_id
+                    WHERE i.item=a.id AND j.kind='classify' AND j.state IN ('queued','running','paused'))
+                  ORDER BY a.id LIMIT ?''', (ident,root,batch_size or -1))
+            elif kind not in ('scan', 'inventory'):
                 db.executemany('INSERT OR IGNORE INTO job_items(job_id,item) VALUES(?,?)', ((ident, str(i)) for i in ids))
         self.publish(ident, kind, root, 'queued', 'Queued')
         self.wake.set()
@@ -168,11 +190,10 @@ class Jobs:
             for row in rows:
                 root = json.loads(row['request']).get('root', '')
                 interrupted = (row['error'] or '').startswith('Interrupted;')
-                state = ('queued' if row['state']=='queued' else
-                         'error' if row['error'] and not interrupted else 'warning')
+                state = 'queued' if row['state']=='queued' else 'warning'
                 self.publish(row['id'], row['kind'], root, state,
-                             'Queued' if state=='queued' else 'Paused after failure' if state=='error' else 'Paused',
-                             message=row['error'] or '')
+                             'Queued' if state=='queued' else 'Paused',
+                             message='Review job details or resume.' if row['error'] and state=='warning' else '')
             self._run_owned()
         finally:
             if owner: owner.close()
@@ -196,9 +217,10 @@ class Jobs:
                     final = db.execute('SELECT state FROM jobs WHERE id=?', (job['id'],)).fetchone()[0]
                 if final == 'completed':
                     with self.catalogue.connect() as db:
-                        failed = db.execute("SELECT count(*) FROM job_items WHERE job_id=? AND state='error'", (job['id'],)).fetchone()[0]
+                        total, done, failed = db.execute("SELECT count(*),coalesce(sum(state='done'),0),coalesce(sum(state='error'),0) FROM job_items WHERE job_id=?", (job['id'],)).fetchone()
                     self.publish(job['id'], job['kind'], root, 'warning' if failed else 'success',
                                  'Complete with errors' if failed else 'Complete',
+                                 done, total,
                                  message=f'{failed} items failed' if failed else '')
             except Exception as exc:
                 with self.catalogue.connect() as db:
@@ -280,9 +302,23 @@ class Jobs:
                 elif kind == 'cleanup':
                     cleanup_inbox(self.catalogue, item, self.allow_cleanup)
                 else:
+                    existing = self.catalogue.get(item)
+                    if existing['status'] in ('reviewed','source_removed') or existing['suggestion']:
+                        with self.catalogue.connect() as db:
+                            db.execute("UPDATE job_items SET state='done' WHERE job_id=? AND item=?", (ident,item))
+                        done += 1
+                        continue
                     with reporting(lambda state, stage, message: self.publish(ident, kind, '', state, stage, done or 0, total, message)):
                         self.publish(ident, kind, '', 'working', 'Verifying image contents', done, total)
-                        path = self.catalogue.content(item)
+                        try:
+                            path = self.catalogue.content(item)
+                        except (ValueError, OSError, KeyError) as exc:
+                            self.catalogue.exception(item, 'Source verification failed: ' + str(exc))
+                            with self.catalogue.connect() as db:
+                                db.execute("UPDATE job_items SET state='error',error=? WHERE job_id=? AND item=?",
+                                           (str(exc)[:1000],ident,item))
+                            done += 1
+                            continue
                         self.publish(ident, kind, '', 'working', 'AI analysis and classification', done, total)
                         result, model = self.classifier(path)
                     if not self.active(ident):
@@ -292,21 +328,37 @@ class Jobs:
                     if not isinstance(result, dict): raise ValueError('Invalid classifier response.')
                     with self.catalogue.connect() as db:
                         db.execute('INSERT OR REPLACE INTO suggestions VALUES(?,?,?,?)', (item, dump(result), model, stamp()))
-                        db.execute("UPDATE assets SET status='needs_review' WHERE id=? AND status='indexed'", (item,))
+                        db.execute("UPDATE assets SET status=? WHERE id=? AND status='indexed'",
+                                   ('analysed' if request['mode']=='analysis_only' else 'needs_review', item))
                         self.catalogue.event(db, 'suggested', item, {'model': model, 'job': ident})
-                    if (request['mode'] == 'autonomous'
+                    if (request['mode'] in ('autonomous','autonomous_file')
                             and result.get('category') in request['rules']['categories']
                             and float(result.get('confidence', 0)) >= float(request['rules']['threshold'])):
                         category = result.get('category', '')
                         if result.get('subcategory'): category += '/' + str(result['subcategory'])[:80].replace('/', '-')
                         self.catalogue.review(item, {'category': category, 'description': result.get('description', ''),
                                                      'tags': result.get('tags', []), 'status': 'reviewed'})
+                        if request['mode'] == 'autonomous_file':
+                            try:
+                                file_asset(self.catalogue, item, self.allow_writes)
+                                cleanup_inbox(self.catalogue, item, self.allow_cleanup)
+                            except (ValueError, OSError) as exc:
+                                self.catalogue.exception(item, 'Filing requires attention: ' + str(exc))
+                    elif request['mode'] in ('autonomous','autonomous_file'):
+                        self.catalogue.exception(item, 'Classification requires review under the configured rules.')
                 state, error = 'done', ''
             except (ValueError, OSError, KeyError) as exc:
                 if kind == 'classify':
+                    self.catalogue.exception(item, 'Analysis requires attention: ' + str(exc))
                     with self.catalogue.connect() as db:
                         db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND item=?", (ident, item))
                     raise RuntimeError('Inference paused: ' + str(exc)) from exc
+                if kind in ('file','cleanup'):
+                    try:
+                        self.catalogue.get(item)
+                        self.catalogue.exception(item, 'Filing requires attention: ' + str(exc))
+                    except KeyError:
+                        pass
                 state, error = 'error', str(exc)[:1000]
             except Exception:
                 with self.catalogue.connect() as db:

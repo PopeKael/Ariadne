@@ -67,8 +67,37 @@ CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, kind TEXT NOT NULL, state T
 CREATE TABLE IF NOT EXISTS job_items(job_id TEXT REFERENCES jobs(id), item TEXT NOT NULL,
  state TEXT NOT NULL DEFAULT 'pending', error TEXT NOT NULL DEFAULT '', PRIMARY KEY(job_id,item));
 CREATE INDEX IF NOT EXISTS job_items_state ON job_items(job_id,state,item);
+CREATE INDEX IF NOT EXISTS job_items_item ON job_items(item,job_id);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state,created);
+CREATE TABLE IF NOT EXISTS asset_details(
+ asset_id TEXT PRIMARY KEY REFERENCES assets(id), asset_type TEXT NOT NULL DEFAULT 'image',
+ origin TEXT NOT NULL DEFAULT 'unknown', details TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS details_type ON asset_details(asset_type,origin,asset_id);
+CREATE INDEX IF NOT EXISTS details_origin ON asset_details(origin,asset_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS detail_search USING fts5(id UNINDEXED,terms);
+CREATE TRIGGER IF NOT EXISTS details_insert AFTER INSERT ON asset_details BEGIN
+ INSERT INTO detail_search(rowid,id,terms) VALUES(new.rowid,new.asset_id,new.details); END;
+CREATE TRIGGER IF NOT EXISTS details_delete AFTER DELETE ON asset_details BEGIN
+ DELETE FROM detail_search WHERE rowid=old.rowid; END;
+CREATE TRIGGER IF NOT EXISTS details_update AFTER UPDATE ON asset_details BEGIN
+ DELETE FROM detail_search WHERE rowid=old.rowid;
+ INSERT INTO detail_search(rowid,id,terms) VALUES(new.rowid,new.asset_id,new.details); END;
+CREATE TABLE IF NOT EXISTS taxonomy(
+ name TEXT PRIMARY KEY COLLATE NOCASE, enabled INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS acknowledgements(
+ operation_id TEXT PRIMARY KEY, revision TEXT NOT NULL, acknowledged TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS exceptions(
+ asset_id TEXT PRIMARY KEY REFERENCES assets(id), reason TEXT NOT NULL,
+ updated TEXT NOT NULL, resolved INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS asset_links(
+ source_id TEXT NOT NULL REFERENCES assets(id), target_id TEXT NOT NULL REFERENCES assets(id),
+ relation TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY(source_id,target_id,relation));
+CREATE INDEX IF NOT EXISTS links_target ON asset_links(target_id);
 '''
+
+SUBJECTS = ('people','places','documents','food','nature','technology','screenshots','vehicles','receipts','other')
+ASSET_TYPES = ('image','production thumbnail','overlay','screenshot','graphic','document','photograph','generated artwork')
+ORIGINS = ('unknown','photograph','ai-generated','ai-assisted','digital artwork','composite','screenshot')
 
 
 def image_date(metadata, path, mtime_ns):
@@ -104,6 +133,13 @@ def stamp():
 
 def dump(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def store_details(db, ident, details):
+    db.execute('''INSERT INTO asset_details(asset_id,asset_type,origin,details) VALUES(?,?,?,?)
+       ON CONFLICT(asset_id) DO UPDATE SET asset_type=excluded.asset_type,
+       origin=excluded.origin,details=excluded.details''',
+       (ident,details.get('asset_type','image'),details.get('origin','unknown'),dump(details)))
 
 
 def clean_text(value):
@@ -155,6 +191,9 @@ class Catalogue:
                     db.execute('CREATE INDEX assets_browse_created ON assets(root,created DESC,id DESC)')
                     db.execute('CREATE INDEX assets_browse_title ON assets(root,title COLLATE NOCASE,id)')
                     db.execute('PRAGMA user_version=2')
+            db.executemany('INSERT OR IGNORE INTO taxonomy(name) VALUES(?)', ((x,) for x in SUBJECTS))
+            if not db.execute('SELECT 1 FROM detail_search LIMIT 1').fetchone():
+                db.execute('INSERT INTO detail_search(rowid,id,terms) SELECT rowid,asset_id,details FROM asset_details')
 
     @contextmanager
     def connect(self):
@@ -271,6 +310,11 @@ class Catalogue:
                 metadata = {k: clean_text(exif.get(t, nested.get(t)))[:500]
                             for k, t in [('capture_date', 36867), ('description', 270), ('camera', 272)]
                             if exif.get(t, nested.get(t)) is not None}
+                from .source_metadata import exif_dates
+                dates = exif_dates(exif,nested)
+                if dates: metadata['exif_dates'] = dates
+                from .source_metadata import embedded
+                metadata.update(embedded(im))
         after = p.stat()
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise OSError('Source changed during indexing.')
@@ -310,10 +354,33 @@ class Catalogue:
             result = self.unpack(row)
             suggestion = db.execute('SELECT * FROM suggestions WHERE asset_id=?', (ident,)).fetchone()
             result['suggestion'] = json.loads(suggestion['payload']) if suggestion else None
+            details = db.execute('SELECT details FROM asset_details WHERE asset_id=?', (ident,)).fetchone()
+            result['details'] = json.loads(details[0]) if details else {}
+            result['filing_links'] = [dict(r) for r in db.execute(
+                '''SELECT a.id,a.root,a.path,l.relation FROM asset_links l JOIN assets a
+                   ON a.id=CASE WHEN l.source_id=? THEN l.target_id ELSE l.source_id END
+                   WHERE l.source_id=? OR l.target_id=?''', (ident,ident,ident))]
             result['duplicates'] = [r[0] for r in db.execute('SELECT id FROM assets WHERE sha256=? AND id<>?', (row['sha256'], ident))] if row['sha256'] else []
             return result
 
-    def search(self, q='', root='', status='', category='', offset=0, limit=40, sort='newest', compact=False):
+    def inspect_provenance(self, ident):
+        from .source_metadata import embedded, companions
+        item = self.get(ident)
+        source = self.content(ident)
+        with Image.open(source) as im:
+            facts = embedded(im)
+        facts['companions'] = companions(source)
+        with self.connect() as db:
+            current = db.execute('SELECT metadata FROM assets WHERE id=?', (ident,)).fetchone()
+            metadata = json.loads(current[0])
+            previous = metadata.get('source_provenance') or {}
+            metadata['source_provenance'] = dict(previous, **facts)
+            db.execute('UPDATE assets SET metadata=? WHERE id=?', (dump(metadata),ident))
+            self.event(db, 'provenance_inspected', ident, {'companions':len(facts['companions'])})
+        return facts
+
+    def search(self, q='', root='', status='', category='', offset=0, limit=40, sort='newest', compact=False,
+               asset_type='', origin=''):
         orders = {
             'newest': 'a.image_date DESC,a.id DESC',
             'oldest': 'a.image_date ASC,a.id ASC',
@@ -326,25 +393,40 @@ class Catalogue:
         where, args = [], []
         for col, val in [('root', root), ('status', status)]:
             if val:
-                where.append('a.' + col + '=?'); args.append(val)
+                if col == 'status' and val == 'needs_review':
+                    where.append("a.status IN ('needs_review','analysed')")
+                elif col == 'status' and val == 'awaiting_analysis':
+                    where.append("a.status IN ('indexed','unverified') AND NOT EXISTS (SELECT 1 FROM suggestions s WHERE s.asset_id=a.id)")
+                else:
+                    where.append('a.' + col + '=?'); args.append(val)
+        for col, val in [('asset_type', asset_type), ('origin', origin)]:
+            if val:
+                default = 'image' if col == 'asset_type' else 'unknown'
+                where.append("coalesce((SELECT d." + col + " FROM asset_details d WHERE d.asset_id=a.id),'" + default + "')=?")
+                args.append(val)
         if category:
             where.append('(a.category=? OR substr(a.category,1,length(?)+1)=? || \'/\')')
             args.extend([category, category, category])
         searching = bool(q.strip())
+        search_args = []
         if searching:
             # Quote each token as a literal FTS prefix, avoiding query-language injection.
             terms = ['"' + t.replace('"', '""') + '"*' for t in q.split()[:12]]
-            where.append('asset_search MATCH ?')
-            args.append(' AND '.join(terms))
+            search_args = [' AND '.join(terms)] * 2
         clause = ' WHERE ' + ' AND '.join(where) if where else ''
-        source = ' FROM assets a' + (' JOIN asset_search ON asset_search.id=a.id' if searching else '')
-        order = 'bm25(asset_search),a.id' if searching and sort == 'relevance' else orders[sort]
+        source = ' FROM assets a' + (''' JOIN (
+            SELECT id,min(score) score FROM (
+              SELECT id,bm25(asset_search) score FROM asset_search WHERE asset_search MATCH ?
+              UNION ALL SELECT id,bm25(detail_search) score FROM detail_search WHERE detail_search MATCH ?
+            ) GROUP BY id) hits ON hits.id=a.id''' if searching else '')
+        order = 'hits.score,a.id' if searching and sort == 'relevance' else orders[sort]
         with self.connect() as db:
             started = time.perf_counter()
-            total = db.execute('SELECT count(*)' + source + clause, args).fetchone()[0]
-            fields = 'a.id,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created' if compact else 'a.*'
+            total = db.execute('SELECT count(*)' + source + clause, [*search_args,*args]).fetchone()[0]
+            fields = ("a.id,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created,"
+                      "(SELECT target_id FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as' LIMIT 1) AS linked_asset") if compact else 'a.*'
             rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
-                              [*args, min(100, max(1, limit)), max(0, offset)]).fetchall()
+                              [*search_args,*args, min(100, max(1, limit)), max(0, offset)]).fetchall()
             measure('browse_sql', started)
         return {'items': [dict(r) if compact else self.unpack(r) for r in rows], 'total': total}
 
@@ -362,11 +444,113 @@ class Catalogue:
         after = {'title':title, 'description':str(fields.get('description', before['description']))[:8000],
                  'category':str(fields.get('category', before['category']))[:200],
                  'tags':[str(t)[:100] for t in tags], 'status':status}
+        details = dict(before.get('details') or {})
+        supplied = fields.get('details', {})
+        if not isinstance(supplied, dict): raise ValueError('Invalid asset details.')
+        details.update(supplied)
+        kind, origin = details.get('asset_type','image'), details.get('origin','unknown')
+        if kind not in ASSET_TYPES or origin not in ORIGINS: raise ValueError('Invalid asset type or origin.')
+        details.update(asset_type=kind, origin=origin)
+        for key in ('secondary_categories','collections','entities'):
+            values = details.get(key, [])
+            if not isinstance(values,list) or len(values)>50: raise ValueError('Invalid ' + key)
+            details[key] = [clean_text(x)[:100] for x in values if clean_text(x)]
+        if details.get('origin_basis','unknown') not in ('unknown','inferred','confirmed'):
+            raise ValueError('Invalid origin provenance.')
+        details = {k:v for k,v in details.items() if k in ('asset_type','origin','origin_basis',
+                   'secondary_categories','collections','entities')}
         with self.connect() as db:
             db.execute('UPDATE assets SET title=?,description=?,category=?,tags=?,status=? WHERE id=?',
                        (title, after['description'], after['category'], dump(after['tags']), status, ident))
-            self.event(db, 'reviewed', ident, {'before': {k: before[k] for k in after}, 'after':after})
+            self.event(db, 'reviewed', ident, {'before': {k: before[k] for k in after}, 'after':after,
+                       'before_details':before.get('details', {}), 'after_details':details})
+            store_details(db,ident,details)
         return self.get(ident)
+
+    def taxonomy(self, add=None, enabled=None):
+        from .filing_policy import safe_component
+        with self.connect() as db:
+            if add is not None:
+                name = safe_component(add).lower()
+                if len(name)>60 or '/' in name: raise ValueError('Invalid category.')
+                if enabled is None:
+                    db.execute('INSERT OR IGNORE INTO taxonomy(name) VALUES(?)', (name,))
+                else:
+                    if not isinstance(enabled,bool): raise ValueError('Invalid category state.')
+                    db.execute('UPDATE taxonomy SET enabled=? WHERE name=?', (int(enabled),name))
+            return {'subjects':[r[0] for r in db.execute('SELECT name FROM taxonomy WHERE enabled=1 ORDER BY name')],
+                    'all_subjects':[dict(r) for r in db.execute('SELECT name,enabled FROM taxonomy ORDER BY name')],
+                    'asset_types':list(ASSET_TYPES), 'origins':list(ORIGINS)}
+
+    def exception(self, ident, reason):
+        with self.connect() as db:
+            db.execute('INSERT OR REPLACE INTO exceptions VALUES(?,?,?,0)', (ident,str(reason)[:1000],stamp()))
+
+    def link_filed(self, source_id, target_id):
+        source, target = self.get(source_id), self.get(target_id)
+        if source['root']!='inbox' or target['root']!='archive' or not source['sha256'] or source['sha256']!=target['sha256']:
+            raise ValueError('Filing catalogue identities do not match.')
+        with self.connect() as db:
+            current = db.execute('SELECT status,title,category,description,tags,path FROM assets WHERE id=?', (target_id,)).fetchone()
+            empty = (current['status']=='indexed' and current['title']==Path(current['path']).stem
+                     and not current['category'] and not current['description'] and json.loads(current['tags'])==[])
+            if empty:
+                db.execute("UPDATE assets SET title=?,category=?,description=?,tags=?,status='reviewed' WHERE id=?",
+                           (source['title'],source['category'],source['description'],dump(source['tags']),target_id))
+                d = source.get('details') or {}
+                if d:
+                    store_details(db,target_id,d)
+            db.execute('INSERT OR IGNORE INTO asset_links VALUES(?,?,?,?)', (source_id,target_id,'filed_as',stamp()))
+            self.event(db,'filing_linked',source_id,{'archive_asset':target_id,'metadata_copied':empty})
+
+    def summary(self):
+        with self.connect() as db:
+            counts = dict(db.execute("SELECT status,count(*) FROM assets WHERE root='inbox' GROUP BY status"))
+            has_ops = db.execute("SELECT 1 FROM sqlite_master WHERE name='operations'").fetchone()
+            filed = db.execute("SELECT count(DISTINCT asset_id) FROM operations WHERE state IN ('indexed','retained','cleaned')").fetchone()[0] if has_ops else 0
+            errors = db.execute('SELECT count(*) FROM exceptions WHERE resolved=0').fetchone()[0]
+            ready = db.execute("SELECT count(*) FROM assets a WHERE root='inbox' AND status='reviewed'" +
+                (" AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.asset_id=a.id AND o.state IN ('indexed','retained','cleaned'))" if has_ops else "")).fetchone()[0]
+            return {'awaiting_analysis':sum(counts.get(x,0) for x in ('indexed','unverified')),
+                    'awaiting_review':counts.get('needs_review',0)+counts.get('analysed',0),
+                    'ready_to_file':ready,
+                    'filed':filed, 'exceptions':errors,
+                    'processing':sum(1 for j in __import__('operation_state').registry.snapshot('irl') if j['state'] in ('working','waiting'))}
+
+    def approve_suggestions(self, ids):
+        if not isinstance(ids,list) or not 1 <= len(ids) <= 100:
+            raise ValueError('Select between 1 and 100 suggestions.')
+        allowed = self.taxonomy()['subjects']
+        unique = list(dict.fromkeys(ids))
+        from .filing_policy import inferred_type
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            prepared = []
+            for ident in unique:
+                row = db.execute('SELECT * FROM assets WHERE id=?', (ident,)).fetchone()
+                suggestion = db.execute('SELECT payload FROM suggestions WHERE asset_id=?', (ident,)).fetchone()
+                if not row or row['status'] not in ('needs_review','analysed') or row['root']!='inbox' or not suggestion:
+                    raise ValueError('Only pending inbox suggestions can be batch approved.')
+                item, s = self.unpack(row), json.loads(suggestion[0])
+                if s.get('category') not in allowed or not isinstance(s.get('tags',[]),list):
+                    raise ValueError('Invalid suggestion category or tags.')
+                prior = db.execute('SELECT details FROM asset_details WHERE asset_id=?', (ident,)).fetchone()
+                before_details = json.loads(prior[0]) if prior else {}
+                kind = inferred_type(dict(item,category=s['category']))
+                if kind == 'image' and s['category']=='documents': kind = 'document'
+                details = dict(before_details or {'asset_type':kind,'origin':'unknown','origin_basis':'unknown'})
+                sub = clean_text(s.get('subcategory','')).replace('/','-')[:100]
+                after = {'title':item['title'],'category':s['category']+('/'+sub if sub else ''),
+                         'description':str(s.get('description',''))[:8000],
+                         'tags':[str(t)[:100] for t in s.get('tags',[])[:100]],'status':'reviewed'}
+                prepared.append((ident,item,after,before_details,details))
+            for ident,item,after,before_details,details in prepared:
+                db.execute('UPDATE assets SET title=?,description=?,category=?,tags=?,status=? WHERE id=?',
+                           (after['title'],after['description'],after['category'],dump(after['tags']),'reviewed',ident))
+                store_details(db,ident,details)
+                self.event(db,'reviewed',ident,{'before':{k:item[k] for k in after},'after':after,
+                           'before_details':before_details,'after_details':details})
+        return {'approved':unique}
 
     def undo_review(self, ident):
         current = self.get(ident)
@@ -378,8 +562,16 @@ class Catalogue:
             detail = json.loads(row['detail']); before = detail['before']; after = detail.get('after')
             if after and any(current[k] != v for k,v in after.items()):
                 raise ValueError('Metadata changed after review. Resolve the conflict manually.')
+            if 'after_details' in detail and current.get('details', {}) != detail['after_details']:
+                raise ValueError('Asset details changed after review.')
             db.execute('UPDATE assets SET title=?,description=?,category=?,tags=?,status=? WHERE id=?',
                        (before['title'],before['description'],before['category'],dump(before['tags']),before['status'],ident))
+            if 'before_details' in detail:
+                old = detail['before_details']
+                if old:
+                    store_details(db,ident,old)
+                else:
+                    db.execute('DELETE FROM asset_details WHERE asset_id=?', (ident,))
             self.event(db, 'review_undone', ident, {'review_seq':row['seq']})
         return self.get(ident)
 

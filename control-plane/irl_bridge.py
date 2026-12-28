@@ -20,6 +20,11 @@ def import_vrl(item, data, fields):
                'provenance': {'irl_asset_id': item['id'], 'sha256': item['sha256'],
                               'source_root': item['root'], 'source_path': item['path'],
                               'imported_at': datetime.now(timezone.utc).isoformat()}}
+    source_metadata = item.get('metadata') or {}
+    if len(json.dumps(source_metadata, ensure_ascii=False)) < 80000:
+        payload['provenance']['source_metadata'] = source_metadata
+    else:
+        payload['provenance']['source_metadata_note'] = 'Full metadata retained in the linked IRL catalogue record.'
     status, _, raw = vrl_bridge.request('/api/v1/assets', 'POST', json.dumps(payload).encode(), 'application/json')
     result = json.loads(raw)
     if status == 409 and result.get('asset_id'):

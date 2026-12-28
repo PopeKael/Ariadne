@@ -13,6 +13,7 @@ from operation_state import registry
 
 from .catalogue import Catalogue, measure, performance_metrics
 from .jobs import Jobs
+from .filing import plan_asset
 
 WEB = Path(__file__).with_name('web')
 _instance = None
@@ -55,12 +56,26 @@ def instance():
                 classifier = _host_classifier
             cat = Catalogue(data, roots)
             _instance = cat, Jobs(cat, classifier, config.get('allow_archive_writes') is True,
-                                  config.get('allow_inbox_cleanup') is True)
+                                  config.get('allow_inbox_cleanup') is True,
+                                  allow_unattended=config.get('allow_unattended') is True)
         return _instance
 
 
 def handles(path):
     return path in ('/image-reference-library', '/irl-ui.js', '/irl-ui.css', '/reference-viewer.js', '/reference-viewer.css', '/visual-reference-library/discover') or path.startswith('/irl/api/v1/')
+
+
+def operation_rows(cat):
+    rows = registry.snapshot('irl')
+    ids = [r['id'].removeprefix('irl:') for r in rows]
+    with cat.connect() as db:
+        jobs = ({r['id']:(r['updated'],r['state']) for r in db.execute(
+            'SELECT id,updated,state FROM jobs WHERE id IN (' + ','.join('?' for _ in ids) + ')', ids)}
+            if ids else {})
+    for row in rows:
+        ident = row['id'].removeprefix('irl:')
+        row['ack_token'] = str(jobs[ident]) if ident in jobs else str(row['updated'])
+    return rows
 
 
 def dispatch(method, url, body=None, importer=None):
@@ -89,12 +104,29 @@ def _dispatch(method, url, body=None, importer=None):
     body = body or {}
     result = None
     if method == 'GET' and path == '/irl/api/v1/info':
-        result = {'roots': list(cat.roots), 'classification': jobs.classifier is not None, 'filing': jobs.allow_writes,
-                  'cleanup': jobs.allow_cleanup}
+        result = {'readiness_version':1, 'roots': list(cat.roots), 'classification': jobs.classifier is not None, 'filing': jobs.allow_writes,
+                  'cleanup': jobs.allow_cleanup, 'unattended':jobs.allow_unattended}
     elif method == 'GET' and path == '/irl/api/v1/metrics':
         result = performance_metrics()
     elif method == 'GET' and path == '/irl/api/v1/assets':
-        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1')
+        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1', get('asset_type'), get('origin'))
+    elif method == 'GET' and path == '/irl/api/v1/taxonomy':
+        result = cat.taxonomy()
+    elif method == 'POST' and path == '/irl/api/v1/taxonomy':
+        result = cat.taxonomy(body.get('subject'), body.get('enabled'))
+    elif method == 'POST' and path == '/irl/api/v1/approve':
+        result = cat.approve_suggestions(body.get('ids'))
+    elif method == 'GET' and path == '/irl/api/v1/summary':
+        result = cat.summary()
+    elif method == 'GET' and path == '/irl/api/v1/exceptions':
+        with cat.connect() as db:
+            result = [dict(r) for r in db.execute('SELECT asset_id,reason,updated FROM exceptions WHERE resolved=0 ORDER BY updated DESC LIMIT 100')]
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/exceptions/({ID})/resolve', path)):
+        with cat.connect() as db:
+            db.execute('UPDATE exceptions SET resolved=1 WHERE asset_id=?', (m[1],))
+        result = {'ok':True}
+    elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/filing-plan', path)):
+        result = plan_asset(cat, m[1], preview=True)
     elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})(?:/(thumbnail|content|original))?', path)):
         ident, part = m.groups()
         if part == 'thumbnail': return 200, 'image/jpeg', cat.thumbnail(ident)
@@ -109,22 +141,34 @@ def _dispatch(method, url, body=None, importer=None):
         result = cat.review(m[1], body)
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/undo-review', path)):
         result = cat.undo_review(m[1])
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/inspect-provenance', path)):
+        result = cat.inspect_provenance(m[1])
     elif method == 'GET' and path == '/irl/api/v1/operations':
         with cat.connect() as db:
             count = db.execute("SELECT count(*) FROM assets WHERE root='inbox'").fetchone()[0]
-        result = {'items': registry.snapshot('irl'), 'inbox_total': count}
+            ack = {r[0]:r[1] for r in db.execute('SELECT operation_id,revision FROM acknowledgements')}
+        result = {'items': [r for r in operation_rows(cat) if str(ack.get(r['id'])) != r['ack_token']], 'inbox_total': count}
+    elif method == 'POST' and path == '/irl/api/v1/acknowledge':
+        row = next((r for r in operation_rows(cat) if r['id']==body.get('id')), None)
+        if not row or row['state'] not in ('warning','error') or row['ack_token'] != body.get('token'):
+            raise ValueError('Operation changed. Refresh before dismissing.')
+        from .catalogue import stamp
+        with cat.connect() as db:
+            db.execute('INSERT OR REPLACE INTO acknowledgements VALUES(?,?,?)', (row['id'],row['ack_token'],stamp()))
+        result = {'ok':True}
     elif method == 'GET' and path == '/irl/api/v1/jobs':
         result = jobs.list()
     elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/jobs/({ID})', path)):
         result = jobs.detail(m[1])
     elif method == 'POST' and path == '/irl/api/v1/jobs':
-        result = {'id': jobs.submit(body.get('kind'), body.get('root', ''), body.get('ids'), body.get('mode', 'assisted'), body.get('rules'))}
+        result = {'id': jobs.submit(body.get('kind'), body.get('root', ''), body.get('ids'), body.get('mode', 'assisted'), body.get('rules'), body.get('batch_size'))}
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/jobs/({ID})/(pause|resume|cancel|retry)', path)):
         jobs.action(m[1], m[2]); result = {'ok': True}
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/import', path)):
         if importer is None: raise ValueError('VRL integration is unavailable.')
         p = cat.content(m[1]); item = cat.get(m[1])
         if p.stat().st_size > 24 * 1024 * 1024: raise ValueError('VRL accepts images up to 24 MiB.')
+        cat.inspect_provenance(m[1]); item = cat.get(m[1])
         result = importer(item, p.read_bytes(), body)
     else:
         return 404, 'application/json', {'error': 'Route not found.'}

@@ -1,10 +1,89 @@
 """Journalled, non-overwriting filing. Archive writes require explicit opt-in."""
 from pathlib import Path
+from contextlib import contextmanager
 import os
 import shutil
 import uuid
+import hashlib
 
 from .catalogue import digest, dump, stamp
+from .filing_policy import proposal
+
+
+@contextmanager
+def filing_lock(catalogue):
+    # Share the lock across processes and API/CLI callers.
+    from .jobs import WorkerLock
+    try:
+        lock = WorkerLock(catalogue.data / 'filing.lock')
+    except OSError as exc:
+        raise ValueError('Another filing operation is active. Retry later.') from exc
+    try:
+        yield
+    finally:
+        lock.close()
+
+
+def remove_verified(path, expected):
+    """On Windows, verify and delete through one handle that denies writers."""
+    if os.name != 'nt':
+        if digest(path) != expected: raise ValueError('Inbox source changed; leaving it untouched.')
+        path.unlink()
+        return
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,
+                       wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    handle = create(str(path),0x80000000 | 0x10000,1,None,3,0x80,None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle,os.O_RDONLY | os.O_BINARY)
+    except Exception:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+    with os.fdopen(fd,'rb') as source:
+        h = hashlib.sha256()
+        for chunk in iter(lambda:source.read(1024*1024),b''): h.update(chunk)
+        if h.hexdigest()!=expected: raise ValueError('Inbox source changed; leaving it untouched.')
+        class Disposition(ctypes.Structure):
+            _fields_ = [('DeleteFile',ctypes.c_ubyte)]
+        set_info = kernel.SetFileInformationByHandle
+        set_info.argtypes = [wintypes.HANDLE,ctypes.c_int,ctypes.c_void_p,wintypes.DWORD]
+        set_info.restype = wintypes.BOOL
+        info = Disposition(1)
+        if not set_info(handle,4,ctypes.byref(info),ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def plan_asset(catalogue, ident, preview=False):
+    item = catalogue.get(ident)
+    if item['root'] != 'inbox': raise ValueError('Only inbox assets may be filed.')
+    if preview and item['status'] in ('needs_review','analysed') and item.get('suggestion'):
+        from .filing_policy import inferred_type
+        s = item['suggestion']
+        item['category'] = s.get('category','')
+        item['details'] = dict(item.get('details') or {}, asset_type=inferred_type(item))
+    plan = proposal(catalogue, item, item.get('details'))
+    with catalogue.connect() as db:
+        matches = db.execute("SELECT path FROM assets WHERE root='archive' AND sha256=? ORDER BY path_key",
+                             (item['sha256'],)).fetchall() if item['sha256'] else []
+    for match in matches:
+        path = catalogue.path('archive', match['path'])
+        if path.is_file() and digest(path) == item['sha256']:
+            return dict(plan, relative=match['path'], filename=path.name, duplicate=True)
+    relative = plan['relative']
+    p = Path(relative)
+    for number in range(1, 10000):
+        candidate = relative if number == 1 else (p.parent / (p.stem + '-' + str(number) + p.suffix)).as_posix()
+        dest = catalogue.path('archive', candidate)
+        if not dest.exists() or digest(dest) == item['sha256']:
+            return dict(plan, relative=candidate, filename=dest.name, duplicate=dest.exists())
+    raise ValueError('Too many filename collisions.')
 
 
 def initialise(catalogue):
@@ -12,29 +91,31 @@ def initialise(catalogue):
         db.execute('''CREATE TABLE IF NOT EXISTS operations(
           id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, destination TEXT NOT NULL,
           sha256 TEXT NOT NULL, stage TEXT NOT NULL, state TEXT NOT NULL, updated TEXT NOT NULL)''')
+        db.execute('CREATE INDEX IF NOT EXISTS operations_asset ON operations(asset_id,updated)')
 
 
 def file_asset(catalogue, ident, allow_writes=False):
     if not allow_writes:
         raise ValueError('Archive writes are disabled in this configuration.')
+    with filing_lock(catalogue):
+        return _file_asset(catalogue, ident)
+
+
+def _file_asset(catalogue, ident):
     item = catalogue.get(ident)
     if item['root'] != 'inbox' or item['status'] != 'reviewed':
         raise ValueError('Only reviewed inbox images may be filed.')
+    if catalogue.roots['inbox'].resolve() == catalogue.roots['archive'].resolve():
+        raise ValueError('Inbox and archive must be separate.')
     source = catalogue.content(ident)
+    catalogue.inspect_provenance(ident)
     item = catalogue.get(ident)
-    # Use an explicit filename date. Unknown dates require review outside this operation.
-    import re
-    match = re.match(r'^(\d{4})-(\d{2})-(\d{2})(?:[-_ ]|$)', source.name)
-    if not match:
-        raise ValueError('A YYYY-MM-DD filename prefix is required for filing.')
-    from datetime import date
-    date(int(match[1]), int(match[2]), int(match[3]))
-    relative = '/'.join((match[1], match[2], source.name))
-    destination = catalogue.path('archive', relative)
     initialise(catalogue)
     with catalogue.connect() as db:
-        previous = db.execute('SELECT * FROM operations WHERE asset_id=? AND destination=? ORDER BY updated DESC LIMIT 1',
-                              (ident, relative)).fetchone()
+        previous = db.execute('SELECT * FROM operations WHERE asset_id=? ORDER BY updated DESC LIMIT 1',
+                              (ident,)).fetchone()
+    relative = previous['destination'] if previous else plan_asset(catalogue, ident)['relative']
+    destination = catalogue.path('archive', relative)
     if previous:
         operation, stage = previous['id'], catalogue.path('archive', previous['stage'])
         if previous['sha256'] != item['sha256']:
@@ -61,6 +142,8 @@ def file_asset(catalogue, ident, allow_writes=False):
         if not stage.exists():
             with source.open('rb') as src, stage.open('xb') as dst:
                 shutil.copyfileobj(src, dst, 1024 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
         if digest(stage) != item['sha256']:
             raise OSError('Staged copy failed verification.')
         checkpoint('verified_stage')
@@ -75,6 +158,7 @@ def file_asset(catalogue, ident, allow_writes=False):
     indexed = catalogue.index('archive', relative)
     if catalogue.get(indexed)['sha256'] != item['sha256']:
         raise OSError('Destination index verification failed.')
+    catalogue.link_filed(ident, indexed)
     checkpoint('indexed')
     # Source is retained. Cleanup is a separate human-controlled action.
     return {'operation': operation, 'archive_asset': indexed, 'source_retained': True}
@@ -84,6 +168,11 @@ def cleanup_inbox(catalogue, ident, allow_cleanup=False):
     """Remove only a verified inbox copy after retaining a verified recovery copy."""
     if not allow_cleanup:
         raise ValueError('Inbox cleanup is disabled.')
+    with filing_lock(catalogue):
+        return _cleanup_inbox(catalogue, ident)
+
+
+def _cleanup_inbox(catalogue, ident):
     initialise(catalogue)
     item = catalogue.get(ident)
     if item['root'] != 'inbox': raise ValueError('Only inbox copies can be cleaned up.')
@@ -97,6 +186,8 @@ def cleanup_inbox(catalogue, ident, allow_cleanup=False):
     dest = catalogue.path('archive', op['destination'])
     if digest(dest) != op['sha256']: raise ValueError('Destination failed verification.')
     source = catalogue.path('inbox', item['path'])
+    if source.exists() and source.samefile(dest):
+        raise ValueError('Inbox and archive refer to the same file.')
     retention = catalogue.data / 'retained-inbox'; retention.mkdir(exist_ok=True)
     saved = retention / (op['id'] + '.original')
     if not saved.exists():
@@ -112,8 +203,7 @@ def cleanup_inbox(catalogue, ident, allow_cleanup=False):
     with catalogue.connect() as db:
         db.execute("UPDATE operations SET state='retained',updated=? WHERE id=?", (stamp(), op['id']))
     if source.exists():
-        if digest(source) != op['sha256']: raise ValueError('Inbox source changed; leaving it untouched.')
-        source.unlink()
+        remove_verified(source,op['sha256'])
     with catalogue.connect() as db:
         db.execute("UPDATE operations SET state='cleaned',updated=? WHERE id=?", (stamp(), op['id']))
         db.execute("UPDATE assets SET status='source_removed' WHERE id=?", (ident,))
