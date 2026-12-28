@@ -6,9 +6,11 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import threading
+import time
 import uuid
 
 from PIL import Image, ImageOps
@@ -17,6 +19,23 @@ EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.tif', '.tiff', '.bmp', '.gif',
 _decode_slots = threading.BoundedSemaphore(2)
 _cache_lock = threading.Lock()
 _cache_writes = 0
+_metrics_lock = threading.Lock()
+_metrics = {}
+
+
+def measure(name, started):
+    elapsed = (time.perf_counter() - started) * 1000
+    with _metrics_lock:
+        row = _metrics.setdefault(name, {'count': 0, 'total_ms': 0, 'max_ms': 0})
+        row['count'] += 1
+        row['total_ms'] += elapsed
+        row['max_ms'] = max(row['max_ms'], elapsed)
+
+
+def performance_metrics():
+    with _metrics_lock:
+        return {name: dict(row, mean_ms=round(row['total_ms']/row['count'], 2))
+                for name, row in _metrics.items()}
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS assets(
  id TEXT PRIMARY KEY, root TEXT NOT NULL, path TEXT NOT NULL, path_key TEXT NOT NULL,
@@ -48,8 +67,34 @@ CREATE TABLE IF NOT EXISTS job_items(job_id TEXT REFERENCES jobs(id), item TEXT 
  state TEXT NOT NULL DEFAULT 'pending', error TEXT NOT NULL DEFAULT '', PRIMARY KEY(job_id,item));
 CREATE INDEX IF NOT EXISTS job_items_state ON job_items(job_id,state,item);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state,created);
-PRAGMA user_version=1;
 '''
+
+
+def image_date(metadata, path, mtime_ns):
+    """Prefer a valid capture date, then a dated filename, then filesystem time."""
+    raw = metadata.get('capture_date', '') if isinstance(metadata, dict) else ''
+    match = re.match(r'^(\d{4})[:-](\d{2})[:-](\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?', str(raw))
+    if match:
+        try:
+            parts = [int(x or 0) for x in match.groups()]
+            date = datetime(*parts, tzinfo=timezone.utc)
+            if 1900 <= date.year <= datetime.now(timezone.utc).year + 1:
+                return date.isoformat(timespec='seconds'), 'capture'
+        except ValueError:
+            pass
+    match = re.match(r'^(\d{4})-(\d{2})-(\d{2})(?:\D|$)', Path(path).name)
+    if match:
+        try:
+            date = datetime(*(int(x) for x in match.groups()), tzinfo=timezone.utc)
+            if 1900 <= date.year <= datetime.now(timezone.utc).year + 1:
+                return date.isoformat(timespec='seconds'), 'filename'
+        except ValueError:
+            pass
+    try:
+        date = datetime.fromtimestamp(mtime_ns / 1e9, timezone.utc)
+        return date.isoformat(timespec='seconds'), 'filesystem'
+    except (ValueError, OverflowError, OSError):
+        return '', 'unknown'
 
 
 def stamp():
@@ -58,6 +103,10 @@ def stamp():
 
 def dump(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def clean_text(value):
+    return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', str(value)).strip()
 
 
 def digest(path):
@@ -81,9 +130,27 @@ class Catalogue:
         self.db = self.data / 'catalogue.sqlite3'
         with self.connect() as db:
             version = db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise ValueError('Unsupported IRL database version.')
             db.executescript(SCHEMA)
+            if version < 2:
+                # Build the ordering keys once using catalogue facts only.
+                # Avoid rebuilding FTS entries for the backfill.
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
+                    db.execute("ALTER TABLE assets ADD COLUMN image_date TEXT NOT NULL DEFAULT ''")
+                    db.execute("ALTER TABLE assets ADD COLUMN date_source TEXT NOT NULL DEFAULT ''")
+                    db.execute('DROP TRIGGER asset_update')
+                    rows = db.execute('SELECT id,metadata,path,mtime_ns FROM assets').fetchall()
+                    db.executemany('UPDATE assets SET image_date=?,date_source=? WHERE id=?',
+                        ((*image_date(json.loads(r['metadata']), r['path'], r['mtime_ns']), r['id']) for r in rows))
+                    db.execute('''CREATE TRIGGER asset_update AFTER UPDATE OF title,description,category,tags ON assets BEGIN
+                     DELETE FROM asset_search WHERE id=old.id;
+                     INSERT INTO asset_search VALUES(new.id,new.title,new.description,new.category,new.tags); END''')
+                    db.execute('CREATE INDEX assets_browse_date ON assets(root,image_date DESC,id DESC)')
+                    db.execute('CREATE INDEX assets_browse_created ON assets(root,created DESC,id DESC)')
+                    db.execute('CREATE INDEX assets_browse_title ON assets(root,title COLLATE NOCASE,id)')
+                    db.execute('PRAGMA user_version=2')
 
     @contextmanager
     def connect(self):
@@ -155,14 +222,18 @@ class Catalogue:
             old = db.execute('SELECT id,size,mtime_ns FROM assets WHERE root=? AND path_key=?', (root,key)).fetchone()
             if old and (old['size'], old['mtime_ns']) == (info.st_size, info.st_mtime_ns): continue
             if old:
-                db.execute("UPDATE assets SET sha256='',size=?,mtime_ns=?,width=0,height=0,status='needs_review' WHERE id=?",
-                           (info.st_size, info.st_mtime_ns, old['id']))
+                date, source = image_date({}, relative, info.st_mtime_ns)
+                db.execute("UPDATE assets SET sha256='',size=?,mtime_ns=?,width=0,height=0,status='needs_review',image_date=?,date_source=? WHERE id=?",
+                           (info.st_size, info.st_mtime_ns, date, source, old['id']))
                 db.execute('DELETE FROM suggestions WHERE asset_id=?', (old['id'],))
             else:
                 db.execute('''INSERT INTO assets(id,root,path,path_key,sha256,size,mtime_ns,width,height,format,title,status,created)
                               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                            (str(uuid.uuid4()),root,relative,key,'',info.st_size,info.st_mtime_ns,0,0,
                             Path(relative).suffix[1:].upper(),Path(relative).stem,'unverified',stamp()))
+                date, source = image_date({}, relative, info.st_mtime_ns)
+                db.execute('UPDATE assets SET image_date=?,date_source=? WHERE root=? AND path_key=?',
+                           (date, source, root, key))
 
     def index(self, root, relative):
         key = relative.replace('\\', '/').casefold()
@@ -190,7 +261,12 @@ class Catalogue:
                 width, height = im.size
                 fmt = im.format or p.suffix[1:].upper()
                 exif = im.getexif()
-                metadata = {k: str(exif[t])[:500] for k, t in [('capture_date', 36867), ('description', 270), ('camera', 272)] if t in exif}
+                nested = {}
+                try: nested = exif.get_ifd(34665)
+                except (KeyError, ValueError, TypeError, OSError): pass
+                metadata = {k: clean_text(exif.get(t, nested.get(t)))[:500]
+                            for k, t in [('capture_date', 36867), ('description', 270), ('camera', 272)]
+                            if exif.get(t, nested.get(t)) is not None}
         after = p.stat()
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise OSError('Source changed during indexing.')
@@ -210,6 +286,8 @@ class Catalogue:
             db.execute('INSERT INTO assets(id,root,path,path_key,sha256,size,mtime_ns,width,height,format,title,metadata,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (ident, item['root'], item['relative'], item['key'], item['sha'], item['size'], item['mtime'],
                         item['width'], item['height'], item['fmt'], item['title'], dump(item['metadata']), stamp()))
+        date, source = image_date(item['metadata'], item['relative'], item['mtime'])
+        db.execute('UPDATE assets SET image_date=?,date_source=? WHERE id=?', (date, source, ident))
         self.event(db, 'reindexed' if item['existing'] else 'indexed', ident, {'sha256': item['sha']})
         return ident
 
@@ -231,7 +309,16 @@ class Catalogue:
             result['duplicates'] = [r[0] for r in db.execute('SELECT id FROM assets WHERE sha256=? AND id<>?', (row['sha256'], ident))] if row['sha256'] else []
             return result
 
-    def search(self, q='', root='', status='', category='', offset=0, limit=40):
+    def search(self, q='', root='', status='', category='', offset=0, limit=40, sort='newest', compact=False):
+        orders = {
+            'newest': 'a.image_date DESC,a.id DESC',
+            'oldest': 'a.image_date ASC,a.id ASC',
+            'recently_added': 'a.created DESC,a.id DESC',
+            'alphabetical': 'a.title COLLATE NOCASE ASC,a.id ASC',
+            'relevance': 'a.image_date DESC,a.id DESC',
+        }
+        if sort not in orders:
+            raise ValueError('Unknown sort order.')
         where, args = [], []
         for col, val in [('root', root), ('status', status)]:
             if val:
@@ -239,17 +326,23 @@ class Catalogue:
         if category:
             where.append('(a.category=? OR substr(a.category,1,length(?)+1)=? || \'/\')')
             args.extend([category, category, category])
-        if q.strip():
+        searching = bool(q.strip())
+        if searching:
             # Quote each token as a literal FTS prefix, avoiding query-language injection.
             terms = ['"' + t.replace('"', '""') + '"*' for t in q.split()[:12]]
-            where.append('a.id IN (SELECT id FROM asset_search WHERE asset_search MATCH ?)')
+            where.append('asset_search MATCH ?')
             args.append(' AND '.join(terms))
         clause = ' WHERE ' + ' AND '.join(where) if where else ''
+        source = ' FROM assets a' + (' JOIN asset_search ON asset_search.id=a.id' if searching else '')
+        order = 'bm25(asset_search),a.id' if searching and sort == 'relevance' else orders[sort]
         with self.connect() as db:
-            total = db.execute('SELECT count(*) FROM assets a' + clause, args).fetchone()[0]
-            rows = db.execute('SELECT a.* FROM assets a' + clause + ' ORDER BY a.id LIMIT ? OFFSET ?',
+            started = time.perf_counter()
+            total = db.execute('SELECT count(*)' + source + clause, args).fetchone()[0]
+            fields = 'a.id,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created' if compact else 'a.*'
+            rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
                               [*args, min(100, max(1, limit)), max(0, offset)]).fetchall()
-        return {'items': [self.unpack(r) for r in rows], 'total': total}
+            measure('browse_sql', started)
+        return {'items': [dict(r) if compact else self.unpack(r) for r in rows], 'total': total}
 
     def review(self, ident, fields):
         before = self.get(ident)
@@ -298,17 +391,25 @@ class Catalogue:
 
     def thumbnail(self, ident):
         global _cache_writes
-        item = self.get(ident)
+        started = time.perf_counter()
+        with self.connect() as db:
+            item = db.execute('SELECT root,path,sha256,mtime_ns,size FROM assets WHERE id=?', (ident,)).fetchone()
+        if not item: raise KeyError('Asset not found.')
         cache = self.data / 'thumbnails'
         cache.mkdir(exist_ok=True)
         dest = cache / ((item['sha256'] or f"{ident}-{item['mtime_ns']}") + '-320-v1.jpg')
         if dest.exists():
             data = dest.read_bytes()
-            try: os.utime(dest, None)
-            except OSError: pass
+            measure('thumbnail_hit', started)
             return data
         with _decode_slots:
+            if dest.exists():
+                data = dest.read_bytes()
+                measure('thumbnail_hit', started)
+                return data
+            access = time.perf_counter()
             p = self.path(item['root'], item['path']); st = p.stat()
+            measure('source_stat', access)
             if (st.st_size, st.st_mtime_ns) != (item['size'], item['mtime_ns']):
                 raise ValueError('Source changed. Rescan before preview.')
             try:
@@ -318,17 +419,26 @@ class Catalogue:
                     out = io.BytesIO(); im.convert('RGB').save(out, 'JPEG', quality=82)
             except Image.DecompressionBombError as exc:
                 raise ValueError('Image exceeds the preview safety limit.') from exc
-        data = out.getvalue()
-        temporary = cache / (str(uuid.uuid4()) + '.tmp')
-        temporary.write_bytes(data); os.replace(temporary, dest)
+            data = out.getvalue()
+            temporary = cache / (str(uuid.uuid4()) + '.tmp')
+            temporary.write_bytes(data); os.replace(temporary, dest)
         with _cache_lock:
             _cache_writes += 1
-            if _cache_writes % 100 == 0:
-                files = sorted(cache.glob('*.jpg'), key=lambda f: f.stat().st_mtime_ns)
-                size = sum(f.stat().st_size for f in files)
-                for f in files:
-                    if size <= 512 * 1024 * 1024: break
-                    try:
-                        length = f.stat().st_size; f.unlink(); size -= length
-                    except OSError: pass
+            trim = _cache_writes % 1000 == 0
+        if trim:
+            threading.Thread(target=self.trim_thumbnails, args=(cache,), daemon=True).start()
+        measure('thumbnail_generated', started)
         return data
+
+    @staticmethod
+    def trim_thumbnails(cache):
+        files = []
+        for path in cache.glob('*.jpg'):
+            try:
+                st = path.stat(); files.append((st.st_mtime_ns, st.st_size, path))
+            except OSError: pass
+        size = sum(f[1] for f in files)
+        for _, length, path in sorted(files):
+            if size <= 512 * 1024 * 1024: break
+            try: path.unlink(); size -= length
+            except OSError: pass

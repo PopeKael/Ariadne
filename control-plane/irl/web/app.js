@@ -4,7 +4,8 @@ const params = new URLSearchParams(location.search);
 const view = location.pathname.endsWith('/discover') ? 'discover' : (params.get('view') || 'browse');
 const categories = ['people','places','documents','food','nature','technology','screenshots','vehicles','receipts','other'];
 const selected = new Set(JSON.parse(sessionStorage.getItem('irl-selected') || '[]'));
-let offset=0, total=0, current=null, info={};
+let offset=0, total=0, current=null, info={}, browseRequest=0, controller=null;
+function reportTiming(name){if(params.get('perf')==='1')console.info('IRL '+name,performance.getEntriesByName(name).at(-1)?.duration.toFixed(1)+' ms');}
 const pageSize=40;
 function notice(s=''){ $('notice').textContent=s; }
 async function request(path, body){
@@ -33,10 +34,24 @@ if(!headings[view]) location.replace(base);
 $('heading').textContent=headings[view][0]; $('subtitle').textContent=headings[view][1];
 if(view==='discover') $('kicker').textContent='VRL / DISCOVER FROM IRL';
 async function browse(){
- const q=filters();q.set('offset',offset);q.set('limit',pageSize);
- const data=await request('assets?'+q); total=data.total; $('gallery').replaceChildren();
- for(const item of data.items){
-  const card=el('article',undefined,'card'), img=el('img'); img.loading='lazy'; img.alt=item.title; img.src=api+'assets/'+item.id+'/thumbnail';
+ const serial=++browseRequest, q=filters();q.set('offset',offset);q.set('limit',pageSize);q.set('sort',$('sort').value);q.set('compact','1');
+ if(controller)controller.abort();controller=new AbortController();
+ $('browse-state').textContent='Loading images…';$('gallery').replaceChildren();
+ $('prev').disabled=$('next').disabled=true;performance.mark('irl-browse-start');
+ let data;
+ try{
+  const r=await fetch(api+'assets?'+q,{signal:controller.signal});data=await r.json();
+  if(!r.ok)throw Error(data.error||r.statusText);
+ }catch(e){if(serial!==browseRequest)return;$('browse-state').textContent='Could not load images. Use Search to retry. '+e.message;$('count').textContent='';return;}
+ if(serial!==browseRequest)return;
+ total=data.total; $('gallery').replaceChildren();
+ $('browse-state').textContent=data.items.length?'':'No images match these filters.';
+ let firstLoaded=false;
+ for(const [index,item] of data.items.entries()){
+  const card=el('article',undefined,'card'), img=el('img'); img.loading=index<8?'eager':'lazy';img.decoding='async';img.alt=item.title;
+  img.onload=()=>{if(!firstLoaded){firstLoaded=true;performance.mark('irl-first-thumbnail');performance.measure('irl-first-image','irl-browse-start','irl-first-thumbnail');reportTiming('irl-first-image');}};
+  img.onerror=()=>{img.alt='Preview unavailable';img.classList.add('preview-error');};
+  img.src=api+'assets/'+item.id+'/thumbnail?v='+encodeURIComponent(item.cache_version);
   card.append(img,el('h3',item.title),el('small',`${item.format} · ${item.width?item.width+' × '+item.height:'Dimensions pending'} · ${item.status}`));
   const actions=el('div',undefined,'actions');
   if(view==='discover'){
@@ -47,6 +62,8 @@ async function browse(){
   }
   card.append(actions);$('gallery').append(card);
  }
+ performance.mark('irl-gallery-rendered');performance.measure('irl-gallery-render','irl-browse-start','irl-gallery-rendered');
+ reportTiming('irl-gallery-render');
  $('count').textContent=total?`${offset+1}–${Math.min(offset+pageSize,total)} of ${total}`:'0 results';
  $('prev').disabled=offset===0;$('next').disabled=offset+pageSize>=total;saveSelection();
 }
@@ -59,7 +76,7 @@ function filters(){
 }
 async function submitJob(body){const r=await request('jobs',body);notice('Job queued · '+r.id+' · View Bulk jobs for progress.');}
 $('find').onclick=safe(()=>{offset=0;return browse();});$('search').onkeydown=e=>{if(e.key==='Enter')$('find').click();};
-$('category').onchange=$('status').onchange=()=>{offset=0;safe(browse)();};
+$('category').onchange=$('status').onchange=$('sort').onchange=()=>{offset=0;safe(browse)();};
 $('prev').onclick=safe(()=>{offset=Math.max(0,offset-pageSize);return browse();});$('next').onclick=safe(()=>{offset+=pageSize;return browse();});
 $('scan').onclick=safe(()=>submitJob({kind:'inventory',root:view==='inbox'?'inbox':'archive'}));
 $('classify').onclick=safe(()=>submitJob({kind:'classify',ids:[...selected]}));

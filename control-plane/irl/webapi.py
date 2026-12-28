@@ -5,9 +5,10 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 
-from .catalogue import Catalogue
+from .catalogue import Catalogue, measure, performance_metrics
 from .jobs import Jobs
 
 WEB = Path(__file__).with_name('web')
@@ -60,6 +61,17 @@ def handles(path):
 
 
 def dispatch(method, url, body=None, importer=None):
+    started = time.perf_counter()
+    try:
+        return _dispatch(method, url, body, importer)
+    finally:
+        path = urlsplit(url).path
+        kind = ('thumbnail' if path.endswith('/thumbnail') else
+                'assets' if path == '/irl/api/v1/assets' else 'other')
+        measure('api_' + kind, started)
+
+
+def _dispatch(method, url, body=None, importer=None):
     parsed = urlsplit(url); path = parsed.path; query = parse_qs(parsed.query)
     get = lambda key, default='': query.get(key, [default])[0]
     if method == 'GET' and path in ('/image-reference-library', '/visual-reference-library/discover'):
@@ -73,8 +85,10 @@ def dispatch(method, url, body=None, importer=None):
     if method == 'GET' and path == '/irl/api/v1/info':
         result = {'roots': list(cat.roots), 'classification': jobs.classifier is not None, 'filing': jobs.allow_writes,
                   'cleanup': jobs.allow_cleanup}
+    elif method == 'GET' and path == '/irl/api/v1/metrics':
+        result = performance_metrics()
     elif method == 'GET' and path == '/irl/api/v1/assets':
-        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')))
+        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1')
     elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})(?:/(thumbnail|content))?', path)):
         ident, part = m.groups()
         if part == 'thumbnail': return 200, 'image/jpeg', cat.thumbnail(ident)
@@ -121,7 +135,17 @@ def handle(handler, importer=None):
             body = json.loads(handler.rfile.read(length))
             if not isinstance(body, dict): raise ValueError('JSON object required.')
         status, mime, data = dispatch(method, handler.path, body, importer)
-        if isinstance(data, bytes): handler.send_bytes(data, mime, status)
+        if isinstance(data, bytes) and urlsplit(handler.path).path.endswith('/thumbnail'):
+            # Versioned URLs permit browser reuse. The unversioned review URL
+            # remains revalidated when the catalogue changes.
+            versioned = 'v' in parse_qs(urlsplit(handler.path).query)
+            handler.send_response(status)
+            handler.send_header('Content-Type', mime)
+            handler.send_header('Content-Length', str(len(data)))
+            handler.send_header('Cache-Control', 'private, max-age=86400, immutable' if versioned else 'no-cache')
+            handler.end_headers()
+            handler.wfile.write(data)
+        elif isinstance(data, bytes): handler.send_bytes(data, mime, status)
         else: handler.send_json(data, status)
     except (ValueError, TypeError) as exc:
         handler.send_json({'error': str(exc)}, 400)
