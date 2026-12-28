@@ -126,7 +126,9 @@ class Jobs:
             rows = db.execute('''SELECT j.id,j.kind,j.state,j.created,j.updated,j.error,j.request,
              count(i.item) total, sum(CASE WHEN i.state='done' THEN 1 ELSE 0 END) done,
              sum(CASE WHEN i.state='error' THEN 1 ELSE 0 END) failed
-             FROM jobs j LEFT JOIN job_items i ON i.job_id=j.id GROUP BY j.id ORDER BY j.created DESC LIMIT 100''')
+             FROM jobs j LEFT JOIN job_items i ON i.job_id=j.id GROUP BY j.id
+             ORDER BY CASE WHEN j.state='paused' THEN 0 ELSE 1 END,
+                      CASE WHEN j.state='paused' THEN j.updated ELSE j.created END DESC LIMIT 100''')
             progress = {r['id'][4:]: r for r in registry.snapshot('irl')}
             result = []
             for row in rows:
@@ -193,7 +195,7 @@ class Jobs:
                 state = 'queued' if row['state']=='queued' else 'warning'
                 self.publish(row['id'], row['kind'], root, state,
                              'Queued' if state=='queued' else 'Paused',
-                             message='Review job details or resume.' if row['error'] and state=='warning' else '')
+                             message=(row['error'] or 'Paused by operator.') if state=='warning' else '')
             self._run_owned()
         finally:
             if owner: owner.close()

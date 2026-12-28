@@ -9,6 +9,26 @@ from PIL import IptcImagePlugin
 LIMIT = 256 * 1024
 
 
+def exif_fields(image):
+    """Extract a bounded set of useful EXIF values for display."""
+    try:
+        exif = image.getexif()
+        try: nested = exif.get_ifd(34665)
+        except (KeyError, ValueError, TypeError, OSError): nested = {}
+        names = {270:'description', 271:'make', 272:'model', 305:'software',
+                 306:'modified', 315:'artist', 33432:'copyright', 36867:'captured',
+                 36868:'digitized', 33434:'exposure', 33437:'aperture', 42036:'lens'}
+        result = {}
+        for tag, name in names.items():
+            value = exif.get(tag, nested.get(tag))
+            if isinstance(value, (str, bytes, int, float)) or (value is not None and hasattr(value, 'numerator')):
+                cleaned = text(value, 1000)
+                if cleaned: result[name] = cleaned
+        return result
+    except (OSError, ValueError, TypeError, SyntaxError):
+        return {}
+
+
 def text(value, limit=65536):
     if isinstance(value, bytes):
         value = value[:limit].decode('utf-8', errors='replace')

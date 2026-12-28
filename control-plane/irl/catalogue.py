@@ -262,7 +262,12 @@ class Catalogue:
         """Index directory facts quickly. Content verification follows separately."""
         for relative, info in entries:
             key = relative.replace('\\', '/').casefold()
-            old = db.execute('SELECT id,size,mtime_ns FROM assets WHERE root=? AND path_key=?', (root,key)).fetchone()
+            old = db.execute('SELECT id,size,mtime_ns,status FROM assets WHERE root=? AND path_key=?', (root,key)).fetchone()
+            if old and root == 'inbox' and old['status'] == 'source_removed':
+                # A reused path must never rewrite the completed transaction.
+                db.execute("""INSERT OR IGNORE INTO exceptions VALUES(?,?,?,0)""",
+                           (old['id'], 'A file has reappeared at a filed inbox path. Inspect before registering it again.', stamp()))
+                continue
             if old and (old['size'], old['mtime_ns']) == (info.st_size, info.st_mtime_ns): continue
             if old:
                 date, source = image_date({}, relative, info.st_mtime_ns)
@@ -288,6 +293,8 @@ class Catalogue:
 
     def prepare_index(self, root, relative, old=None):
         p = self.path(root, relative)
+        if root == 'inbox' and old and old['status'] == 'source_removed':
+            raise ValueError('This inbox path belongs to a completed filing. Inspect the reappeared file separately.')
         if p.suffix.lower() not in EXTENSIONS:
             raise ValueError('Unsupported image extension.')
         key = relative.replace('\\', '/').casefold()
@@ -360,24 +367,52 @@ class Catalogue:
                 '''SELECT a.id,a.root,a.path,l.relation FROM asset_links l JOIN assets a
                    ON a.id=CASE WHEN l.source_id=? THEN l.target_id ELSE l.source_id END
                    WHERE l.source_id=? OR l.target_id=?''', (ident,ident,ident))]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='operations'").fetchone():
+                result['filing_operations'] = [dict(r) for r in db.execute(
+                    'SELECT id,destination,state,updated FROM operations WHERE asset_id=? ORDER BY updated DESC', (ident,))]
+            else:
+                result['filing_operations'] = []
             result['duplicates'] = [r[0] for r in db.execute('SELECT id FROM assets WHERE sha256=? AND id<>?', (row['sha256'], ident))] if row['sha256'] else []
             return result
 
     def inspect_provenance(self, ident):
-        from .source_metadata import embedded, companions
+        from .source_metadata import embedded, companions, exif_fields
+        from operation_state import operation
+        try:
+            with operation('irl', 'Source metadata inspection', 'Verifying source metadata'):
+                return self._inspect_provenance(ident, embedded, companions, exif_fields)
+        except (OSError, ValueError) as exc:
+            with self.connect() as db:
+                row = db.execute('SELECT metadata FROM assets WHERE id=?', (ident,)).fetchone()
+                if row:
+                    metadata = json.loads(row[0])
+                    metadata['source_inspection'] = {'state':'unavailable','error':str(exc)[:500]}
+                    db.execute('UPDATE assets SET metadata=? WHERE id=?', (dump(metadata), ident))
+            raise
+
+    def _inspect_provenance(self, ident, embedded, companions, exif_fields):
         item = self.get(ident)
         source = self.content(ident)
         with Image.open(source) as im:
             facts = embedded(im)
+            facts['exif'] = exif_fields(im)
+            technical = {'width': im.width, 'height': im.height, 'format': im.format or item['format'],
+                         'sha256': digest(source)}
+        if item['sha256'] and technical['sha256'] != item['sha256']:
+            raise ValueError('Source changed during inspection.')
         facts['companions'] = companions(source)
         with self.connect() as db:
             current = db.execute('SELECT metadata FROM assets WHERE id=?', (ident,)).fetchone()
             metadata = json.loads(current[0])
-            previous = metadata.get('source_provenance') or {}
-            metadata['source_provenance'] = dict(previous, **facts)
-            db.execute('UPDATE assets SET metadata=? WHERE id=?', (dump(metadata),ident))
+            metadata['source_provenance'] = facts
+            metadata['source_inspection'] = {'state':'extracted', 'technical':technical}
+            if (dump(metadata) == current[0] and item['width'] == technical['width']
+                    and item['height'] == technical['height'] and item['format'] == technical['format']):
+                return {'state':'extracted','technical':technical,'source':facts}
+            db.execute('UPDATE assets SET metadata=?,width=?,height=?,format=?,sha256=? WHERE id=?',
+                       (dump(metadata),technical['width'],technical['height'],technical['format'],technical['sha256'],ident))
             self.event(db, 'provenance_inspected', ident, {'companions':len(facts['companions'])})
-        return facts
+        return {'state':'extracted','technical':technical,'source':facts}
 
     def search(self, q='', root='', status='', category='', offset=0, limit=40, sort='newest', compact=False,
                asset_type='', origin=''):
@@ -391,10 +426,18 @@ class Catalogue:
         if sort not in orders:
             raise ValueError('Unknown sort order.')
         where, args = [], []
+        if root == 'inbox' and not status:
+            where.append("a.status<>'source_removed'")
         for col, val in [('root', root), ('status', status)]:
             if val:
                 if col == 'status' and val == 'needs_review':
                     where.append("a.status IN ('needs_review','analysed')")
+                elif col == 'status' and val == 'ready_to_file':
+                    where.append("""a.status='reviewed' AND NOT EXISTS
+                        (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""")
+                elif col == 'status' and val == 'awaiting_cleanup':
+                    where.append("""a.status='reviewed' AND EXISTS
+                        (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""")
                 elif col == 'status' and val == 'awaiting_analysis':
                     where.append("a.status IN ('indexed','unverified') AND NOT EXISTS (SELECT 1 FROM suggestions s WHERE s.asset_id=a.id)")
                 else:
@@ -423,7 +466,7 @@ class Catalogue:
         with self.connect() as db:
             started = time.perf_counter()
             total = db.execute('SELECT count(*)' + source + clause, [*search_args,*args]).fetchone()[0]
-            fields = ("a.id,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created,"
+            fields = ("a.id,a.root,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created,"
                       "(SELECT target_id FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as' LIMIT 1) AS linked_asset") if compact else 'a.*'
             rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
                               [*search_args,*args, min(100, max(1, limit)), max(0, offset)]).fetchall()
@@ -432,6 +475,8 @@ class Catalogue:
 
     def review(self, ident, fields):
         before = self.get(ident)
+        if before['status'] == 'source_removed' or (before['root']=='inbox' and before['filing_links']):
+            raise ValueError('Filed transactions cannot be edited through the inbox.')
         title = str(fields.get('title', before['title'])).strip()[:300]
         if not title:
             raise ValueError('Title is required.')
@@ -507,15 +552,41 @@ class Catalogue:
         with self.connect() as db:
             counts = dict(db.execute("SELECT status,count(*) FROM assets WHERE root='inbox' GROUP BY status"))
             has_ops = db.execute("SELECT 1 FROM sqlite_master WHERE name='operations'").fetchone()
-            filed = db.execute("SELECT count(DISTINCT asset_id) FROM operations WHERE state IN ('indexed','retained','cleaned')").fetchone()[0] if has_ops else 0
+            filed = counts.get('source_removed',0)
             errors = db.execute('SELECT count(*) FROM exceptions WHERE resolved=0').fetchone()[0]
-            ready = db.execute("SELECT count(*) FROM assets a WHERE root='inbox' AND status='reviewed'" +
-                (" AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.asset_id=a.id AND o.state IN ('indexed','retained','cleaned'))" if has_ops else "")).fetchone()[0]
+            ready = db.execute("""SELECT count(*) FROM assets a WHERE root='inbox' AND status='reviewed'
+                AND NOT EXISTS(SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""").fetchone()[0]
             return {'awaiting_analysis':sum(counts.get(x,0) for x in ('indexed','unverified')),
                     'awaiting_review':counts.get('needs_review',0)+counts.get('analysed',0),
                     'ready_to_file':ready,
                     'filed':filed, 'exceptions':errors,
-                    'processing':sum(1 for j in __import__('operation_state').registry.snapshot('irl') if j['state'] in ('working','waiting'))}
+                    'active_inbox':sum(n for status,n in counts.items() if status != 'source_removed'),
+                    'processing':db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]}
+
+    def workflow(self):
+        """Derive the next step from durable records on every visit."""
+        summary = self.summary()
+        with self.connect() as db:
+            paused = [dict(r) for r in db.execute(
+                "SELECT id,kind,error FROM jobs WHERE state='paused' ORDER BY updated DESC")]
+            review = db.execute("""SELECT id FROM assets WHERE root='inbox'
+                AND status IN ('needs_review','analysed') ORDER BY created,id LIMIT 1""").fetchone()
+            ready = db.execute("""SELECT id FROM assets a WHERE root='inbox' AND status='reviewed'
+                AND NOT EXISTS(SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')
+                ORDER BY created,id LIMIT 1""").fetchone()
+            cleanup = db.execute("""SELECT a.id FROM assets a JOIN asset_links l ON l.source_id=a.id
+                WHERE a.root='inbox' AND a.status='reviewed' AND l.relation='filed_as' LIMIT 1""").fetchone()
+        summary['paused_jobs'] = paused
+        if review: action = {'kind':'review','asset':review[0], 'label':'Resume assisted review'}
+        elif ready: action = {'kind':'file','asset':ready[0], 'label':'Preview approved image'}
+        elif cleanup: action = {'kind':'cleanup','asset':cleanup[0], 'label':'Check filed source cleanup'}
+        elif summary['exceptions']: action = {'kind':'exceptions','label':'Inspect exceptions'}
+        elif paused: action = {'kind':'paused','job':paused[0]['id'], 'label':'Inspect paused job',
+                               'reason':paused[0]['error'] or 'Paused by operator.'}
+        elif summary['awaiting_analysis']: action = {'kind':'analyse','label':'Queue assisted analysis'}
+        else: action = {'kind':'browse','label':'Browse active Inbox'}
+        summary['next_action'] = action
+        return summary
 
     def approve_suggestions(self, ids):
         if not isinstance(ids,list) or not 1 <= len(ids) <= 100:
@@ -554,6 +625,8 @@ class Catalogue:
 
     def undo_review(self, ident):
         current = self.get(ident)
+        if current['status'] == 'source_removed' or (current['root']=='inbox' and current['filing_links']):
+            raise ValueError('Filed transactions cannot be undone through the inbox.')
         with self.connect() as db:
             rows = db.execute("SELECT seq,action,detail FROM events WHERE asset_id=? AND action IN ('reviewed','review_undone') ORDER BY seq DESC", (ident,)).fetchall()
             undone = {json.loads(r['detail'])['review_seq'] for r in rows if r['action'] == 'review_undone'}

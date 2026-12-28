@@ -96,15 +96,15 @@ def _dispatch(method, url, body=None, importer=None):
         mime, data = resource(path[1:])
         return 200, mime, data
     if method == 'GET' and path in ('/image-reference-library', '/visual-reference-library/discover'):
-        return 200, 'text/html; charset=utf-8', (WEB / 'index.html').read_bytes()
+        return 200, 'text/html; charset=utf-8', (WEB / 'index_v2.html').read_bytes()
     if method == 'GET' and path in ('/irl-ui.js', '/irl-ui.css'):
-        name = 'app.js' if path.endswith('.js') else 'style.css'
+        name = 'app_v2.js' if path.endswith('.js') else 'style_v2.css'
         return 200, ('text/javascript' if name.endswith('.js') else 'text/css') + '; charset=utf-8', (WEB / name).read_bytes()
     cat, jobs = instance()
     body = body or {}
     result = None
     if method == 'GET' and path == '/irl/api/v1/info':
-        result = {'readiness_version':1, 'roots': list(cat.roots), 'classification': jobs.classifier is not None, 'filing': jobs.allow_writes,
+        result = {'readiness_version':2, 'roots': list(cat.roots), 'classification': jobs.classifier is not None, 'filing': jobs.allow_writes,
                   'cleanup': jobs.allow_cleanup, 'unattended':jobs.allow_unattended}
     elif method == 'GET' and path == '/irl/api/v1/metrics':
         result = performance_metrics()
@@ -117,7 +117,7 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'POST' and path == '/irl/api/v1/approve':
         result = cat.approve_suggestions(body.get('ids'))
     elif method == 'GET' and path == '/irl/api/v1/summary':
-        result = cat.summary()
+        result = cat.workflow()
     elif method == 'GET' and path == '/irl/api/v1/exceptions':
         with cat.connect() as db:
             result = [dict(r) for r in db.execute('SELECT asset_id,reason,updated FROM exceptions WHERE resolved=0 ORDER BY updated DESC LIMIT 100')]
@@ -145,7 +145,7 @@ def _dispatch(method, url, body=None, importer=None):
         result = cat.inspect_provenance(m[1])
     elif method == 'GET' and path == '/irl/api/v1/operations':
         with cat.connect() as db:
-            count = db.execute("SELECT count(*) FROM assets WHERE root='inbox'").fetchone()[0]
+            count = db.execute("SELECT count(*) FROM assets WHERE root='inbox' AND status<>'source_removed'").fetchone()[0]
             ack = {r[0]:r[1] for r in db.execute('SELECT operation_id,revision FROM acknowledgements')}
         result = {'items': [r for r in operation_rows(cat) if str(ack.get(r['id'])) != r['ack_token']], 'inbox_total': count}
     elif method == 'POST' and path == '/irl/api/v1/acknowledge':
