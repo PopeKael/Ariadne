@@ -81,7 +81,7 @@ async function browse(){
   img.onerror=()=>{img.alt='Preview unavailable';img.classList.add('preview-error');};
   img.src=api+'assets/'+item.id+'/thumbnail?v='+encodeURIComponent(item.cache_version);
   const thumb=el('button',undefined,'rv-thumb');thumb.type='button';thumb.setAttribute('aria-label','View original: '+item.title);thumb.append(img);
-  thumb.onclick=()=>ReferenceViewer.open({url:api+'assets/'+item.id+'/original',title:item.title});
+  thumb.onclick=()=>ReferenceViewer.open({source:api+'assets/'+item.id+'/original',metadata:{title:item.title},errorHint:'Check the KStore connection.'});
   card.append(thumb,el('h3',item.title),el('small',`${item.format} · ${item.width?item.width+' × '+item.height:'Dimensions pending'} · ${item.status}`));
   const actions=el('div',undefined,'actions');
   if(view==='discover'){
@@ -128,7 +128,7 @@ $('file').onclick=safe(()=>{if(confirm('Copy reviewed inbox images to the config
 async function loadReview(id){
  const a=await request('assets/'+id);current=id;$('review').hidden=false;
  if(reviewViewer)reviewViewer.destroy();
- reviewViewer=ReferenceViewer.mount($('review-viewer'),{url:api+'assets/'+id+'/original',title:a.title});
+ reviewViewer=ReferenceViewer.mount($('review-viewer'),{source:api+'assets/'+id+'/original',metadata:{title:a.title},errorHint:'Check the KStore connection.'});
  $('review-back').href=returnURL();$('review-back').textContent=params.get('from')==='browse'?'Back to archive':'Back to queue';
  $('facts').textContent=`${a.path} · ${a.width} × ${a.height} · ${a.format}`;
  const s=a.suggestion||{};$('suggestion').textContent=a.suggestion?`Model suggestion · confidence ${s.confidence??'unknown'} · ${(s.alternatives||[]).map(x=>JSON.stringify(x)).join(', ')}`:'No model suggestion. Edit manually.';

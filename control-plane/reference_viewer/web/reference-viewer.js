@@ -1,4 +1,4 @@
-/* Library-independent viewer. URLs must point to original-content endpoints. */
+/* Standalone viewer. The caller supplies a full-resolution source and display metadata. */
 (() => {
   "use strict";
   const make = (tag, cls, text) => {
@@ -8,10 +8,12 @@
     return el;
   };
   class Viewer {
-    constructor(host, {url, title = "Image"}) {
+    constructor(host, {source, metadata = {}, errorHint = ""}) {
+      if (!source) throw new TypeError("An image source is required.");
       this.host = host;
-      this.url = url;
-      this.title = title;
+      this.source = source;
+      this.errorHint = errorHint;
+      const title = metadata.title || "Image";
       this.scale = 1; this.x = 0; this.y = 0; this.fitMode = true;
       this.root = make("div", "rv-viewer");
       this.root.tabIndex = 0;
@@ -34,7 +36,11 @@
       this.fullButton = button("Fullscreen", () => this.fullscreen());
       this.readout = make("span", "rv-readout");
       this.bar.append(this.readout);
-      this.root.append(this.stage, this.bar); host.replaceChildren(this.root);
+      this.root.append(this.stage, this.bar);
+      const details = [metadata.title, metadata.description, ...Object.entries(metadata.fields || {})
+        .map(([label, value]) => label + ": " + String(value))].filter(Boolean);
+      if (details.length) this.root.append(make("div", "rv-metadata", details.join(" · ")));
+      host.replaceChildren(this.root);
       this.stage.addEventListener("wheel", e => {
         if (!this.image.naturalWidth) return;
         e.preventDefault();
@@ -73,13 +79,18 @@
       this.controller = new AbortController();
       this.status.hidden = false; this.status.textContent = "Loading original image…";
       try {
-        const response = await fetch(this.url, {signal:this.controller.signal});
-        if (!response.ok) {
-          let message = "";
-          try { message = (await response.json()).error || ""; } catch (_) {}
-          throw Error(message || "Source returned HTTP " + response.status);
+        let blob;
+        if (this.source instanceof Blob) {
+          blob = this.source;
+        } else {
+          const response = await fetch(this.source, {signal:this.controller.signal});
+          if (!response.ok) {
+            let message = "";
+            try { message = (await response.json()).error || ""; } catch (_) {}
+            throw Error(message || "Source returned HTTP " + response.status);
+          }
+          blob = await response.blob();
         }
-        const blob = await response.blob();
         if (this.objectURL) URL.revokeObjectURL(this.objectURL);
         this.objectURL = URL.createObjectURL(blob);
         this.image.onload = () => {
@@ -93,7 +104,7 @@
     }
     error(message) {
       this.status.hidden = false;
-      this.status.replaceChildren(make("span", "", "Could not load the original. Check the source or KStore connection. " + message + " "));
+      this.status.replaceChildren(make("span", "", "Could not load the image. " + this.errorHint + " " + message + " "));
       const retry = make("button", "", "Retry"); retry.type = "button";
       retry.onclick = () => this.load(); this.status.append(retry);
     }
