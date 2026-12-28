@@ -179,18 +179,43 @@ def is_reparse(path):
 
 
 _thumbnails = BatchActivity('irl', 'IRL thumbnails', 'Generating thumbnails')
+_schema_objects = set(re.findall(r'CREATE (?:VIRTUAL )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)', SCHEMA))
+_schema_objects.update(('assets_browse_date', 'assets_browse_created', 'assets_browse_title'))
 
 
 class Catalogue:
     def __init__(self, data, roots):
+        started = time.perf_counter()
         self.data = Path(data).resolve()
         self.data.mkdir(parents=True, exist_ok=True)
         self.roots = {k: Path(v).absolute() for k, v in roots.items()}
         self.db = self.data / 'catalogue.sqlite3'
+        try:
+            self.initialize()
+        finally:
+            measure('catalogue_initialization', started)
+
+    @staticmethod
+    def schema_ready(db):
+        # An established WAL catalogue can be browsed while another writer
+        # hashes or indexes images. Do not acquire a write lock just to seed
+        # already-present defaults on the first HTTP request.
+        objects = {r[0] for r in db.execute('SELECT name FROM sqlite_master')}
+        if not _schema_objects.issubset(objects):
+            return False
+        subjects = {r[0].casefold() for r in db.execute('SELECT name FROM taxonomy')}
+        if not set(SUBJECTS).issubset(subjects):
+            return False
+        return (bool(db.execute('SELECT 1 FROM detail_search LIMIT 1').fetchone())
+                or not db.execute('SELECT 1 FROM asset_details LIMIT 1').fetchone())
+
+    def initialize(self):
         with self.connect() as db:
             version = db.execute('PRAGMA user_version').fetchone()[0]
             if version not in (0, 1, 2):
                 raise ValueError('Unsupported IRL database version.')
+            if version == 2 and self.schema_ready(db):
+                return
             db.executescript(SCHEMA)
             if version < 2:
                 # Build the ordering keys once using catalogue facts only.
@@ -210,6 +235,9 @@ class Catalogue:
                     db.execute('CREATE INDEX assets_browse_created ON assets(root,created DESC,id DESC)')
                     db.execute('CREATE INDEX assets_browse_title ON assets(root,title COLLATE NOCASE,id)')
                     db.execute('PRAGMA user_version=2')
+            db.execute('CREATE INDEX IF NOT EXISTS assets_browse_date ON assets(root,image_date DESC,id DESC)')
+            db.execute('CREATE INDEX IF NOT EXISTS assets_browse_created ON assets(root,created DESC,id DESC)')
+            db.execute('CREATE INDEX IF NOT EXISTS assets_browse_title ON assets(root,title COLLATE NOCASE,id)')
             db.executemany('INSERT OR IGNORE INTO taxonomy(name) VALUES(?)', ((x,) for x in SUBJECTS))
             if not db.execute('SELECT 1 FROM detail_search LIMIT 1').fetchone():
                 db.execute('INSERT INTO detail_search(rowid,id,terms) SELECT rowid,asset_id,details FROM asset_details')
@@ -540,11 +568,15 @@ class Catalogue:
         order = 'hits.score,a.id' if searching and sort == 'relevance' else orders[sort]
         with self.connect() as db:
             started = time.perf_counter()
+            count_started = time.perf_counter()
             total = db.execute('SELECT count(*)' + source + clause, [*search_args,*args]).fetchone()[0]
+            measure('browse_sql_count', count_started)
             fields = ("a.id,a.root,a.path,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created,"
                       "(SELECT target_id FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as' LIMIT 1) AS linked_asset") if compact else 'a.*'
+            page_started = time.perf_counter()
             rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
                               [*search_args,*args, min(100, max(1, limit)), max(0, offset)]).fetchall()
+            measure('browse_sql_page', page_started)
             measure('browse_sql', started)
         items = [dict(r) if compact else self.unpack(r) for r in rows]
         if compact:

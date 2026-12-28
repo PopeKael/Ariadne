@@ -9,6 +9,7 @@ let pageKey='', pageReady=false;
 let reviewViewer=null, restoreScroll=null;
 let restoredSelection=false, submittingAnalysis=false, monitorTimer=null, monitorId=null;
 let latestOperations=[], gallerySignature='';
+let selectionSignature='', previewSerial=0;
 const legacyDismissed=new Set();
 function rememberBrowse(){
  const state={url:location.pathname+location.search,offset,scroll:window.scrollY,
@@ -103,18 +104,33 @@ async function browse(preserve=false){
  }
  pageReady=false;$('select-all').disabled=true;updateBatchActions();
  $('gallery').setAttribute('aria-busy','true');
- if(controller)controller.abort();controller=new AbortController();
+ const initial=window.irlInitialPage;window.irlInitialPage=null;
+ if(controller)controller.abort();
+ if(initial&&initial.key!==key)initial.controller.abort();
+ controller=initial?.key===key?initial.controller:new AbortController();
+ const signal=controller.signal;
  const scroll=window.scrollY;
  $('browse-state').textContent=preserve?'Updating images…':'Loading images…';if(!preserve)$('gallery').replaceChildren();
  $('prev').disabled=$('next').disabled=true;performance.mark('irl-browse-start');
  window.irlMark?.('catalogue-request-start');
  let data;
  try{
-  const initial=window.irlInitialPage;window.irlInitialPage=null;
-  const r=(initial?.key===key?await initial.promise:null)||await fetch(api+'assets?'+q,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(12000)])});
-  if(r.error)throw r.error;
-  window.irlMark?.('catalogue-headers');data=await r.json();window.irlMark?.('catalogue-parsed');
-  if(!r.ok)throw Error(data.error||r.statusText);
+  for(let attempt=0;attempt<2;attempt++){
+   try{
+    const r=(attempt===0&&initial?.key===key?await initial.promise:null)||
+     await fetch(api+'assets?'+q,{signal:AbortSignal.any([signal,AbortSignal.timeout(12000)])});
+    if(r.error)throw r.error;
+    window.irlMark?.('catalogue-headers');data=await r.json();window.irlMark?.('catalogue-parsed');
+    if(!r.ok){if(r.status===503)throw new TypeError(data.error||'Catalogue unavailable.');
+     throw Error(data.error||r.statusText);}
+    break;
+   }catch(e){
+    if(attempt||serial!==browseRequest||signal.aborted||!['TypeError','TimeoutError'].includes(e.name))throw e;
+    $('browse-state').textContent='Catalogue is starting. Retrying…';
+    window.irlMark?.('catalogue-retry');
+    await new Promise(resolve=>setTimeout(resolve,250));
+   }
+  }
  }catch(e){if(serial!==browseRequest)return;
   if(preserve&&$('gallery').childElementCount){
    $('gallery').setAttribute('aria-busy','false');pageReady=true;
@@ -190,19 +206,40 @@ function filters(){
  if(view==='review')q.set('status','needs_review'); else if($('status').value)q.set('status',$('status').value);
  return q;
 }
+function selectionGroups(items){
+ const groups={analysis:[],review:[],filing:[],other:[]};
+ for(const item of items){
+  if(['indexed','unverified'].includes(item.status))groups.analysis.push(item.id);
+  else if(['needs_review','analysed'].includes(item.status))groups.review.push(item.id);
+  else if(item.root==='inbox'&&item.status==='reviewed'&&!item.linked_asset)groups.filing.push(item.id);
+  else groups.other.push(item.id);
+ }
+ return groups;
+}
 function updateBatchActions(){
  const items=[...selected].map(id=>selectionInfo.get(id)).filter(Boolean);
  const complete=pageReady&&items.length===selected.size&&items.length>0;
  const every=fn=>complete&&items.every(fn);
- const eligible=complete?items.filter(x=>['indexed','unverified'].includes(x.status)):[];
- $('classify').hidden=view==='discover';
- $('classify').disabled=!info.classification||!eligible.length||submittingAnalysis;
- $('classify').textContent=eligible.length?'Analyse selected ('+eligible.length+')':'Analyse selected';
- $('classify').title=!info.classification?'Local analysis is unavailable.':!eligible.length?'Select images awaiting analysis.':'Queue assisted analysis without filing.';
+ const groups=selectionGroups(complete?items:[]);
+ const signature=[...selected].sort().join(',');
+ if(signature!==selectionSignature){selectionSignature=signature;previewSerial++;$('plan-results').replaceChildren();}
+ const counts=[['analysis','awaiting analysis'],['review','awaiting review'],['filing','awaiting filing'],['other','other']];
+ $('selected').textContent=selected.size+' selected'+(complete?counts.filter(([key])=>groups[key].length)
+  .map(([key,label])=>' · '+groups[key].length+' '+label).join(''):'');
+ $('clear').disabled=!selected.size;
+ for(const [id,key,label,available] of [
+  ['classify','analysis','Analyse selected',!!info.classification&&!submittingAnalysis],
+  ['review-selected','review','Review selected',true],
+  ['plan-selected','filing','Preview filing',true]]){
+  const button=$(id), n=groups[key].length;
+  button.hidden=view==='discover'||(selected.size>0&&!n);
+  button.disabled=!complete||!n||!available;
+  button.textContent=label+(n?' ('+n+')':'');
+ }
+ $('classify').title=!info.classification?'Local analysis is unavailable.':'Analyse only images awaiting analysis.';
  $('file').hidden=!info.filing||!every(x=>x.root==='inbox'&&x.status==='reviewed'&&!x.linked_asset);
  $('cleanup').hidden=!info.cleanup||!every(x=>x.root==='inbox'&&x.status==='reviewed'&&!!x.linked_asset);
  $('approve-selected').hidden=!every(x=>x.root==='inbox'&&['needs_review','analysed'].includes(x.status));
- $('plan-selected').hidden=!every(x=>x.root==='inbox'&&x.status==='reviewed');
  $('import-selected').hidden=!complete;
 }
 function goStatus(status,clearFilters=false){
@@ -304,11 +341,15 @@ $('approve-selected').onclick=safe(async()=>{
   const r=await request('approve',{ids});selected.clear();saveSelection();notice(r.approved.length+' suggestions approved.');lastSummary=0;await summary();await browse(true);
  }});
 $('plan-selected').onclick=safe(async()=>{
- const ids=[...selected];if(!ids.length||ids.length>100)throw Error('Select 1–100 inbox images.');
+ const ids=selectionGroups([...selected].map(id=>selectionInfo.get(id)).filter(Boolean)).filing;
+ if(!pageReady||!ids.length)return;
+ const serial=++previewSerial;
  const target=$('plan-results');target.replaceChildren();
- for(const id of ids){try{const a=await request('assets/'+id),p=await request('assets/'+id+'/filing-plan');
-  target.append(el('p',a.path+' · '+a.title+' → '+p.relative+' · '+p.date_source+(p.duplicate?' · existing canonical copy':'')));
- }catch(e){target.append(el('p',id+' · '+e.message));}}
+ target.append(el('strong','Filing preview · '+ids.length+' images'));
+ for(const id of ids){try{const p=await request('assets/'+id+'/filing-plan');
+  if(serial!==previewSerial)return;
+  target.append(el('p',(selectionInfo.get(id)?.title||id)+' → '+p.relative+' · '+p.date_source+(p.duplicate?' · existing canonical copy':'')));
+ }catch(e){if(serial!==previewSerial)return;target.append(el('p',id+' · '+e.message));}}
 });
 let lastSummary=0;
 async function summary(){
@@ -406,6 +447,14 @@ $('classify').onclick=safe(async()=>{
  }catch(e){$('analysis-status').textContent='Could not confirm submission. Check Bulk jobs before retrying. '+e.message;throw e;}
  finally{submittingAnalysis=false;updateBatchActions();}
 });
+$('review-selected').onclick=safe(()=>{
+ if(!pageReady)return;
+ const ids=selectionGroups([...selected].map(id=>selectionInfo.get(id)).filter(Boolean)).review;
+ if(!ids.length)return;
+ sessionStorage.setItem('irl-review-selection',JSON.stringify(ids));
+ rememberBrowse();
+ location.href=base+'?view=review&asset='+ids[0]+'&from=browse&selection=review';
+});
 $('clear').onclick=safe(()=>{selected.clear();saveSelection();return browse();});
 $('select-all').onclick=safe(async()=>{
  if(!pageReady)return;
@@ -435,6 +484,11 @@ async function loadReview(id){
  $('approved-actions').hidden=!reviewed&&!completed;
  $('review-fields').hidden=reviewed||completed;
  $('save-review').hidden=$('save-next').hidden=reviewed||completed;
+ if(params.get('selection')==='review'){
+  let ids=[];try{ids=JSON.parse(sessionStorage.getItem('irl-review-selection')||'[]');}catch(_){}
+  $('save-next').hidden=reviewed||completed||ids.indexOf(id)<0||ids.indexOf(id)>=ids.length-1;
+  $('save-next').textContent='Save and next selected';
+ }
  $('undo-review').hidden=completed||!reviewed||filed;
  $('edit-reviewed').hidden=completed||filed;
  $('inspect-metadata').hidden=completed;
@@ -568,7 +622,13 @@ async function saveReview(){const sub=$('subcategory').value.trim().replaceAll('
   details:{asset_type:$('review-type').value,origin:$('review-origin').value,origin_basis:$('origin-basis').value,origin_evidence:$('origin-notes').value,
    secondary_categories:csv('secondary'),collections:csv('collections'),entities:csv('entities')}});}
 $('review-form').onsubmit=e=>{e.preventDefault();safe(async()=>{await saveReview();location.href=returnURL();})();};
-$('save-next').onclick=safe(async()=>{await saveReview();const q=new URLSearchParams({status:'needs_review',root:'inbox',limit:1});
+$('save-next').onclick=safe(async()=>{await saveReview();
+ if(params.get('selection')==='review'){
+  let ids=[];try{ids=JSON.parse(sessionStorage.getItem('irl-review-selection')||'[]');}catch(_){}
+  const next=ids[ids.indexOf(current)+1];
+  location.href=next?base+'?view=review&asset='+next+'&from=browse&selection=review':returnURL();return;
+ }
+ const q=new URLSearchParams({status:'needs_review',root:'inbox',limit:1});
  const next=(await request('assets?'+q)).items[0];if(next){history.replaceState(null,'',base+'?view=review&asset='+next.id);await loadReview(next.id);}else location.href=base+'?view=review';});
 $('inspect-metadata').onclick=safe(async()=>{
  const b=$('inspect-metadata');b.disabled=true;$('inspection-status').textContent='Inspecting source and companion metadata…';

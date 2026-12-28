@@ -51,7 +51,9 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
  const view=p.get('view')||'browse';
  if(['browse','inbox'].includes(view)&&[...p.keys()].every(k=>['view','perf'].includes(k))){
   const key='q=&category=&root='+(view==='inbox'?'inbox':'archive')+'&offset=0&limit=40&sort=newest&compact=1';
-  window.irlInitialPage={key,promise:fetch('/irl/api/v1/assets?'+key,{signal:AbortSignal.timeout(12000)}).catch(error=>({error}))};
+  const controller=new AbortController();
+  window.irlInitialPage={key,controller,promise:fetch('/irl/api/v1/assets?'+key,
+   {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(12000)])}).catch(error=>({error}))};
  }
 }
 </script>
@@ -76,10 +78,10 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
  <select id="type-filter" aria-label="Asset type"><option value="">All asset types</option></select>
  <select id="origin-filter" aria-label="Origin"><option value="">All origins</option></select>
  </div></details></div>
- <div class="actions selection-bar"><button id="select-all" disabled>Select all on page</button><button id="clear">Clear selection</button><span id="selected" role="status">0 selected</span><button id="classify" class="primary" disabled>Analyse selected</button></div>
+ <div class="actions selection-bar"><button id="select-all" disabled>Select all on page</button><button id="clear" disabled>Clear selection</button><span id="selected" role="status">0 selected</span><button id="classify" class="primary" disabled>Analyse selected</button><button id="review-selected" class="primary" disabled>Review selected</button><button id="plan-selected" class="primary" disabled>Preview filing</button></div>
  <div id="analysis-monitor" class="panel" hidden><div id="analysis-status" role="status" aria-live="polite"></div><progress id="analysis-progress" hidden></progress><div id="analysis-controls" class="actions"></div><div id="analysis-results"></div></div>
  <details id="batch-actions"><summary>More actions</summary><div class="actions"><button id="scan">Scan this source</button><button id="file">File reviewed selection</button><button id="cleanup" hidden>Clean up filed inbox copies</button>
- <button id="approve-selected">Approve selected suggestions</button><button id="plan-selected">Preview filing destinations</button><button id="import-selected">Add selected to VRL</button></div>
+ <button id="approve-selected">Approve selected suggestions</button><button id="import-selected">Add selected to VRL</button></div>
  <details id="rules" hidden><summary>Autonomous classification rules</summary><label>Minimum confidence (0.9–1)<input id="threshold" type="number" min="0.9" max="1" step="0.01" value="0.95"></label><label>Accepted category<select id="allowed-category"></select></label><button id="auto">Run selected with these rules</button></details>
  </details><div id="plan-results" role="status"></div>
 <div id="results-heading" tabindex="-1"><strong id="filter-label"></strong></div><p id="browse-state" role="status" aria-live="polite">Loading images…</p><div id="gallery" class="gallery"></div><div class="pager"><button id="prev">Previous</button><span id="count"></span><button id="next">Next</button></div>
