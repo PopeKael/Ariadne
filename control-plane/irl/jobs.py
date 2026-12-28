@@ -192,6 +192,9 @@ class Jobs:
             if not job: raise KeyError('Job not found.')
             errors = [dict(r) for r in db.execute("SELECT item,error FROM job_items WHERE job_id=? AND state='error' ORDER BY item LIMIT 100", (ident,))]
             data = dict(job)
+            counts = dict(db.execute('SELECT state,count(*) FROM job_items WHERE job_id=? GROUP BY state', (ident,)))
+            data['total'] = sum(counts.values())
+            data['done'] = counts.get('done', 0) + counts.get('error', 0)
             data['status_info'] = describe(data['state'],data['error'],
                 superseded=data['state']=='paused' and superseded(db,ident,data['kind']))
             return {'job':data, 'errors':errors}

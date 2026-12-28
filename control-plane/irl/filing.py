@@ -5,9 +5,11 @@ import os
 import shutil
 import uuid
 import hashlib
+import time
 
 from .catalogue import digest, dump, stamp
 from .filing_policy import proposal
+from .diagnostics import event as diagnostic
 
 
 @contextmanager
@@ -61,6 +63,7 @@ def remove_verified(path, expected):
 
 
 def plan_asset(catalogue, ident, preview=False):
+    started = time.perf_counter()
     item = catalogue.get(ident)
     if item['root'] != 'inbox': raise ValueError('Only inbox assets may be filed.')
     if preview and item['status'] in ('needs_review','analysed') and item.get('suggestion'):
@@ -68,13 +71,16 @@ def plan_asset(catalogue, ident, preview=False):
         s = item['suggestion']
         item['category'] = s.get('category','')
         item['details'] = dict(item.get('details') or {}, asset_type=inferred_type(item))
+    diagnostic('plan-catalogue', elapsed_ms=round((time.perf_counter()-started)*1000, 2))
     plan = proposal(catalogue, item, item.get('details'))
+    diagnostic('plan-proposal', elapsed_ms=round((time.perf_counter()-started)*1000, 2))
     with catalogue.connect() as db:
         matches = db.execute("SELECT path FROM assets WHERE root='archive' AND sha256=? ORDER BY path_key",
                              (item['sha256'],)).fetchall() if item['sha256'] else []
     for match in matches:
         path = catalogue.path('archive', match['path'])
         if path.is_file() and digest(path) == item['sha256']:
+            diagnostic('plan-verified-duplicate', elapsed_ms=round((time.perf_counter()-started)*1000, 2))
             return dict(plan, relative=match['path'], filename=path.name, duplicate=True)
     relative = plan['relative']
     p = Path(relative)
@@ -82,6 +88,7 @@ def plan_asset(catalogue, ident, preview=False):
         candidate = relative if number == 1 else (p.parent / (p.stem + '-' + str(number) + p.suffix)).as_posix()
         dest = catalogue.path('archive', candidate)
         if not dest.exists() or digest(dest) == item['sha256']:
+            diagnostic('plan-destination', elapsed_ms=round((time.perf_counter()-started)*1000, 2))
             return dict(plan, relative=candidate, filename=dest.name, duplicate=dest.exists())
     raise ValueError('Too many filename collisions.')
 

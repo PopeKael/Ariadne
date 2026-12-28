@@ -4,12 +4,24 @@ const params = new URLSearchParams(location.search);
 const view = location.pathname.endsWith('/discover') ? 'discover' : (params.get('view') || 'browse');
 const categories = ['people','places','documents','food','nature','technology','screenshots','vehicles','receipts','other'];
 const selected = new Set();
-let offset=0, total=0, current=null, info={}, browseRequest=0, controller=null;
+let offset=0, total=0, current=null, currentRoot=null, info={}, browseRequest=0, controller=null;
 let pageKey='', pageReady=false;
 let reviewViewer=null, restoreScroll=null;
 let restoredSelection=false, submittingAnalysis=false, monitorTimer=null, monitorId=null;
 let latestOperations=[], gallerySignature='';
 let selectionSignature='', previewSerial=0;
+let infoReady=false;
+function markGalleryReady(){
+ if(pageReady&&infoReady)window.irlMark?.('controls-usable');
+ requestAnimationFrame(()=>requestAnimationFrame(()=>{
+  const images=[...$('gallery').querySelectorAll('img')].filter(img=>{
+   const r=img.getBoundingClientRect();return r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth;
+  });
+  if(images.length&&images.every(img=>img.complete))window.irlMark?.('visible-gallery-complete');
+ }));
+}
+document.addEventListener('load',e=>{if(e.target.tagName==='IMG'&&e.target.closest('#gallery'))markGalleryReady();},true);
+document.addEventListener('error',e=>{if(e.target.tagName==='IMG'&&e.target.closest('#gallery'))markGalleryReady();},true);
 const legacyDismissed=new Set();
 function rememberBrowse(){
  const state={url:location.pathname+location.search,offset,scroll:window.scrollY,
@@ -38,6 +50,7 @@ function restoreBrowse(){
  offset=state.offset||0;restoreScroll=state.scroll||0;
 }
 function returnURL(){
+ if(params.get('from')==='approved')return base+'?view=inbox&status=ready_to_file';
  if(params.get('from')!=='browse')return base+'?view=review';
  try{
   const s=JSON.parse(sessionStorage.getItem('irl-return')||'null');
@@ -51,8 +64,8 @@ function returnURL(){
 function reportTiming(name){if(params.get('perf')==='1')console.info('IRL '+name,performance.getEntriesByName(name).at(-1)?.duration.toFixed(1)+' ms');}
 const pageSize=40;
 function notice(s=''){ $('notice').textContent=s; }
-async function request(path, body){
- const options={signal:AbortSignal.timeout(body===undefined?15000:30000)};
+async function request(path, body, timeout=body===undefined?15000:30000){
+ const options={signal:AbortSignal.timeout(timeout)};
  if(body!==undefined)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
  const r=await fetch(api+path,options);
  const data=await r.json(); if(!r.ok) throw Error(data.error||r.statusText); return data;
@@ -150,7 +163,7 @@ async function browse(preserve=false){
   pageReady=true;$('gallery').setAttribute('aria-busy','false');
   $('browse-state').textContent='';$('select-all').disabled=!selectionInfo.size;
   $('prev').disabled=offset===0;$('next').disabled=offset+pageSize>=total;
-  updateBatchActions();return;
+  updateBatchActions();markGalleryReady();return;
  }
  gallerySignature=signature;
  total=data.total; $('gallery').replaceChildren();
@@ -193,7 +206,7 @@ async function browse(preserve=false){
  const eligible=new Set(data.items.filter(x=>x.status!=='source_removed').map(x=>x.id));
  for(const id of selected)if(!eligible.has(id))selected.delete(id);
  pageReady=true;$('select-all').disabled=!eligible.size;$('gallery').setAttribute('aria-busy','false');
- saveSelection();updateBatchActions();
+ saveSelection();updateBatchActions();markGalleryReady();
  if(preserve)requestAnimationFrame(()=>window.scrollTo(0,scroll));
  if(restoreScroll!==null){const y=restoreScroll;restoreScroll=null;requestAnimationFrame(()=>window.scrollTo(0,y));}
 }
@@ -222,7 +235,7 @@ function updateBatchActions(){
  const every=fn=>complete&&items.every(fn);
  const groups=selectionGroups(complete?items:[]);
  const signature=[...selected].sort().join(',');
- if(signature!==selectionSignature){selectionSignature=signature;previewSerial++;$('plan-results').replaceChildren();}
+ if(signature!==selectionSignature){selectionSignature=signature;previewSerial++;$('plan-results').replaceChildren();$('plan-results').hidden=true;}
  const counts=[['analysis','awaiting analysis'],['review','awaiting review'],['filing','awaiting filing'],['other','other']];
  $('selected').textContent=selected.size+' selected'+(complete?counts.filter(([key])=>groups[key].length)
   .map(([key,label])=>' · '+groups[key].length+' '+label).join(''):'');
@@ -230,14 +243,13 @@ function updateBatchActions(){
  for(const [id,key,label,available] of [
   ['classify','analysis','Analyse selected',!!info.classification&&!submittingAnalysis],
   ['review-selected','review','Review selected',true],
-  ['plan-selected','filing','Preview filing',true]]){
+  ['plan-selected','filing','Preview filing',!!info.filing]]){
   const button=$(id), n=groups[key].length;
   button.hidden=view==='discover'||(selected.size>0&&!n);
   button.disabled=!complete||!n||!available;
   button.textContent=label+(n?' ('+n+')':'');
  }
  $('classify').title=!info.classification?'Local analysis is unavailable.':'Analyse only images awaiting analysis.';
- $('file').hidden=!info.filing||!every(x=>x.root==='inbox'&&x.status==='reviewed'&&!x.linked_asset);
  $('cleanup').hidden=!info.cleanup||!every(x=>x.root==='inbox'&&x.status==='reviewed'&&!!x.linked_asset);
  $('approve-selected').hidden=!every(x=>x.root==='inbox'&&['needs_review','analysed'].includes(x.status));
  $('import-selected').hidden=!complete;
@@ -340,16 +352,63 @@ $('approve-selected').onclick=safe(async()=>{
  if(confirm('Approve the selected existing suggestions without repeating analysis?')){
   const r=await request('approve',{ids});selected.clear();saveSelection();notice(r.approved.length+' suggestions approved.');lastSummary=0;await summary();await browse(true);
  }});
-$('plan-selected').onclick=safe(async()=>{
+async function appendNextFilingTask(target){
+ try{
+  const next=(await request('summary')).next_action;
+  if(!next)return;
+  const href=next.asset?base+'?view=review&asset='+next.asset+'&from=approved':
+   next.kind==='paused'?base+'?view=jobs&job='+next.job:
+   base+'?view=inbox'+(next.kind==='analyse'?'&status=awaiting_analysis':'');
+  target.append(link(next.kind==='cleanup'?'Review retained Inbox copy':next.label,href));
+ }catch(_){target.append(link('Open active Inbox',base+'?view=inbox'));}
+}
+async function monitorFiling(id){
+ const box=$('filing-monitor');box.hidden=false;
+ for(;;){
+  let d;try{d=await request('jobs/'+id);}catch(e){box.textContent='Could not check filing status. Open Bulk jobs. '+e.message;return;}
+  const j=d.job;box.textContent='Filing and indexing · '+(j.done||0)+' / '+(j.total||0)+' · '+j.state;
+  if(!['queued','running'].includes(j.state)){
+   sessionStorage.removeItem('irl-filing-job');
+   box.append(el('p',d.errors.length?'Filing needs attention: '+d.errors.map(x=>x.error).join(' · '):
+    j.state==='completed'?'Archive copy verified and indexed. Inbox source retained.':'Filing '+j.state+'. Check Bulk jobs.'));
+   box.append(link('Open archive',base+'?view=browse'),link('Bulk jobs',base+'?view=jobs'));
+   if(j.state==='completed'&&!d.errors.length)await appendNextFilingTask(box);
+   if(view==='inbox')await browse(true);return;
+  }
+  await new Promise(resolve=>setTimeout(resolve,1200));
+ }
+}
+async function showFilingPreview(ids){
+ if(!info.filing||!ids.length)return;
+ const serial=++previewSerial, box=$('plan-results');box.hidden=false;box.replaceChildren();
+ box.append(el('h2','Filing preview'),el('p','Checking proposed destinations. Inbox originals will be retained.'));
+ const rows=el('div'), actions=el('div',undefined,'actions');
+ const confirmButton=el('button','Confirm filing ('+ids.length+')','primary');confirmButton.disabled=true;
+ const cancel=el('button','Cancel preview');cancel.onclick=()=>{previewSerial++;box.hidden=true;box.replaceChildren();};
+ actions.append(confirmButton,cancel);box.append(rows,actions);box.scrollIntoView({block:'nearest'});
+ let valid=true;
+ for(const id of ids){
+  const line=el('p',(selectionInfo.get(id)?.title||'Approved image')+' · Checking destination…');rows.append(line);
+  try{const p=await request('assets/'+id+'/filing-plan',undefined,60000);
+   if(serial!==previewSerial)return;
+   line.textContent=(selectionInfo.get(id)?.title||'Approved image')+' → '+p.filename+' · '+p.relative+' · '+p.date_source+(p.duplicate?' · Existing verified copy':'');
+  }catch(e){if(serial!==previewSerial)return;valid=false;line.textContent=(selectionInfo.get(id)?.title||'Approved image')+' · Destination check failed: '+e.message;}
+ }
+ if(serial!==previewSerial)return;
+ if(!valid){box.append(el('p','Nothing was filed. Cancel and retry the preview when storage is available.'));return;}
+ box.querySelector('p').textContent='Review the destination above. Confirm copies the selected images and verifies the archive copies.';
+ confirmButton.disabled=false;
+ confirmButton.onclick=safe(async()=>{
+  confirmButton.disabled=true;
+  try{const r=await request('jobs',{kind:'file',ids});sessionStorage.setItem('irl-filing-job',r.id);
+   box.hidden=true;selected.clear();for(const c of $('gallery').querySelectorAll('input[type=checkbox]'))c.checked=false;
+   saveSelection();updateBatchActions();await monitorFiling(r.id);
+  }catch(e){box.append(el('p','Could not confirm submission. Check Bulk jobs before retrying. '+e.message));}
+ });
+}
+$('plan-selected').onclick=safe(()=>{
  const ids=selectionGroups([...selected].map(id=>selectionInfo.get(id)).filter(Boolean)).filing;
- if(!pageReady||!ids.length)return;
- const serial=++previewSerial;
- const target=$('plan-results');target.replaceChildren();
- target.append(el('strong','Filing preview · '+ids.length+' images'));
- for(const id of ids){try{const p=await request('assets/'+id+'/filing-plan');
-  if(serial!==previewSerial)return;
-  target.append(el('p',(selectionInfo.get(id)?.title||id)+' → '+p.relative+' · '+p.date_source+(p.duplicate?' · existing canonical copy':'')));
- }catch(e){if(serial!==previewSerial)return;target.append(el('p',id+' · '+e.message));}}
+ if(pageReady)return showFilingPreview(ids);
 });
 let lastSummary=0;
 async function summary(){
@@ -467,15 +526,14 @@ $('auto').onclick=safe(()=>{const threshold=Number($('threshold').value), catego
  if(confirm('Apply these rules to the selected images?'))return submitJob({kind:'classify',ids:[...selected],mode:'autonomous',rules:{enabled:true,version:1,threshold,categories:[category]}});
 });
 $('cleanup').onclick=safe(()=>{if(confirm('Remove verified inbox copies after retaining recovery copies?'))return submitJob({kind:'cleanup',ids:[...selected]});});
-$('file').onclick=safe(()=>{if(confirm('Copy reviewed inbox images to the configured archive? Originals will be retained.'))return submitJob({kind:'file',ids:[...selected]});});
 async function loadReview(id){
- const a=await request('assets/'+id);current=id;$('review').hidden=false;
+ const a=await request('assets/'+id);current=id;currentRoot=a.root;$('review').hidden=false;
  renderEnrichment(a);
  if(reviewViewer)reviewViewer.destroy();
  const originalId=a.status==='source_removed'?(a.filing_links||[]).find(l=>l.root==='archive'&&l.relation==='filed_as')?.id:id;
  reviewViewer=ReferenceViewer.mount($('review-viewer'),{source:originalId?api+'assets/'+originalId+'/original':'',metadata:{title:a.title},errorHint:'Check the KStore connection.',
   actions:originalId?[{label:'Add to VRL',run:safe(()=>importImages([originalId]))}]:[]});
- $('review-back').href=returnURL();$('review-back').textContent=params.get('from')==='browse'?'Back to library':'Back to queue';
+ $('review-back').href=returnURL();$('review-back').textContent=params.get('from')==='approved'?'Back to ready-to-file Inbox':params.get('from')==='browse'?'Back to library':'Back to queue';
  $('facts').textContent=`${a.path} · ${a.width&&a.height?a.width+' × '+a.height:'Dimensions unverified'} · ${a.format}`+
   ((a.filing_links||[]).length?' · Linked source: '+a.filing_links.map(x=>x.path).join(', '):'');
  const s=a.suggestion||{};$('suggestion').textContent=a.suggestion?`AI suggestion · ${s.category||'Uncategorised'} · confidence ${s.confidence??'unknown'} · Alternatives: ${(s.alternatives||[]).map(x=>x.category+' ('+(x.confidence??'unknown')+')').join(', ')||'none'}`:'No AI suggestion. Catalogue metadata is shown below.';
@@ -495,13 +553,16 @@ async function loadReview(id){
  $('review-import').hidden=completed;
  $('preview-file').hidden=!reviewed||filed||a.root!=='inbox';
  $('file-image').hidden=!reviewed||filed||a.root!=='inbox'||!info.filing;
+ $('file-image').disabled=true;$('file-image').textContent='Confirm filing';
  $('clean-image').hidden=!reviewed||!filed||a.root!=='inbox'||!info.cleanup;
  $('approved-info').textContent=completed?'Operator-approved catalogue · '+a.title+' · '+a.category+' · Filed and verified.':filed?'Archive copy verified. Inbox cleanup remains.':
-  'Operator-approved catalogue · '+a.title+' · '+(a.category||'Uncategorised');
+  'Operator-approved catalogue · '+a.title+' · '+(a.category||'Uncategorised')+(a.root==='inbox'?' · Preview the destination to continue filing.':'');
  if(completed&&a.filing_operations?.length){
   $('approved-info').textContent+=' · '+a.filing_operations[0].destination+' · Transaction '+a.filing_operations[0].id;
  }
  $('file-preview').replaceChildren();
+ $('next-filing-task').replaceChildren();
+ if(filed)appendNextFilingTask($('next-filing-task'));
  renderSource(a.metadata||{});
  const provenance=$('catalogue-provenance');provenance.replaceChildren(
   el('p','Original filename · '+(a.original_filename||'Unknown')),
@@ -592,8 +653,11 @@ function renderSource(metadata){
 }
 $('edit-reviewed').onclick=()=>{$('review-fields').hidden=false;$('save-review').hidden=false;$('save-next').hidden=false;$('edit-reviewed').hidden=true;};
 $('preview-file').onclick=safe(async()=>{
- const p=await request('assets/'+current+'/filing-plan');
- $('file-preview').textContent=p.relative+' · '+p.date_source+(p.duplicate?' · Existing verified copy':'');
+ const id=current;$('file-image').disabled=true;$('file-preview').textContent='Checking destination…';
+ try{const p=await request('assets/'+id+'/filing-plan',undefined,60000);if(id!==current)return;
+  $('file-preview').textContent='Proposed filename: '+p.filename+' · Archive destination: '+p.relative+' · '+p.date_source+(p.duplicate?' · Existing verified copy':'');
+  $('file-image').disabled=!info.filing;
+ }catch(e){$('file-preview').textContent='Destination check failed. Retry preview. '+e.message;}
 });
 async function singleJob(kind){
  const id=await request('jobs',{kind,ids:[current]});
@@ -621,7 +685,13 @@ async function saveReview(){const sub=$('subcategory').value.trim().replaceAll('
  await request('assets/'+current+'/review',{title:$('title').value,category:category+(category&&sub?'/'+sub:''),description:$('description').value,tags:csv('tags'),
   details:{asset_type:$('review-type').value,origin:$('review-origin').value,origin_basis:$('origin-basis').value,origin_evidence:$('origin-notes').value,
    secondary_categories:csv('secondary'),collections:csv('collections'),entities:csv('entities')}});}
-$('review-form').onsubmit=e=>{e.preventDefault();safe(async()=>{await saveReview();location.href=returnURL();})();};
+$('review-form').onsubmit=e=>{e.preventDefault();safe(async()=>{await saveReview();
+ if(currentRoot==='inbox'){
+  const u=new URL(location.href);u.searchParams.delete('selection');
+  if(params.get('from')!=='browse')u.searchParams.set('from','approved');
+  location.href=u.pathname+u.search;return;
+ }
+ location.href=returnURL();})();};
 $('save-next').onclick=safe(async()=>{await saveReview();
  if(params.get('selection')==='review'){
   let ids=[];try{ids=JSON.parse(sessionStorage.getItem('irl-review-selection')||'[]');}catch(_){}
@@ -730,17 +800,18 @@ safe(async()=>{
  let firstPage;
  if(browsing){
   restoreBrowse();
-  if(view==='discover')for(const id of ['scan','classify','file','select-all','clear','cleanup','rules','selected'])$(id).hidden=true;
+  if(view==='discover')for(const id of ['scan','classify','select-all','clear','cleanup','rules','selected'])$(id).hidden=true;
   firstPage=browse(); // Catalogue results do not depend on host status or taxonomy.
  }
  try{info=await request('info');if(info.readiness_version)await taxonomy();}
  catch(e){notice('Library controls unavailable. Reload to retry. '+e.message);}
+ finally{infoReady=true;markGalleryReady();}
  if(!info.readiness_version){
   for(const id of ['type-filter','origin-filter','approve-selected','plan-selected','import-selected','save-next','inspect-metadata','review-import'])
    $(id).hidden=true;
   for(const id of ['review-type','review-origin','origin-basis','secondary','collections','entities'])$(id).closest('label').hidden=true;
  }
- $('classify').disabled=!info.classification;$('file').disabled=!info.filing;
+ $('classify').disabled=!info.classification;
  updateBatchActions();
  $('bulk-mode').querySelector('[value="autonomous_file"]').disabled=!info.unattended;
  $('rules').hidden=!info.classification;$('cleanup').hidden=!info.cleanup;
@@ -754,5 +825,6 @@ safe(async()=>{
    const id=sessionStorage.getItem(analysisStorage());if(id)await monitorAnalysis(id);
   }
  }
+ const filingJob=sessionStorage.getItem('irl-filing-job');if(filingJob&&browsing)monitorFiling(filingJob);
  await pollOperations();setInterval(pollOperations,1500);
 })();

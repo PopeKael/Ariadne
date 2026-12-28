@@ -14,6 +14,7 @@ from operation_state import registry
 from .catalogue import Catalogue, measure, performance_metrics
 from .jobs import Jobs
 from .filing import plan_asset
+from .diagnostics import event as diagnostic
 
 WEB = Path(__file__).with_name('web')
 _instance = None
@@ -80,12 +81,23 @@ def operation_rows(cat):
 
 def dispatch(method, url, body=None, importer=None):
     started = time.perf_counter()
+    path = urlsplit(url).path
+    kind = ('thumbnail' if path.endswith('/thumbnail') else
+            'filing-plan' if path.endswith('/filing-plan') else
+            'assets' if path == '/irl/api/v1/assets' else
+            'page' if path == '/image-reference-library' else 'other')
+    traced = kind in ('assets', 'filing-plan', 'page')
+    if traced: diagnostic('request-start', kind=kind, method=method)
     try:
-        return _dispatch(method, url, body, importer)
+        result = _dispatch(method, url, body, importer)
+        if traced: diagnostic('request-finish', kind=kind, status=result[0],
+                              elapsed_ms=round((time.perf_counter()-started)*1000, 2))
+        return result
+    except Exception as exc:
+        if traced: diagnostic('request-error', kind=kind, error=type(exc).__name__,
+                              elapsed_ms=round((time.perf_counter()-started)*1000, 2))
+        raise
     finally:
-        path = urlsplit(url).path
-        kind = ('thumbnail' if path.endswith('/thumbnail') else
-                'assets' if path == '/irl/api/v1/assets' else 'other')
         measure('api_' + kind, started)
 
 
@@ -149,7 +161,8 @@ def _dispatch(method, url, body=None, importer=None):
         result = cat.inspect_provenance(m[1])
     elif method == 'GET' and path == '/irl/api/v1/operations':
         with cat.connect() as db:
-            count = db.execute("SELECT count(*) FROM assets WHERE root='inbox' AND status<>'source_removed'").fetchone()[0]
+            count = db.execute("""SELECT count(*) FROM assets a WHERE root='inbox' AND status<>'source_removed'
+                AND NOT EXISTS (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""").fetchone()[0]
             ack = {r[0]:r[1] for r in db.execute('SELECT operation_id,revision FROM acknowledgements')}
         result = {'items': [r for r in operation_rows(cat) if str(ack.get(r['id'])) != r['ack_token']], 'inbox_total': count}
     elif method == 'POST' and path == '/irl/api/v1/acknowledge':

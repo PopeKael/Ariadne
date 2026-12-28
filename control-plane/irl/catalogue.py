@@ -531,6 +531,7 @@ class Catalogue:
         where, args = [], []
         if root == 'inbox' and not status:
             where.append("a.status<>'source_removed'")
+            where.append("NOT EXISTS (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')")
         for col, val in [('root', root), ('status', status)]:
             if val:
                 if col == 'status' and val == 'needs_review':
@@ -690,7 +691,7 @@ class Catalogue:
                     'ready_to_file':ready,
                     'filed':filed, 'exceptions':errors,
                     'archive_verified':linked, 'awaiting_cleanup':cleanup, 'filing_in_progress':filing,
-                    'active_inbox':sum(n for status,n in counts.items() if status != 'source_removed'),
+                    'active_inbox':sum(n for status,n in counts.items() if status != 'source_removed')-cleanup,
                     'processing':db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]}
 
     def workflow(self):
