@@ -91,14 +91,15 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <details id="source-details"><summary>Extracted source metadata</summary><div id="source-metadata" role="status"></div></details>
 <details><summary>Catalogue provenance</summary><div id="catalogue-provenance"></div></details>
 <button id="inspect-metadata" type="button">Inspect source metadata</button><p id="inspection-status" role="status" aria-live="polite"></p></div>
-<form id="review-form" class="panel"><span class="kicker">REVIEW</span><h2>Classification</h2><p id="suggestion"></p>
+<form id="review-form" class="panel"><span class="kicker">REVIEW</span><h2 id="classification-heading">Classification</h2><p id="suggestion"></p>
+<div id="approved-actions" hidden><p id="approved-info"></p><div id="file-preview" role="status" aria-live="polite"></div>
+<button id="file-image" class="primary" type="button" disabled>File image to archive</button><button id="preview-file" type="button" hidden>Retry destination check</button><button id="clean-image" type="button" hidden>Clean up verified inbox copy</button>
+<button id="edit-reviewed" type="button">Edit approved metadata</button><div id="next-filing-task" class="actions"></div></div>
+<details id="accepted-suggestions"><summary>AI suggestions</summary>
 <section id="enrichment-panel"><h3>AI metadata suggestions</h3>
 <button id="generate-enrichment" type="button" class="primary">Generate AI suggestions</button>
 <p id="enrichment-status" role="status" aria-live="polite"></p><div id="enrichment-results"></div>
-<button id="accept-recommended" type="button" hidden>Accept all recommended changes</button></section>
-<div id="approved-actions" hidden><p id="approved-info"></p><button id="preview-file" type="button">Preview destination</button>
-<button id="file-image" class="primary" type="button">File image</button><button id="clean-image" type="button" hidden>Clean up verified inbox copy</button>
-<button id="edit-reviewed" type="button">Edit approved metadata</button><div id="file-preview" role="status"></div><div id="next-filing-task" class="actions"></div></div>
+<button id="accept-recommended" type="button" hidden>Accept all recommended changes</button></section></details>
 <div id="review-fields"><h3>Catalogue decision</h3>
 <label>Title<input id="title" required></label><label>Category<select id="review-category"></select></label><label>Subcategory<input id="subcategory" placeholder="Optional"></label>
 <label>Description<textarea id="description" rows="4"></textarea></label><label>Tags, separated by commas<input id="tags"></label>

@@ -352,15 +352,18 @@ $('approve-selected').onclick=safe(async()=>{
  if(confirm('Approve the selected existing suggestions without repeating analysis?')){
   const r=await request('approve',{ids});selected.clear();saveSelection();notice(r.approved.length+' suggestions approved.');lastSummary=0;await summary();await browse(true);
  }});
-async function appendNextFilingTask(target){
+async function appendNextFilingTask(target,continueAction=false){
  try{
   const next=(await request('summary')).next_action;
   if(!next)return;
-  const href=next.asset?base+'?view=review&asset='+next.asset+'&from=approved':
+  const href=continueAction&&next.kind==='cleanup'?base+'?view=inbox':next.asset?base+'?view=review&asset='+next.asset+'&from=approved':
    next.kind==='paused'?base+'?view=jobs&job='+next.job:
    base+'?view=inbox'+(next.kind==='analyse'?'&status=awaiting_analysis':'');
-  target.append(link(next.kind==='cleanup'?'Review retained Inbox copy':next.label,href));
- }catch(_){target.append(link('Open active Inbox',base+'?view=inbox'));}
+  const action=link(continueAction?'Continue to next image':next.kind==='cleanup'?'Review retained Inbox copy':next.label,href);
+  if(continueAction)action.classList.add('primary');
+  target.append(action);
+ }catch(_){const action=link(continueAction?'Continue to next image':'Open active Inbox',base+'?view=inbox');
+  if(continueAction)action.classList.add('primary');target.append(action);}
 }
 async function monitorFiling(id){
  const box=$('filing-monitor');box.hidden=false;
@@ -539,6 +542,11 @@ async function loadReview(id){
  const s=a.suggestion||{};$('suggestion').textContent=a.suggestion?`AI suggestion · ${s.category||'Uncategorised'} · confidence ${s.confidence??'unknown'} · Alternatives: ${(s.alternatives||[]).map(x=>x.category+' ('+(x.confidence??'unknown')+')').join(', ')||'none'}`:'No AI suggestion. Catalogue metadata is shown below.';
  const [category,...sub]=String(a.category||'').split('/'), reviewed=a.status==='reviewed';
  const completed=a.status==='source_removed', filed=(a.filing_links||[]).some(l=>l.relation==='filed_as'&&l.root==='archive');
+ $('classification-heading').textContent=reviewed||completed?'Approved image':'Classification';
+ $('suggestion').hidden=reviewed||completed;
+ $('accepted-suggestions').open=!reviewed&&!completed;
+ $('generate-enrichment').textContent=reviewed||completed?'Regenerate AI suggestions':'Generate AI suggestions';
+ $('generate-enrichment').classList.toggle('primary',!reviewed&&!completed);
  $('approved-actions').hidden=!reviewed&&!completed;
  $('review-fields').hidden=reviewed||completed;
  $('save-review').hidden=$('save-next').hidden=reviewed||completed;
@@ -551,18 +559,18 @@ async function loadReview(id){
  $('edit-reviewed').hidden=completed||filed;
  $('inspect-metadata').hidden=completed;
  $('review-import').hidden=completed;
- $('preview-file').hidden=!reviewed||filed||a.root!=='inbox';
- $('file-image').hidden=!reviewed||filed||a.root!=='inbox'||!info.filing;
- $('file-image').disabled=true;$('file-image').textContent='Confirm filing';
+ $('preview-file').hidden=true;
+ $('file-image').hidden=!reviewed||filed||a.root!=='inbox';
+ $('file-image').disabled=true;$('file-image').textContent='File image to archive';
  $('clean-image').hidden=!reviewed||!filed||a.root!=='inbox'||!info.cleanup;
- $('approved-info').textContent=completed?'Operator-approved catalogue · '+a.title+' · '+a.category+' · Filed and verified.':filed?'Archive copy verified. Inbox cleanup remains.':
-  'Operator-approved catalogue · '+a.title+' · '+(a.category||'Uncategorised')+(a.root==='inbox'?' · Preview the destination to continue filing.':'');
+ $('approved-info').textContent=completed?a.title+' · '+a.category+' · Filed and verified.':filed?'Archive copy verified. Inbox cleanup remains.':
+  'Approved · '+a.title+' · '+(a.category||'Uncategorised')+(a.root==='inbox'?' · Awaiting filing':'');
  if(completed&&a.filing_operations?.length){
   $('approved-info').textContent+=' · '+a.filing_operations[0].destination+' · Transaction '+a.filing_operations[0].id;
  }
  $('file-preview').replaceChildren();
  $('next-filing-task').replaceChildren();
- if(filed)appendNextFilingTask($('next-filing-task'));
+ if(filed||completed)appendNextFilingTask($('next-filing-task'),true);
  renderSource(a.metadata||{});
  const provenance=$('catalogue-provenance');provenance.replaceChildren(
   el('p','Original filename · '+(a.original_filename||'Unknown')),
@@ -578,6 +586,7 @@ async function loadReview(id){
  $('origin-basis').value=d.origin_basis||'unknown';
  $('origin-notes').value=d.origin_evidence||'';
  for(const [id,key] of [['secondary','secondary_categories'],['collections','collections'],['entities','entities']])$(id).value=(d[key]||[]).join(', ');
+ if(reviewed&&!filed&&a.root==='inbox')await prepareApprovedDestination(id);
 }
 function renderEnrichment(a){
  const target=$('enrichment-results'), status=$('enrichment-status'), generate=$('generate-enrichment');
@@ -651,14 +660,23 @@ function renderSource(metadata){
  }
  if(!found)target.append(el('p','No supported embedded or companion metadata found.'));
 }
-$('edit-reviewed').onclick=()=>{$('review-fields').hidden=false;$('save-review').hidden=false;$('save-next').hidden=false;$('edit-reviewed').hidden=true;};
-$('preview-file').onclick=safe(async()=>{
- const id=current;$('file-image').disabled=true;$('file-preview').textContent='Checking destination…';
+let approvedPlanSerial=0;
+async function prepareApprovedDestination(id){
+ const serial=++approvedPlanSerial;
+ $('file-image').disabled=true;$('preview-file').hidden=true;$('file-preview').textContent='Checking destination…';
  try{const p=await request('assets/'+id+'/filing-plan',undefined,60000);if(id!==current)return;
-  $('file-preview').textContent='Proposed filename: '+p.filename+' · Archive destination: '+p.relative+' · '+p.date_source+(p.duplicate?' · Existing verified copy':'');
+  if(serial!==approvedPlanSerial)return;
+  const folder=p.relative.includes('/')?p.relative.slice(0,p.relative.lastIndexOf('/')):'Archive root';
+  $('file-preview').textContent='Destination folder: '+folder+' · Filename: '+p.filename+(p.duplicate?' · Existing verified copy':'');
   $('file-image').disabled=!info.filing;
- }catch(e){$('file-preview').textContent='Destination check failed. Retry preview. '+e.message;}
-});
+  if(!info.filing)$('file-preview').textContent+=' · Archive writes are disabled. Enable manual filing in IRL configuration.';
+ }catch(e){if(id!==current||serial!==approvedPlanSerial)return;
+  $('file-preview').textContent='Destination check failed: '+e.message+' Check the archive connection and filename, then retry or edit metadata.';
+  $('preview-file').hidden=false;
+ }
+}
+$('edit-reviewed').onclick=()=>{$('review-fields').hidden=false;$('save-review').hidden=false;$('save-next').hidden=false;$('edit-reviewed').hidden=true;$('file-image').hidden=true;$('preview-file').hidden=true;};
+$('preview-file').onclick=safe(()=>prepareApprovedDestination(current));
 async function singleJob(kind){
  const id=await request('jobs',{kind,ids:[current]});
  const job=typeof id==='string'?id:id.id||id.job;
@@ -671,11 +689,15 @@ async function singleJob(kind){
    await loadReview(current);notice(kind==='file'?'Archive copy verified and indexed.':'Inbox cleanup completed with recovery copy retained.');return;
   }
   if(['paused','cancelled','failed'].includes(d.job.state))throw Error(d.job.error||'Job '+d.job.state+'. See Bulk jobs.');
+  $('file-preview').textContent='Filing and verification · '+(d.job.done||0)+' / '+(d.job.total||0)+' · '+d.job.state;
   await new Promise(resolve=>setTimeout(resolve,1200));
  }
 }
 $('file-image').onclick=safe(async()=>{
- if(confirm('Copy this approved image to the archive? The inbox copy will be retained until separately cleaned up.'))await singleJob('file');
+ const button=$('file-image');if(button.disabled)return;button.disabled=true;
+ try{await singleJob('file');}catch(e){
+  $('file-preview').textContent='Filing could not be confirmed: '+e.message+' Check Bulk jobs before retrying.';
+ }
 });
 $('clean-image').onclick=safe(async()=>{
  if(confirm('Remove the verified inbox copy after retaining a recovery copy?'))await singleJob('cleanup');
