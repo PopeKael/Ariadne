@@ -29,8 +29,8 @@ def import_vrl(item, data, fields):
     return result
 
 
-def handle(handler):
+def handle(handler, *, gpu_admission, model_activity):
     if not webapi.handles(urlsplit(handler.path).path):
         return False
-    webapi.enable_host()
+    webapi.enable_host(gpu_admission=gpu_admission, model_activity=model_activity)
     return webapi.handle(handler, importer=import_vrl)

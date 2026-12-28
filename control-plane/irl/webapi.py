@@ -1,5 +1,6 @@
 """HTTP adapter shared by the Ariadne control plane and isolated test server."""
 import json
+from functools import partial
 import mimetypes
 import os
 from pathlib import Path
@@ -16,13 +17,14 @@ from .jobs import Jobs
 WEB = Path(__file__).with_name('web')
 _instance = None
 _lock = threading.Lock()
-_host = False
+_host_classifier = None
 ID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 
 
-def enable_host():
-    global _host
-    _host = True
+def enable_host(*, gpu_admission, model_activity):
+    global _host_classifier
+    from .ariadne_ai import classify
+    _host_classifier = partial(classify, gpu_admission=gpu_admission, model_activity=model_activity)
 
 
 def configure(data, roots, classifier=None, allow_writes=False, allow_cleanup=False):
@@ -49,9 +51,8 @@ def instance():
             data = config.get('data') or os.environ.get('ARIADNE_IRL_DATA') or str(default_data)
             roots = config.get('roots', {})
             classifier = None
-            if _host:
-                from .ariadne_ai import classify
-                classifier = classify
+            if _host_classifier:
+                classifier = _host_classifier
             cat = Catalogue(data, roots)
             _instance = cat, Jobs(cat, classifier, config.get('allow_archive_writes') is True,
                                   config.get('allow_inbox_cleanup') is True)

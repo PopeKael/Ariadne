@@ -1,5 +1,6 @@
 """Ariadne-only adapter. The host owns admission and release of GPU residency."""
 import base64
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -15,7 +16,7 @@ alternatives (array of category and confidence objects).
 Use low confidence for ambiguous images. Never identify a person by name.'''
 
 
-def classify(path):
+def classify(path, *, gpu_admission=None, model_activity=None):
     from ollama_runtime import DEFAULT_ENDPOINT, inference_lease
     model = os.environ.get('ARIADNE_IRL_MODEL', 'qwen2.5vl:7b')
     with Image.open(path) as im:
@@ -25,7 +26,9 @@ def classify(path):
                'stream': False, 'format': 'json', 'options': {'temperature': 0, 'num_ctx': 4096}}
     # A denied lease pauses the job. No model request is sent without admission.
     report('waiting', 'Waiting for GPU availability')
-    with inference_lease(model, DEFAULT_ENDPOINT, context_length=4096, allow_calibration=False):
+    activity = (model_activity(model, context_length=4096) if model_activity else
+                inference_lease(model, DEFAULT_ENDPOINT, context_length=4096, allow_calibration=False))
+    with (gpu_admission() if gpu_admission else nullcontext()), activity:
         report('working', 'AI analysis and classification')
         req = Request(DEFAULT_ENDPOINT + '/api/generate', data=json.dumps(payload).encode(),
                       headers={'Content-Type': 'application/json'})

@@ -12142,7 +12142,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
             self.send_redirect(PUBLIC_ORIGIN + self.path)
             return
         import irl_bridge
-        if irl_bridge.handle(self):
+        if irl_bridge.handle(self, gpu_admission=ai_gpu_admission, model_activity=model_activity):
             return
         if self.workspace_request():
             return
@@ -12854,7 +12854,7 @@ class AriadneHandler(BaseHTTPRequestHandler):
         if self.workspace_request():
             return
         import irl_bridge
-        if irl_bridge.handle(self):
+        if irl_bridge.handle(self, gpu_admission=ai_gpu_admission, model_activity=model_activity):
             return
         from news_sync_api import handle_post
         if handle_post(self, path, ROOT / "runtime" / "news-service.sqlite3"):
