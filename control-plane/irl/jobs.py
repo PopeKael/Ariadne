@@ -53,6 +53,7 @@ class Jobs:
         return {'inventory': ('Inbox discovery' if root == 'inbox' else 'Archive discovery'),
                 'scan': ('Inbox verification' if root == 'inbox' else 'Archive verification'),
                 'classify': 'Image classification', 'file': 'Filing images',
+                'enrich': 'Individual AI suggestions',
                 'cleanup': 'Inbox cleanup'}.get(kind, kind)
 
     def publish(self, ident, kind, root, state, stage, done=None, total=None, message=''):
@@ -62,7 +63,7 @@ class Jobs:
         self.stop.set(); self.wake.set(); self.thread.join(timeout=5)
 
     def submit(self, kind, root='', ids=None, mode='assisted', rules=None, batch_size=None):
-        if kind not in ('inventory', 'scan', 'classify', 'file', 'cleanup'):
+        if kind not in ('inventory', 'scan', 'classify', 'enrich', 'file', 'cleanup'):
             raise ValueError('Unknown job kind.')
         if kind in ('scan', 'inventory') and root not in self.catalogue.roots:
             raise ValueError('Unknown root.')
@@ -71,8 +72,13 @@ class Jobs:
             raise ValueError('Select between 1 and 10000 assets.')
         if batch_size is not None and (not isinstance(batch_size,int) or not 1 <= batch_size <= 1000000):
             raise ValueError('Invalid batch size.')
-        if kind == 'classify' and self.classifier is None:
+        if kind in ('classify','enrich') and self.classifier is None:
             raise ValueError('Local inference is unavailable.')
+        if kind == 'enrich':
+            if len(ids) != 1: raise ValueError('Select one image for enrichment.')
+            item = self.catalogue.get(ids[0])
+            if item['status']=='source_removed' or (item['root']=='inbox' and item['filing_links']):
+                raise ValueError('Open the linked archive image for enrichment.')
         if kind == 'file' and not self.allow_writes:
             raise ValueError('Archive writes are disabled.')
         if kind == 'cleanup' and not self.allow_cleanup:
@@ -106,6 +112,11 @@ class Jobs:
                 for old in db.execute("SELECT id,request FROM jobs WHERE kind='inventory' AND state IN ('queued','running')"):
                     if json.loads(old['request']).get('root') == root:
                         return old['id']
+            if kind == 'enrich':
+                db.execute('BEGIN IMMEDIATE')
+                old = db.execute("""SELECT j.id FROM jobs j JOIN job_items i ON i.job_id=j.id
+                    WHERE j.kind='enrich' AND i.item=? AND j.state IN ('queued','running') LIMIT 1""", (ids[0],)).fetchone()
+                if old: return old[0]
             db.execute('INSERT INTO jobs(id,kind,state,request,created,updated) VALUES(?,?,?,?,?,?)',
                        (ident, kind, 'queued', dump(request), stamp(), stamp()))
             if scoped:
@@ -303,6 +314,21 @@ class Jobs:
                     file_asset(self.catalogue, item, self.allow_writes)
                 elif kind == 'cleanup':
                     cleanup_inbox(self.catalogue, item, self.allow_cleanup)
+                elif kind == 'enrich':
+                    from .semantic import snapshot
+                    existing = self.catalogue.get(item)
+                    baseline = snapshot(existing)
+                    with reporting(lambda state, stage, message: self.publish(ident, kind, '', state, stage, done, total, message)):
+                        self.publish(ident, kind, '', 'working', 'Verifying image contents', done, total)
+                        path = self.catalogue.content(item)
+                        result, model = self.classifier(path, context={
+                            'title':existing['title'], 'category':existing['category'],
+                            'asset_type':existing.get('details',{}).get('asset_type','image')})
+                    if not self.active(ident):
+                        with self.catalogue.connect() as db:
+                            db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND item=?", (ident,item))
+                        return
+                    self.catalogue.save_enrichment(item, result, model, baseline)
                 else:
                     existing = self.catalogue.get(item)
                     if existing['status'] in ('reviewed','source_removed') or existing['suggestion']:
@@ -338,7 +364,18 @@ class Jobs:
                             and float(result.get('confidence', 0)) >= float(request['rules']['threshold'])):
                         category = result.get('category', '')
                         if result.get('subcategory'): category += '/' + str(result['subcategory'])[:80].replace('/', '-')
-                        self.catalogue.review(item, {'category': category, 'description': result.get('description', ''),
+                        from .semantic import assess_title, quality
+                        title = existing['title']
+                        if assess_title(title) != 'meaningful': title = result.get('short_name') or title
+                        candidate = dict(existing, title=title, category=category, description=result.get('description',''), suggestion=result)
+                        issues = quality(candidate, self.catalogue.data)
+                        if issues:
+                            self.catalogue.exception(item, 'Semantic review required: ' + '; '.join(issues))
+                            with self.catalogue.connect() as db:
+                                db.execute("UPDATE job_items SET state='done' WHERE job_id=? AND item=?", (ident,item))
+                            done += 1
+                            continue
+                        self.catalogue.review(item, {'title':title,'category': category, 'description': result.get('description', ''),
                                                      'tags': result.get('tags', []), 'status': 'reviewed'})
                         if request['mode'] == 'autonomous_file':
                             try:
@@ -350,7 +387,9 @@ class Jobs:
                         self.catalogue.exception(item, 'Classification requires review under the configured rules.')
                 state, error = 'done', ''
             except (ValueError, OSError, KeyError) as exc:
-                if kind == 'classify':
+                if kind in ('classify','enrich'):
+                    if kind == 'enrich':
+                        raise RuntimeError('Enrichment paused: ' + str(exc)) from exc
                     self.catalogue.exception(item, 'Analysis requires attention: ' + str(exc))
                     with self.catalogue.connect() as db:
                         db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND item=?", (ident, item))

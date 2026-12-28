@@ -96,15 +96,19 @@ def proposal(catalogue, item, details=None):
     if dated:
         try: date.fromisoformat(dated[1]); valid_dated = True
         except ValueError: pass
-    if valid_dated:
+    from .semantic import assess_title
+    title = item.get('title') or source.stem
+    if assess_title(title, type_name) == 'meaningful':
+        base = day.isoformat() + '-' + slug(title)
+        # Avoid repeating the date when it is already part of an approved title.
+        if str(title).startswith(day.isoformat()):
+            base = day.isoformat() + '-' + slug(str(title)[10:].lstrip(' -_'))
+    elif valid_dated:
         base = day.isoformat() + source.stem[10:]
         # Existing meaningful dated names are retained when Windows-safe.
         if re.search(r'[<>:"/\\|?*\x00-\x1f]', base) or RESERVED.match(base) or base.endswith((' ', '.')):
             base = day.isoformat() + '-' + slug(base[11:])
     else:
-        title = item.get('title') or source.stem
-        if re.fullmatch(r'(?:IMG|DSC|S__|PXL)[\w-]*', title, re.I):
-            title = (item.get('suggestion') or {}).get('short_name') or title
         base = day.isoformat() + '-' + slug(title)
     ext = source.suffix.lower()
     if not re.fullmatch(r'\.[a-z0-9]{1,8}', ext): raise ValueError('Invalid image extension.')

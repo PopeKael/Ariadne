@@ -59,6 +59,9 @@ CREATE TRIGGER IF NOT EXISTS asset_update AFTER UPDATE ON assets BEGIN
  INSERT INTO asset_search VALUES(new.id,new.title,new.description,new.category,new.tags); END;
 CREATE TABLE IF NOT EXISTS suggestions(asset_id TEXT PRIMARY KEY REFERENCES assets(id),
  payload TEXT NOT NULL, model TEXT NOT NULL, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS enrichments(id TEXT PRIMARY KEY, asset_id TEXT NOT NULL REFERENCES assets(id),
+ payload TEXT NOT NULL, model TEXT NOT NULL, created TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS enrichments_asset ON enrichments(asset_id,created DESC);
 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL,
  asset_id TEXT, detail TEXT NOT NULL, created TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_asset ON events(asset_id,seq);
@@ -363,10 +366,20 @@ class Catalogue:
             result['suggestion'] = json.loads(suggestion['payload']) if suggestion else None
             details = db.execute('SELECT details FROM asset_details WHERE asset_id=?', (ident,)).fetchone()
             result['details'] = json.loads(details[0]) if details else {}
+            from .semantic import assess_title
+            kind = result['details'].get('asset_type','image')
+            result['title_assessment'] = assess_title(result['title'], kind)
+            suggested = (result['suggestion'] or {}).get('short_name')
+            result['suggested_title'] = (suggested if result['title_assessment'] != 'meaningful'
+                and assess_title(suggested, kind)=='meaningful' else result['title'])
+            enrichment = db.execute('SELECT * FROM enrichments WHERE asset_id=? ORDER BY created DESC LIMIT 1', (ident,)).fetchone()
+            result['enrichment'] = (dict(enrichment, payload=json.loads(enrichment['payload'])) if enrichment else None)
             result['filing_links'] = [dict(r) for r in db.execute(
                 '''SELECT a.id,a.root,a.path,l.relation FROM asset_links l JOIN assets a
                    ON a.id=CASE WHEN l.source_id=? THEN l.target_id ELSE l.source_id END
                    WHERE l.source_id=? OR l.target_id=?''', (ident,ident,ident))]
+            source = next((l for l in result['filing_links'] if l['relation']=='filed_as' and l['root']=='inbox'), None)
+            result['original_filename'] = result['metadata'].get('original_filename') or Path(source['path'] if source else result['path']).name
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='operations'").fetchone():
                 result['filing_operations'] = [dict(r) for r in db.execute(
                     'SELECT id,destination,state,updated FROM operations WHERE asset_id=? ORDER BY updated DESC', (ident,))]
@@ -374,6 +387,52 @@ class Catalogue:
                 result['filing_operations'] = []
             result['duplicates'] = [r[0] for r in db.execute('SELECT id FROM assets WHERE sha256=? AND id<>?', (row['sha256'], ident))] if row['sha256'] else []
             return result
+
+    def save_enrichment(self, ident, result, model, baseline):
+        from .semantic import proposal, snapshot
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM assets WHERE id=?', (ident,)).fetchone()
+            if not row: raise KeyError('Asset not found.')
+            d = db.execute('SELECT details FROM asset_details WHERE asset_id=?', (ident,)).fetchone()
+            item = self.unpack(row); item['details'] = json.loads(d[0]) if d else {}
+            if snapshot(item) != baseline: raise ValueError('Catalogue changed during analysis. Generate again.')
+            payload = proposal(result, item)
+            eid = str(uuid.uuid4())
+            db.execute('INSERT INTO enrichments VALUES(?,?,?,?,?)', (eid,ident,dump(payload),model,stamp()))
+            self.event(db,'enrichment_suggested',ident,{'enrichment':eid,'model':model})
+        return eid
+
+    def accept_enrichment(self, ident, eid, fields):
+        from .semantic import approved_fields, snapshot
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM assets WHERE id=?', (ident,)).fetchone()
+            if not row: raise KeyError('Asset not found.')
+            if row['status']=='source_removed' or (row['root']=='inbox' and db.execute(
+                    'SELECT 1 FROM asset_links WHERE source_id=?', (ident,)).fetchone()):
+                raise ValueError('Edit the linked archive image instead.')
+            e = db.execute('SELECT * FROM enrichments WHERE asset_id=? ORDER BY created DESC LIMIT 1', (ident,)).fetchone()
+            if not e or e['id'] != eid: raise ValueError('Suggestions changed. Refresh the review.')
+            d = db.execute('SELECT details FROM asset_details WHERE asset_id=?', (ident,)).fetchone()
+            item = self.unpack(row); item['details'] = json.loads(d[0]) if d else {}
+            p = json.loads(e['payload']); out = approved_fields(item,p,fields)
+            after = {k:out.get(k,item[k]) for k in ('title','description','category','tags','status')}
+            details = out.get('details',item['details'])
+            provenance = dict(details.get('field_provenance',{}))
+            for field in fields:
+                provenance[field] = {'authority':'operator_approved','source':'ai_suggestion','enrichment':eid}
+            details['field_provenance'] = provenance
+            db.execute('UPDATE assets SET title=?,description=?,category=?,tags=?,status=? WHERE id=?',
+                       (after['title'],after['description'],after['category'],dump(after['tags']),after['status'],ident))
+            if details: store_details(db,ident,details)
+            self.event(db,'reviewed',ident,{'before':{k:item[k] for k in after},'after':after,
+                       'before_details':item['details'],'after_details':details,'enrichment':eid,'accepted':fields})
+            for k in fields: p['values'].pop(k, None)
+            p['conflicts'] = [k for k in p['conflicts'] if k not in fields]
+            p['baseline'] = snapshot(dict(item,**after,details=details))
+            db.execute('UPDATE enrichments SET payload=? WHERE id=?', (dump(p),eid))
+        return self.get(ident)
 
     def inspect_provenance(self, ident):
         from .source_metadata import embedded, companions, exif_fields
@@ -502,8 +561,15 @@ class Catalogue:
             details[key] = [clean_text(x)[:100] for x in values if clean_text(x)]
         if details.get('origin_basis','unknown') not in ('unknown','inferred','confirmed'):
             raise ValueError('Invalid origin provenance.')
-        details = {k:v for k,v in details.items() if k in ('asset_type','origin','origin_basis',
-                   'secondary_categories','collections','entities')}
+        details = {k:v for k,v in details.items() if k in ('asset_type','origin','origin_basis','origin_evidence',
+                   'secondary_categories','collections','entities','field_provenance')}
+        provenance = dict(before.get('details',{}).get('field_provenance',{}))
+        for key in ('title','description','category','tags'):
+            if after[key] != before[key]: provenance[key] = {'authority':'operator_approved','source':'review'}
+        for key in ('asset_type','origin','secondary_categories','collections','entities'):
+            if details.get(key) != before.get('details',{}).get(key):
+                provenance[key] = {'authority':'operator_approved','source':'review'}
+        if provenance: details['field_provenance'] = provenance
         with self.connect() as db:
             db.execute('UPDATE assets SET title=?,description=?,category=?,tags=?,status=? WHERE id=?',
                        (title, after['description'], after['category'], dump(after['tags']), status, ident))
@@ -546,6 +612,9 @@ class Catalogue:
                 if d:
                     store_details(db,target_id,d)
             db.execute('INSERT OR IGNORE INTO asset_links VALUES(?,?,?,?)', (source_id,target_id,'filed_as',stamp()))
+            metadata = dict(target.get('metadata') or {})
+            metadata.setdefault('original_filename', Path(source['path']).name)
+            db.execute('UPDATE assets SET metadata=? WHERE id=?', (dump(metadata),target_id))
             self.event(db,'filing_linked',source_id,{'archive_asset':target_id,'metadata_copied':empty})
 
     def summary(self):
@@ -594,6 +663,7 @@ class Catalogue:
         allowed = self.taxonomy()['subjects']
         unique = list(dict.fromkeys(ids))
         from .filing_policy import inferred_type
+        from .semantic import assess_title
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             prepared = []
@@ -611,7 +681,10 @@ class Catalogue:
                 if kind == 'image' and s['category']=='documents': kind = 'document'
                 details = dict(before_details or {'asset_type':kind,'origin':'unknown','origin_basis':'unknown'})
                 sub = clean_text(s.get('subcategory','')).replace('/','-')[:100]
-                after = {'title':item['title'],'category':s['category']+('/'+sub if sub else ''),
+                title = item['title']
+                if assess_title(title,kind) != 'meaningful' and assess_title(s.get('short_name'),kind)=='meaningful':
+                    title = clean_text(s['short_name'])[:300]
+                after = {'title':title,'category':s['category']+('/'+sub if sub else ''),
                          'description':str(s.get('description',''))[:8000],
                          'tags':[str(t)[:100] for t in s.get('tags',[])[:100]],'status':'reviewed'}
                 prepared.append((ident,item,after,before_details,details))

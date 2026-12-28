@@ -96,15 +96,15 @@ def _dispatch(method, url, body=None, importer=None):
         mime, data = resource(path[1:])
         return 200, mime, data
     if method == 'GET' and path in ('/image-reference-library', '/visual-reference-library/discover'):
-        return 200, 'text/html; charset=utf-8', (WEB / 'index_v2.html').read_bytes()
+        return 200, 'text/html; charset=utf-8', (WEB / 'index_v3.html').read_bytes()
     if method == 'GET' and path in ('/irl-ui.js', '/irl-ui.css'):
-        name = 'app_v2.js' if path.endswith('.js') else 'style_v2.css'
+        name = 'app_v3.js' if path.endswith('.js') else 'style_v3.css'
         return 200, ('text/javascript' if name.endswith('.js') else 'text/css') + '; charset=utf-8', (WEB / name).read_bytes()
     cat, jobs = instance()
     body = body or {}
     result = None
     if method == 'GET' and path == '/irl/api/v1/info':
-        result = {'readiness_version':2, 'roots': list(cat.roots), 'classification': jobs.classifier is not None, 'filing': jobs.allow_writes,
+        result = {'readiness_version':3, 'roots': list(cat.roots), 'classification': jobs.classifier is not None, 'filing': jobs.allow_writes,
                   'cleanup': jobs.allow_cleanup, 'unattended':jobs.allow_unattended}
     elif method == 'GET' and path == '/irl/api/v1/metrics':
         result = performance_metrics()
@@ -139,6 +139,10 @@ def _dispatch(method, url, body=None, importer=None):
         result = cat.get(ident)
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/review', path)):
         result = cat.review(m[1], body)
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/enrich', path)):
+        result = {'id':jobs.submit('enrich', ids=[m[1]])}
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/enrichment/accept', path)):
+        result = cat.accept_enrichment(m[1], body.get('id'), body.get('fields'))
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/undo-review', path)):
         result = cat.undo_review(m[1])
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/inspect-provenance', path)):
