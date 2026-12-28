@@ -136,6 +136,12 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'GET' and path == '/irl/api/v1/batches':
         from .batches import list_batches
         result = list_batches(cat)
+    elif method == 'POST' and path == '/irl/api/v1/batches':
+        from .batches import create
+        result = create(cat,body.get('ids'))
+    elif method == 'POST' and path == '/irl/api/v1/selection-state':
+        from .batches import selection_state
+        result = selection_state(cat,body.get('ids'))
     elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})', path)):
         from .batches import results
         result = results(cat,m[1])
@@ -146,16 +152,29 @@ def _dispatch(method, url, body=None, importer=None):
         entry = describe(cat,m[2])
         if entry['blocking']: raise ValueError('; '.join(entry['blocking']))
         item = dict(cat.get(m[2]), **entry['fields'])
-        result = dict(plan_asset(cat,m[2],item_override=item), token=entry['token'])
+        try: reserved = json.loads(get('avoid','[]'))
+        except (ValueError, TypeError): raise ValueError('Invalid reserved destinations.')
+        if not isinstance(reserved,list) or len(reserved)>10000 or any(not isinstance(x,str) for x in reserved):
+            raise ValueError('Invalid reserved destinations.')
+        result = dict(plan_asset(cat,m[2],item_override=item,reserved=set(reserved)), token=entry['token'], sha256=item['sha256'])
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/defer', path)):
         from .batches import defer
         result = defer(cat,m[1],body.get('ids'),body.get('deferred'))
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/approve-and-file', path)):
         from .batches import approve
         if not jobs.allow_writes: raise ValueError('Archive writes are disabled.')
-        ids = approve(cat,m[1],body.get('entries'))
+        entries = body.get('entries')
+        if not isinstance(entries,list): raise ValueError('Select eligible images.')
+        destinations = {e['id']:e.get('destination') for e in entries}
+        from .filing_policy import validate_filename
+        from pathlib import PurePosixPath
+        for relative in destinations.values():
+            if not isinstance(relative,str) or '\\' in relative: raise ValueError('A validated destination is required.')
+            validate_filename(PurePosixPath(relative).name)
+            cat.path('archive',relative)
+        ids = approve(cat,m[1],entries)
         try:
-            result = {'approved':ids,'job':jobs.submit('file',ids=ids)}
+            result = {'approved':ids,'job':jobs.submit('file',ids=ids,destinations=destinations)}
         except (ValueError, OSError) as exc:
             result = {'approved':ids,'job':None,'error':'Approved, but filing could not be queued: '+str(exc)}
     elif method == 'GET' and path == '/irl/api/v1/summary':

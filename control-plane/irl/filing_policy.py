@@ -15,6 +15,68 @@ DEFAULT_ROUTES = {
     'generated artwork': 'Generated Artwork',
 }
 RESERVED = re.compile(r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)', re.I)
+UUID = re.compile(r'(?i)(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![a-z0-9])')
+STAMP = re.compile(r'(?i)\d{8}T\d{6}\d*Z?|\d{4}[-_]\d{2}[-_]\d{2}(?:[T_ ]\d{2}[-_:]\d{2}[-_:]\d{2}(?:\.\d+)?Z?)?|\d{2}[-_]\d{2}[-_]\d{4}')
+HEX = re.compile(r'(?i)(?<![a-z0-9])[0-9a-f]{8,64}(?![a-z0-9])')
+GENERATED = re.compile(r'(?i)^\s*ariadne[-_](?:image|video|render|output)(?:[-_]|$)')
+
+
+def clean_description(value):
+    text = str(value or '')
+    text = UUID.sub(' ', text)
+    text = STAMP.sub(' ', text)
+    text = HEX.sub(' ', text)
+    text = GENERATED.sub(' ', text)
+    text = re.sub(r'(?i)^\s*ariadne[-_]+', '', text)
+    return re.sub(r'\s+', ' ', re.sub(r'[_-]+', ' ', text)).strip(' .-_')
+
+
+def machine_name(value):
+    text = str(value or '').strip()
+    return bool(GENERATED.match(text) or UUID.search(text) or STAMP.search(text) or HEX.search(text)
+                or re.match(r'(?i)^(?:IMG|DSC|PXL|DSCF|DCIM)[_ -]*\d', text)
+                or re.match(r'(?i)^ariadne[_-]', text))
+
+
+def archive_filename(item, day, extension):
+    from .semantic import assess_title
+    title = item.get('title') or ''
+    kind = (item.get('details') or {}).get('asset_type','image')
+    # Keep established production identifiers when they contain a useful code.
+    functional = (kind in ('overlay','production thumbnail') and
+                  re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*', title or '')
+                  and not machine_name(title))
+    if functional:
+        description = title
+    else:
+        suggested = (item.get('suggestion') or {}).get('short_name','')
+        choices = [title, suggested] if not machine_name(title) else [suggested, title]
+        description = ''
+        for choice in choices:
+            if not choice: continue
+            cleaned = clean_description(choice)
+            if (not machine_name(cleaned) and assess_title(cleaned,kind)=='meaningful'
+                    and cleaned.lower() not in ('ariadne','untitled thumbnail')):
+                description = cleaned; break
+        if not description:
+            raise ValueError('A descriptive archive name is required. Edit the title using the saved analysis.')
+    if not re.fullmatch(r'\.[a-zA-Z0-9]{1,8}',extension): raise ValueError('Invalid image extension.')
+    name = day.isoformat() + '-' + slug(description) + extension
+    validate_filename(name)
+    return name
+
+
+def validate_filename(name):
+    match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})-([a-z0-9]+(?:-[a-z0-9]+)*)\.[A-Za-z0-9]{1,8}', str(name))
+    if not match: raise ValueError('Archive filename must be YYYY-MM-DD-descriptive-name.ext.')
+    try: date.fromisoformat(match[1])
+    except ValueError as exc: raise ValueError('Invalid archive filename date.') from exc
+    body = match[2]
+    if (STAMP.search(body) or UUID.search(body) or HEX.search(body) or GENERATED.match(body)
+            or re.match(r'^(?:ariadne-|(?:img|dsc|pxl|dscf|dcim)-?\d|untitled(?:-|$))',body)
+            or body in ('image','photo','untitled','file')):
+        raise ValueError('Archive filename contains a machine identifier or lacks a description.')
+    return name
 
 
 def safe_component(value):
@@ -90,33 +152,14 @@ def proposal(catalogue, item, details=None):
     types, subjects = routes(catalogue.data)
     folder = types.get(type_name) or subjects.get(primary) or (primary.title() if primary and primary != 'other' else 'Other')
     folder = safe_component(folder)
-    original = source.name
-    dated = re.match(r'^(\d{4}-\d{2}-\d{2})[-_ ]', original)
-    valid_dated = False
-    if dated:
-        try: date.fromisoformat(dated[1]); valid_dated = True
-        except ValueError: pass
-    from .semantic import assess_title
-    title = item.get('title') or source.stem
-    if assess_title(title, type_name) == 'meaningful':
-        base = day.isoformat() + '-' + slug(title)
-        # Avoid repeating the date when it is already part of an approved title.
-        if str(title).startswith(day.isoformat()):
-            base = day.isoformat() + '-' + slug(str(title)[10:].lstrip(' -_'))
-    elif valid_dated:
-        base = day.isoformat() + source.stem[10:]
-        # Existing meaningful dated names are retained when Windows-safe.
-        if re.search(r'[<>:"/\\|?*\x00-\x1f]', base) or RESERVED.match(base) or base.endswith((' ', '.')):
-            base = day.isoformat() + '-' + slug(base[11:])
-    else:
-        base = day.isoformat() + '-' + slug(title)
-    ext = source.suffix.lower()
-    if not re.fullmatch(r'\.[a-z0-9]{1,8}', ext): raise ValueError('Invalid image extension.')
-    relative = f'{folder}/{day.year}/{base}{ext}'
+    filename = archive_filename(dict(item,details=details),day,source.suffix)
+    base, ext = Path(filename).stem, Path(filename).suffix
+    relative = f'{folder}/{day.year}/{filename}'
     if len(str(catalogue.roots['archive'] / relative)) > 240:
         base = day.isoformat() + '-' + slug(base[11:])[:40]
         relative = f'{folder}/{day.year}/{base}{ext}'
     if len(str(catalogue.roots['archive'] / relative)) > 240:
         raise ValueError('Archive path is too long.')
+    validate_filename(Path(relative).name)
     return {'relative': relative, 'filename': Path(relative).name, 'date': day.isoformat(),
             'date_source': provenance, 'asset_type': type_name, 'primary_category': primary}

@@ -8,7 +8,7 @@ import hashlib
 import time
 
 from .catalogue import digest, dump, stamp
-from .filing_policy import proposal
+from .filing_policy import proposal, validate_filename
 from .diagnostics import event as diagnostic
 
 
@@ -62,7 +62,7 @@ def remove_verified(path, expected):
             raise ctypes.WinError(ctypes.get_last_error())
 
 
-def plan_asset(catalogue, ident, preview=False, item_override=None):
+def plan_asset(catalogue, ident, preview=False, item_override=None, reserved=()):
     started = time.perf_counter()
     item = item_override if item_override is not None else catalogue.get(ident)
     if item['root'] != 'inbox': raise ValueError('Only inbox assets may be filed.')
@@ -79,6 +79,9 @@ def plan_asset(catalogue, ident, preview=False, item_override=None):
                              (item['sha256'],)).fetchall() if item['sha256'] else []
     for match in matches:
         path = catalogue.path('archive', match['path'])
+        if match['path'] in reserved: continue
+        try: validate_filename(path.name)
+        except ValueError: continue  # Leave legacy archive names untouched.
         if path.is_file() and digest(path) == item['sha256']:
             diagnostic('plan-verified-duplicate', elapsed_ms=round((time.perf_counter()-started)*1000, 2))
             return dict(plan, relative=match['path'], filename=path.name, duplicate=True)
@@ -86,6 +89,8 @@ def plan_asset(catalogue, ident, preview=False, item_override=None):
     p = Path(relative)
     for number in range(1, 10000):
         candidate = relative if number == 1 else (p.parent / (p.stem + '-' + str(number) + p.suffix)).as_posix()
+        validate_filename(Path(candidate).name)
+        if candidate in reserved: continue
         dest = catalogue.path('archive', candidate)
         if not dest.exists() or digest(dest) == item['sha256']:
             diagnostic('plan-destination', elapsed_ms=round((time.perf_counter()-started)*1000, 2))
@@ -101,14 +106,14 @@ def initialise(catalogue):
         db.execute('CREATE INDEX IF NOT EXISTS operations_asset ON operations(asset_id,updated)')
 
 
-def file_asset(catalogue, ident, allow_writes=False):
+def file_asset(catalogue, ident, allow_writes=False, expected=None):
     if not allow_writes:
         raise ValueError('Archive writes are disabled in this configuration.')
     with filing_lock(catalogue):
-        return _file_asset(catalogue, ident)
+        return _file_asset(catalogue, ident, expected)
 
 
-def _file_asset(catalogue, ident):
+def _file_asset(catalogue, ident, expected=None):
     item = catalogue.get(ident)
     if item['root'] != 'inbox' or item['status'] != 'reviewed':
         raise ValueError('Only reviewed inbox images may be filed.')
@@ -122,6 +127,9 @@ def _file_asset(catalogue, ident):
         previous = db.execute('SELECT * FROM operations WHERE asset_id=? ORDER BY updated DESC LIMIT 1',
                               (ident,)).fetchone()
     relative = previous['destination'] if previous else plan_asset(catalogue, ident)['relative']
+    validate_filename(Path(relative).name)
+    if expected is not None and relative != expected:
+        raise ValueError('Destination changed since approval. Prepare and approve the destination again.')
     destination = catalogue.path('archive', relative)
     if previous:
         operation, stage = previous['id'], catalogue.path('archive', previous['stage'])

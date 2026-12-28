@@ -74,8 +74,8 @@ async function request(path, body, timeout=body===undefined?15000:30000){
 function safe(fn){return (...args)=>Promise.resolve().then(()=>fn(...args)).catch(e=>notice(e.message));}
 function el(tag,text,cls){const n=document.createElement(tag); if(text!==undefined)n.textContent=text; if(cls)n.className=cls; return n;}
 function saveSelection(){
- $('selected').textContent=selected.size+' selected on this page';
- if(pageKey)sessionStorage.setItem('irl-selection:'+view,JSON.stringify({key:pageKey,ids:[...selected]}));
+ $('selected').textContent=selected.size+' selected across pages';
+ sessionStorage.setItem('irl-selection:'+view,JSON.stringify({ids:[...selected],items:[...selected].map(id=>selectionInfo.get(id)).filter(Boolean)}));
 }
 function link(label,href){const a=el('a',label,'button'); a.href=href; return a;}
 const base='/image-reference-library';
@@ -108,11 +108,12 @@ async function browse(preserve=false){
  const serial=++browseRequest, q=filters();q.set('offset',offset);q.set('limit',pageSize);q.set('sort',$('sort').value);q.set('compact','1');
  const key=q.toString();
  if(key!==pageKey){
-  selected.clear();selectionInfo.clear();pageKey=key;
+  pageKey=key;
   if(!restoredSelection){
    restoredSelection=true;
    try{const saved=JSON.parse(sessionStorage.getItem('irl-selection:'+view)||'null');
-    if(saved?.key===key)for(const id of saved.ids)selected.add(id);
+    for(const id of saved?.ids||[])selected.add(id);
+    for(const item of saved?.items||[])selectionInfo.set(item.id,item);
    }catch(_){}
   }
   saveSelection();
@@ -154,7 +155,7 @@ async function browse(preserve=false){
    $('prev').disabled=offset===0;$('next').disabled=offset+pageSize>=total;
    $('select-all').disabled=!selectionInfo.size;updateBatchActions();return;
   }
-  selected.clear();selectionInfo.clear();saveSelection();
+  saveSelection();
   $('gallery').replaceChildren();$('gallery').setAttribute('aria-busy','false');
   $('browse-state').textContent='Could not load images. '+e.message+' ';
   const retry=el('button','Retry loading');retry.onclick=safe(()=>browse());$('browse-state').append(retry);
@@ -169,7 +170,6 @@ async function browse(preserve=false){
  }
  gallerySignature=signature;
  total=data.total; $('gallery').replaceChildren();
- selectionInfo.clear();
  $('filter-label').textContent=total+' images';
  $('browse-state').textContent=data.items.length?'Loading thumbnails…':'No images match these filters.';
  let firstLoaded=false, eagerFailures=0;
@@ -206,7 +206,12 @@ async function browse(preserve=false){
  $('count').textContent=total?`${offset+1}–${Math.min(offset+pageSize,total)} of ${total}`:'0 results';
  $('prev').disabled=offset===0;$('next').disabled=offset+pageSize>=total;saveSelection();updateBatchActions();
  const eligible=new Set(data.items.filter(x=>x.status!=='source_removed').map(x=>x.id));
- for(const id of selected)if(!eligible.has(id))selected.delete(id);
+ if(selected.size){
+  try{const fresh=await request('selection-state',{ids:[...selected]});if(serial!==browseRequest)return;
+   const found=new Set(fresh.map(x=>x.id));for(const id of selected)if(!found.has(id)){selected.delete(id);selectionInfo.delete(id);}
+   for(const item of fresh)selectionInfo.set(item.id,item);
+  }catch(e){pageReady=false;notice('Selection could not be refreshed. Retry loading before acting.');return;}
+ }
  pageReady=true;$('select-all').disabled=!eligible.size;$('gallery').setAttribute('aria-busy','false');
  saveSelection();updateBatchActions();markGalleryReady();
  if(preserve)requestAnimationFrame(()=>window.scrollTo(0,scroll));
@@ -224,8 +229,8 @@ function filters(){
 function selectionGroups(items){
  const groups={analysis:[],review:[],filing:[],other:[]};
  for(const item of items){
-  if(['indexed','unverified'].includes(item.status))groups.analysis.push(item.id);
-  else if(['needs_review','analysed'].includes(item.status))groups.review.push(item.id);
+  if(['indexed','unverified'].includes(item.status)&&!item.has_suggestion)groups.analysis.push(item.id);
+  else if(item.root==='inbox'&&(['needs_review','analysed'].includes(item.status)||item.has_suggestion&&['indexed','unverified'].includes(item.status))&&!item.linked_asset)groups.review.push(item.id);
   else if(item.root==='inbox'&&item.status==='reviewed'&&!item.linked_asset)groups.filing.push(item.id);
   else groups.other.push(item.id);
  }
@@ -245,13 +250,17 @@ function updateBatchActions(){
  for(const [id,key,label,available] of [
   ['classify','analysis','Analyse selected',!!info.classification&&!submittingAnalysis],
   ['review-selected','review','Review selected',true],
-  ['plan-selected','filing','Preview filing',!!info.filing]]){
+  ['plan-selected','filing','Prepare selected for filing',!!info.filing]]){
   const button=$(id), n=groups[key].length;
   button.hidden=view==='discover'||(selected.size>0&&!n);
   button.disabled=!complete||!n||!available;
   button.textContent=label+(n?' ('+n+')':'');
  }
  $('classify').title=!info.classification?'Local analysis is unavailable.':'Analyse only images awaiting analysis.';
+ const prepared=groups.review.length+groups.filing.length;
+ $('plan-selected').hidden=view!=='inbox'||!prepared;
+ $('plan-selected').disabled=!complete||!prepared||!info.filing;
+ $('plan-selected').textContent='Prepare selected for filing ('+prepared+')';
  $('cleanup').hidden=!info.cleanup||!every(x=>x.root==='inbox'&&x.status==='reviewed'&&!!x.linked_asset);
  $('approve-selected').hidden=!every(x=>x.root==='inbox'&&['needs_review','analysed'].includes(x.status));
  $('import-selected').hidden=!complete;
@@ -331,6 +340,11 @@ async function monitorAnalysis(id){
   }
   if(j.state==='completed'){
    results.replaceChildren(link('Open completed batch results',base+'?view=batches&batch='+id));
+   let pending;try{pending=JSON.parse(sessionStorage.getItem('irl-open-batch')||'null');}catch(_){}
+   if(pending?.job===id){
+    const group=await request('batches',{ids:pending.ids});
+    sessionStorage.removeItem('irl-open-batch');location.href=base+'?view=batches&batch='+group.id;return;
+   }
   }else if(['paused','cancelled'].includes(j.state)&&done>0)await showAnalysisResults(id,results);
   if(['queued','running'].includes(j.state))monitorTimer=setTimeout(()=>monitorAnalysis(id),1500);
   else if(j.state==='completed'){await browse(true);await pollOperations();}
@@ -413,9 +427,12 @@ async function showFilingPreview(ids){
   }catch(e){box.append(el('p','Could not confirm submission. Check Bulk jobs before retrying. '+e.message));}
  });
 }
-$('plan-selected').onclick=safe(()=>{
- const ids=selectionGroups([...selected].map(id=>selectionInfo.get(id)).filter(Boolean)).filing;
- if(pageReady)return showFilingPreview(ids);
+$('plan-selected').onclick=safe(async()=>{
+ const groups=selectionGroups([...selected].map(id=>selectionInfo.get(id)).filter(Boolean));
+ const ids=[...groups.review,...groups.filing];if(!pageReady||!ids.length)return;
+ $('plan-selected').disabled=true;
+ try{const r=await request('batches',{ids});location.href=base+'?view=batches&batch='+r.id;}
+ finally{updateBatchActions();}
 });
 let lastSummary=0;
 async function summary(){
@@ -489,7 +506,7 @@ $('bulk-start').onclick=safe(async()=>{
 $('find').onclick=safe(()=>{offset=0;return browse();});$('search').onkeydown=e=>{if(e.key==='Enter')$('find').click();};
 $('search').oninput=()=>{
  ++browseRequest;if(controller)controller.abort();pageKey='';
- selected.clear();saveSelection();pageReady=false;$('select-all').disabled=true;
+ saveSelection();pageReady=false;$('select-all').disabled=true;
  for(const c of $('gallery').querySelectorAll('input[type=checkbox]')){c.checked=false;c.disabled=true;}
  updateBatchActions();$('browse-state').textContent='Press Search to apply the new query.';
 };
@@ -498,16 +515,18 @@ $('status').onchange=safe(()=>goStatus($('status').value));
 $('prev').onclick=safe(()=>{offset=Math.max(0,offset-pageSize);return browse();});$('next').onclick=safe(()=>{offset+=pageSize;return browse();});
 $('scan').onclick=safe(()=>submitJob({kind:'inventory',root:view==='inbox'?'inbox':'archive'}));
 $('classify').onclick=safe(async()=>{
- const ids=[...selected].filter(id=>['indexed','unverified'].includes(selectionInfo.get(id)?.status));
+ const ids=selectionGroups([...selected].map(id=>selectionInfo.get(id)).filter(Boolean)).analysis;
  if(!pageReady||!ids.length)throw Error('Select eligible images on this page.');
  submittingAnalysis=true;updateBatchActions();
  $('analysis-monitor').hidden=false;$('analysis-status').textContent='Submitting assisted analysis…';
  try{
   const r=await request('jobs',{kind:'classify',root:view==='inbox'?'inbox':'archive',mode:'assisted',ids});
+  if(view==='inbox'){
+   const group=selectionGroups([...selected].map(id=>selectionInfo.get(id)).filter(Boolean));
+   sessionStorage.setItem('irl-open-batch',JSON.stringify({job:r.id,ids:[...group.analysis,...group.review,...group.filing]}));
+  }
   sessionStorage.setItem(analysisStorage(),r.id);
   sessionStorage.setItem('irl-analysis-items:'+r.id,JSON.stringify(ids.map(id=>({id,title:selectionInfo.get(id)?.title}))));
-  for(const id of ids)selected.delete(id);
-  for(const c of $('gallery').querySelectorAll('input[type=checkbox]'))c.checked=selected.has(c.dataset.assetId);
   saveSelection();$('analysis-results').replaceChildren();delete $('analysis-results').dataset.loaded;
   await monitorAnalysis(r.id);await pollOperations();
  }catch(e){$('analysis-status').textContent='Could not confirm submission. Check Bulk jobs before retrying. '+e.message;throw e;}
@@ -524,8 +543,7 @@ $('review-selected').onclick=safe(()=>{
 $('clear').onclick=safe(()=>{selected.clear();saveSelection();return browse();});
 $('select-all').onclick=safe(async()=>{
  if(!pageReady)return;
- for(const [id,item] of selectionInfo)if(item.status!=='source_removed')selected.add(id);
- for(const check of $('gallery').querySelectorAll('input[type=checkbox]'))check.checked=!check.disabled;
+ for(const check of $('gallery').querySelectorAll('input[type=checkbox]'))if(!check.disabled){selected.add(check.dataset.assetId);check.checked=true;}
  saveSelection();updateBatchActions();
 });
 $('auto').onclick=safe(()=>{const threshold=Number($('threshold').value), category=$('allowed-category').value;
@@ -761,7 +779,7 @@ async function jobs(){
    }
   }
   else if(j.error)p.append(el('p',j.error));const acts=el('div',undefined,'actions');
-  if(j.kind==='classify'&&j.state==='completed'&&j.total>0&&j.total<=100)
+  if(j.kind==='classify'&&j.state==='completed'&&j.total>0&&j.total<=10000)
    acts.append(link('Open batch results',base+'?view=batches&batch='+j.id));
   const detail=el('button','Details');detail.onclick=safe(async()=>{const d=await request('jobs/'+j.id);notice(d.errors.length?d.errors.map(x=>x.item+': '+x.error).join(' · '):'No item errors.');});acts.append(detail);
   if(j.failed){const retry=el('button','Retry failed items');retry.onclick=safe(async()=>{await request('jobs/'+j.id+'/retry',{});await jobs();});acts.append(retry);}
@@ -830,14 +848,15 @@ function batchReviewURL(id){return base+'?view=review&asset='+id+'&from=batch&ba
 function updateBatchActions(){
  if(!batchData)return;
  const ready=batchData.items.filter(x=>!x.deferred&&!x.blocking.length&&batchPlans.get(x.id)?.token===x.token);
- const ack=ready.some(x=>x.concerns.length);
- $('batch-ack').closest('label').hidden=!ack;
- $('batch-file').disabled=batchLoading||!info.filing||!ready.length||(ack&&!$('batch-ack').checked);
- $('batch-file').textContent='Approve and file batch ('+ready.length+')';
+ const concerns=ready.filter(x=>x.concerns.length).length;
+ $('batch-approval-note').textContent='Filing approves the displayed metadata and destinations.'+
+  (concerns?' Includes '+concerns+' images with the displayed classification concerns.':'');
+ $('batch-file').disabled=batchLoading||!info.filing||!ready.length;
+ $('batch-file').textContent='Approve and file selected ('+ready.length+')';
 }
 async function loadBatch(id){
  const generation=++batchGeneration;batchData=null;batchPlans=new Map();batchLoading=true;
- $('batch-ack').checked=false;$('batch-actions').hidden=true;$('batch-cards').replaceChildren();
+ $('batch-actions').hidden=true;$('batch-continue').hidden=true;$('batch-cards').replaceChildren();
  $('batch-status').textContent='Loading saved analysis…';
  try{
   const data=await request('batches/'+id);if(generation!==batchGeneration)return;
@@ -868,7 +887,7 @@ async function loadBatch(id){
      const warning=el('div',undefined,'batch-warning');
      warning.append(el('strong','Review concerns'),el('p',[...item.blocking,...item.concerns,item.uncertainty].filter(Boolean).join(' · ')));body.append(warning);
     }
-    const dest=el('p',item.deferred?'Deferred from this batch.':item.filed?'Already filed.':item.blocking.length?'Resolve the exception in individual review.':'Checking destination…');
+   const dest=el('p',item.deferred?'Deferred from this batch.':item.filed?'Already filed.':item.blocking.length?'Resolve the exception in individual review.':'Checking destination…','batch-destination');
     body.append(dest,select,link('Review individually',batchReviewURL(item.id)));
     if(item.deferred){const restore=el('button','Restore to batch');restore.onclick=safe(async()=>{
      await request('batches/'+id+'/defer',{ids:[item.id],deferred:false});await loadBatch(id);
@@ -887,9 +906,34 @@ async function loadBatch(id){
     batchPlans.set(item.id,p);dest.textContent='Destination · '+p.relative;
    }catch(e){failed++;dest.textContent='Destination unavailable · '+e.message;}
   }}
-  await Promise.all(Array.from({length:Math.min(3,work.length)},worker));
+  await Promise.all(Array.from({length:Math.min(6,work.length)},worker));
   if(generation!==batchGeneration)return;
-  $('batch-status').textContent='Saved group · '+data.items.length+' images · '+failed+' destination checks failed. No files have been submitted.';
+  // Resolve collisions within this selection in the same ID order used by the filing worker.
+  const reserved=new Map(), hashes=new Map();
+  for(const item of [...data.items].sort((a,b)=>a.id.localeCompare(b.id))){
+   let plan=batchPlans.get(item.id);if(!plan)continue;
+   const card=[...$('batch-cards').querySelectorAll('.batch-select')].find(c=>c.value===item.id)?.closest('.batch-card');
+   const same=plan.sha256&&hashes.get(plan.sha256);
+   if(same){
+    plan={...plan,relative:same.relative,filename:same.filename,duplicate:true};
+    batchPlans.set(item.id,plan);
+    if(card)card.querySelector('.batch-destination').textContent='Destination · '+plan.relative+' (same content)';
+    continue;
+   }
+   const key=plan.relative.toLowerCase(), prior=reserved.get(key);
+   if(prior&&prior.sha256!==plan.sha256){
+    try{const avoid=[...reserved.values()].filter(p=>p.sha256!==plan.sha256&&p.relative.startsWith(plan.relative.slice(0,plan.relative.lastIndexOf('.')))).map(p=>p.relative);
+     plan=await request('batches/'+id+'/plan/'+item.id+'?avoid='+encodeURIComponent(JSON.stringify(avoid)),undefined,60000);
+     if(plan.token!==item.token)throw Error('Metadata changed. Refresh batch results.');
+     batchPlans.set(item.id,plan);
+     if(card)card.querySelector('.batch-destination').textContent='Destination · '+plan.relative;
+    }catch(e){batchPlans.delete(item.id);failed++;if(card)card.querySelector('.batch-destination').textContent='Destination unavailable · '+e.message;}
+   }
+   if(batchPlans.has(item.id)){reserved.set(plan.relative.toLowerCase(),plan);if(plan.sha256)hashes.set(plan.sha256,plan);}
+  }
+  const ready=batchPlans.size;
+  $('batch-status').textContent=data.items.length+' selected · '+ready+' validated · '+failed+' destination failures · '+
+   data.items.filter(x=>x.deferred||x.filed||x.blocking.length).length+' excluded. No files submitted.';
  }catch(e){$('batch-status').textContent='Could not load batch: '+e.message;}
  finally{if(generation===batchGeneration){batchLoading=false;updateBatchActions();}}
 }
@@ -897,12 +941,13 @@ async function initBatches(){
  $('batch-results').hidden=false;
  const list=await request('batches');const select=$('batch-select');select.replaceChildren();
  for(const b of list)select.append(new Option(b.created+' · '+b.total+' images · '+b.id.slice(0,8),b.id));
- if(!list.length){$('batch-status').textContent='No completed groups of 1–100 images.';return;}
- const requested=params.get('batch');if(list.some(b=>b.id===requested))select.value=requested;
+ const requested=params.get('batch');
+ if(requested&&!list.some(b=>b.id===requested))select.append(new Option('Requested batch · '+requested.slice(0,8),requested));
+ if(!list.length&&!requested){$('batch-status').textContent='No completed batches.';return;}
+ if(requested)select.value=requested;
  select.onchange=()=>{location.href=base+'?view=batches&batch='+select.value;};
  await loadBatch(select.value);
 }
-$('batch-ack').onchange=updateBatchActions;
 $('batch-review').onclick=()=>{
  const ids=[...document.querySelectorAll('.batch-select:checked')].map(x=>x.value);
  if(ids.length!==1){notice('Select one image to review individually, or use its Review individually link.');return;}
@@ -916,8 +961,8 @@ $('batch-defer').onclick=safe(async()=>{
 $('batch-file').onclick=safe(async()=>{
  if($('batch-file').disabled||!batchData)return;
  const entries=batchData.items.filter(x=>!x.deferred&&!x.blocking.length&&batchPlans.get(x.id)?.token===x.token)
-  .map(x=>({id:x.id,token:x.token,acknowledged:$('batch-ack').checked}));
- if(!confirm('Approve the displayed metadata and file '+entries.length+' images to the archive? Inbox originals will be retained.'))return;
+  .map(x=>({id:x.id,token:x.token,acknowledged:true,destination:batchPlans.get(x.id).relative}));
+ if(!entries.length)return;
  $('batch-file').disabled=true;$('batch-status').textContent='Approving and submitting guarded filing…';
  try{
   const r=await request('batches/'+batchData.id+'/approve-and-file',{entries});
@@ -925,7 +970,10 @@ $('batch-file').onclick=safe(async()=>{
   for(;;){const d=await request('jobs/'+r.job);const j=d.job;
    $('batch-status').textContent='Filing and verification · '+j.done+' / '+j.total+' · '+j.state;
    if(!['queued','running'].includes(j.state)){
-    await loadBatch(batchData.id);$('batch-status').textContent=d.errors.length?'Filing completed with errors: '+d.errors.map(e=>e.error).join(' · '):'Filing '+j.state+' · verified copies indexed. Inbox originals retained.';return;
+   const errors=j.failed||0, ok=(j.done||0)-errors;
+    $('batch-status').textContent='Filing '+j.state+' · '+ok+' verified · '+errors+' failed · '+
+     Math.max(0,entries.length-ok-errors)+' remaining.'+(errors?' '+d.errors.map(e=>e.error).join(' · '):'')+' Inbox originals retained.';
+    $('batch-continue').hidden=false;return;
    }
    await new Promise(r=>setTimeout(r,1200));
   }

@@ -90,6 +90,11 @@ CREATE INDEX IF NOT EXISTS job_items_item ON job_items(item,job_id);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state,created);
 CREATE TABLE IF NOT EXISTS batch_deferrals(job_id TEXT NOT NULL REFERENCES jobs(id),
  asset_id TEXT NOT NULL REFERENCES assets(id), created TEXT NOT NULL, PRIMARY KEY(job_id,asset_id));
+CREATE TABLE IF NOT EXISTS filing_batches(id TEXT PRIMARY KEY, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS filing_batch_items(batch_id TEXT NOT NULL REFERENCES filing_batches(id),
+ asset_id TEXT NOT NULL REFERENCES assets(id), PRIMARY KEY(batch_id,asset_id));
+CREATE TABLE IF NOT EXISTS filing_batch_exclusions(batch_id TEXT NOT NULL,
+ asset_id TEXT NOT NULL REFERENCES assets(id), created TEXT NOT NULL, PRIMARY KEY(batch_id,asset_id));
 CREATE TABLE IF NOT EXISTS asset_details(
  asset_id TEXT PRIMARY KEY REFERENCES assets(id), asset_type TEXT NOT NULL DEFAULT 'image',
  origin TEXT NOT NULL DEFAULT 'unknown', details TEXT NOT NULL DEFAULT '{}');
@@ -676,6 +681,12 @@ class Catalogue:
             db.execute('INSERT OR IGNORE INTO asset_links VALUES(?,?,?,?)', (source_id,target_id,'filed_as',stamp()))
             metadata = dict(target.get('metadata') or {})
             metadata.setdefault('original_filename', Path(source['path']).name)
+            sources = list(metadata.get('filing_sources') or [])
+            identity = {'asset_id':source_id,'inbox_filename':Path(source['path']).name,
+                        'original_filename':source['original_filename'],'relative_path':source['path'],
+                        'catalogue_title':source['title'],'sha256':source['sha256']}
+            if not any(s.get('asset_id')==source_id for s in sources): sources.append(identity)
+            metadata['filing_sources'] = sources
             db.execute('UPDATE assets SET metadata=? WHERE id=?', (dump(metadata),target_id))
             self.event(db,'filing_linked',source_id,{'archive_asset':target_id,'metadata_copied':empty})
 

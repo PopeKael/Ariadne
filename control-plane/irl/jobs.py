@@ -63,7 +63,7 @@ class Jobs:
     def close(self):
         self.stop.set(); self.wake.set(); self.thread.join(timeout=5)
 
-    def submit(self, kind, root='', ids=None, mode='assisted', rules=None, batch_size=None):
+    def submit(self, kind, root='', ids=None, mode='assisted', rules=None, batch_size=None, destinations=None):
         if kind not in ('inventory', 'scan', 'classify', 'enrich', 'file', 'cleanup'):
             raise ValueError('Unknown job kind.')
         if kind in ('scan', 'inventory') and root not in self.catalogue.roots:
@@ -71,6 +71,15 @@ class Jobs:
         scoped = kind == 'classify' and ids is None and root in self.catalogue.roots
         if kind not in ('scan', 'inventory') and not scoped and (not isinstance(ids, list) or not ids or len(ids) > 10000):
             raise ValueError('Select between 1 and 10000 assets.')
+        if kind == 'classify' and not scoped:
+            from .batches import selection_state
+            rows = selection_state(self.catalogue,ids)
+            if (len(rows)!=len(set(ids)) or any(r['status'] not in ('indexed','unverified') or r['has_suggestion']
+                                              or (root and r['root']!=root) for r in rows)):
+                raise ValueError('Selection contains images already analysed or unavailable for analysis.')
+        if destinations is not None and (kind != 'file' or not isinstance(destinations,dict)
+                or set(destinations)!=set(ids or []) or any(not isinstance(v,str) for v in destinations.values())):
+            raise ValueError('Filing destinations must match the selected images.')
         if batch_size is not None and (not isinstance(batch_size,int) or not 1 <= batch_size <= 1000000):
             raise ValueError('Invalid batch size.')
         if kind in ('classify','enrich') and self.classifier is None:
@@ -107,6 +116,7 @@ class Jobs:
                 raise ValueError('Unknown allowed category.')
         ident = str(uuid.uuid4())
         request = {'root': root, 'ids': ids or [], 'mode': mode, 'rules': rules or {}}
+        if destinations is not None: request['destinations'] = destinations
         with self.catalogue.connect() as db:
             if kind == 'inventory':
                 db.execute('BEGIN IMMEDIATE')
@@ -195,6 +205,7 @@ class Jobs:
             counts = dict(db.execute('SELECT state,count(*) FROM job_items WHERE job_id=? GROUP BY state', (ident,)))
             data['total'] = sum(counts.values())
             data['done'] = counts.get('done', 0) + counts.get('error', 0)
+            data['failed'] = counts.get('error', 0)
             data['status_info'] = describe(data['state'],data['error'],
                 superseded=data['state']=='paused' and superseded(db,ident,data['kind']))
             return {'job':data, 'errors':errors}
@@ -334,7 +345,7 @@ class Jobs:
                 if kind == 'scan':
                     self.catalogue.index(request['root'], item)
                 elif kind == 'file':
-                    file_asset(self.catalogue, item, self.allow_writes)
+                    file_asset(self.catalogue, item, self.allow_writes, request.get('destinations',{}).get(item))
                 elif kind == 'cleanup':
                     cleanup_inbox(self.catalogue, item, self.allow_cleanup)
                 elif kind == 'enrich':
@@ -380,7 +391,7 @@ class Jobs:
                     with self.catalogue.connect() as db:
                         db.execute('INSERT OR REPLACE INTO suggestions VALUES(?,?,?,?)', (item, dump(result), model, stamp()))
                         self.catalogue.store_enrichment(db,item,result,model,existing)
-                        db.execute("UPDATE assets SET status=? WHERE id=? AND status='indexed'",
+                        db.execute("UPDATE assets SET status=? WHERE id=? AND status IN ('indexed','unverified')",
                                    ('analysed' if request['mode']=='analysis_only' else 'needs_review', item))
                         self.catalogue.event(db, 'suggested', item, {'model': model, 'job': ident})
                     if (request['mode'] in ('autonomous','autonomous_file')

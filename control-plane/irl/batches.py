@@ -1,10 +1,12 @@
 """Review durable analysis groups using saved results only."""
 import hashlib
 import re
+import uuid
 from pathlib import Path
 
 from .catalogue import dump, stamp, store_details
 from .semantic import assess_title, proposal, quality
+from .filing_policy import machine_name
 
 
 def candidate(item, result):
@@ -17,7 +19,7 @@ def candidate(item, result):
     title = item['title']
     filename = Path(item.get('original_filename') or item['path']).stem
     identifier = bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*', title))
-    if ('title' not in provenance and not identifier and (title == filename or assess_title(title, d.get('asset_type')) != 'meaningful')
+    if ('title' not in provenance and not identifier and (title == filename or machine_name(title) or assess_title(title, d.get('asset_type')) != 'meaningful')
             and p.get('title')):
         title = p['title']
     category = item['category']
@@ -36,6 +38,8 @@ def candidate(item, result):
 def describe(cat, ident):
     item = cat.get(ident)
     result = item.get('suggestion') or {}
+    if result and item['status'] in ('indexed','unverified'):
+        item = dict(item,status='needs_review')
     filed = bool(item.get('filing_links')) or item['status'] == 'source_removed'
     fields = candidate(item, result) if result or item['status']=='reviewed' else None
     hard, concerns = [], []
@@ -64,10 +68,16 @@ def describe(cat, ident):
 def members(cat, job):
     with cat.connect() as db:
         row = db.execute('SELECT * FROM jobs WHERE id=? AND kind=?',(job,'classify')).fetchone()
-        if not row or row['state'] != 'completed': raise ValueError('Select a completed analysis batch.')
-        ids = [r[0] for r in db.execute('SELECT item FROM job_items WHERE job_id=? ORDER BY rowid',(job,))]
-        if not ids or len(ids)>100: raise ValueError('Batch results support 1–100 images per group.')
+        if row:
+            if row['state'] != 'completed': raise ValueError('Select a completed analysis batch.')
+            ids = [r[0] for r in db.execute('SELECT item FROM job_items WHERE job_id=? ORDER BY item',(job,))]
+        else:
+            row = db.execute('SELECT * FROM filing_batches WHERE id=?',(job,)).fetchone()
+            if not row: raise ValueError('Batch not found.')
+            ids = [r[0] for r in db.execute('SELECT asset_id FROM filing_batch_items WHERE batch_id=? ORDER BY asset_id',(job,))]
+        if not ids or len(ids)>10000: raise ValueError('Batch size must be between 1 and 10000.')
         deferred = {r[0] for r in db.execute('SELECT asset_id FROM batch_deferrals WHERE job_id=?',(job,))}
+        deferred.update(r[0] for r in db.execute('SELECT asset_id FROM filing_batch_exclusions WHERE batch_id=?',(job,)))
     return dict(row), ids, deferred
 
 
@@ -75,8 +85,41 @@ def list_batches(cat):
     with cat.connect() as db:
         rows = db.execute("""SELECT j.id,j.created,count(i.item) AS total FROM jobs j
             JOIN job_items i ON i.job_id=j.id WHERE j.kind='classify' AND j.state='completed'
-            GROUP BY j.id HAVING count(i.item) BETWEEN 1 AND 100 ORDER BY j.created DESC LIMIT 30""").fetchall()
-        return [dict(r) for r in rows]
+            GROUP BY j.id HAVING count(i.item) BETWEEN 1 AND 10000""").fetchall()
+        groups = db.execute('''SELECT b.id,b.created,count(i.asset_id) AS total FROM filing_batches b
+            JOIN filing_batch_items i ON i.batch_id=b.id GROUP BY b.id''').fetchall()
+    return sorted([dict(r) for r in [*rows,*groups]],key=lambda r:r['created'],reverse=True)[:30]
+
+
+def create(cat, ids):
+    if not isinstance(ids,list) or not 1 <= len(ids) <= 10000 or len(set(ids)) != len(ids):
+        raise ValueError('Select between 1 and 10000 distinct images.')
+    items = selection_state(cat,ids)
+    if len(items)!=len(ids): raise ValueError('A selected image no longer exists.')
+    for item in items:
+        if item['root'] != 'inbox' or item['status']=='source_removed' or item['linked_asset']:
+            raise ValueError('Only unfiled Inbox images may be selected.')
+    ident = str(uuid.uuid4())
+    with cat.connect() as db:
+        db.execute('INSERT INTO filing_batches VALUES(?,?)',(ident,stamp()))
+        db.executemany('INSERT INTO filing_batch_items VALUES(?,?)',((ident,i) for i in ids))
+    return {'id':ident}
+
+
+def selection_state(cat, ids):
+    if not isinstance(ids,list) or len(ids)>10000 or any(not isinstance(i,str) for i in ids):
+        raise ValueError('Invalid selection.')
+    rows = []
+    with cat.connect() as db:
+        for start in range(0,len(ids),500):
+            part = ids[start:start+500]
+            sql = '''SELECT a.id,a.root,a.status,a.title,a.path,
+                (SELECT target_id FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as' LIMIT 1) linked_asset,
+                EXISTS(SELECT 1 FROM suggestions s WHERE s.asset_id=a.id) has_suggestion
+                FROM assets a WHERE a.id IN (''' + ','.join('?' for _ in part) + ')'
+            for row in db.execute(sql,part):
+                item = dict(row); item['filename'] = Path(item.pop('path')).name; rows.append(item)
+    return rows
 
 
 def results(cat, job):
@@ -90,22 +133,23 @@ def defer(cat, job, ids, value):
     with cat.connect() as db:
         for ident in set(ids):
             if value is True:
-                db.execute('INSERT OR IGNORE INTO batch_deferrals VALUES(?,?,?)',(job,ident,stamp()))
+                db.execute('INSERT OR IGNORE INTO filing_batch_exclusions VALUES(?,?,?)',(job,ident,stamp()))
             else:
                 db.execute('DELETE FROM batch_deferrals WHERE job_id=? AND asset_id=?',(job,ident))
+                db.execute('DELETE FROM filing_batch_exclusions WHERE batch_id=? AND asset_id=?',(job,ident))
     return {'ok':True}
 
 
 def approve(cat, job, entries):
     _, group, deferred = members(cat,job)
-    if not isinstance(entries,list) or not 1 <= len(entries) <= 100: raise ValueError('Select eligible images.')
+    if not isinstance(entries,list) or not 1 <= len(entries) <= 10000: raise ValueError('Select eligible images.')
     ids = [e['id'] for e in entries]
     if len(set(ids)) != len(ids) or not set(ids).issubset(group) or set(ids) & deferred:
         raise ValueError('Batch selection changed or includes deferred images.')
     # Lock before checking tokens so concurrent catalogue edits cannot be overwritten.
     with cat.connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        if any(db.execute('SELECT 1 FROM batch_deferrals WHERE job_id=? AND asset_id=?',(job,i)).fetchone() for i in ids):
+        if any(db.execute('SELECT 1 FROM batch_deferrals WHERE job_id=? AND asset_id=? UNION ALL SELECT 1 FROM filing_batch_exclusions WHERE batch_id=? AND asset_id=?',(job,i,job,i)).fetchone() for i in ids):
             raise ValueError('A selected image was deferred. Refresh batch results.')
         prepared = []
         for entry in entries:
