@@ -10,6 +10,7 @@ from PIL import Image
 from operation_state import registry, reporting
 from .catalogue import dump, stamp
 from .filing import file_asset, cleanup_inbox
+from .job_state import describe, superseded
 
 
 class WorkerLock:
@@ -147,6 +148,10 @@ class Jobs:
                 item['root'] = json.loads(item.pop('request')).get('root', '')
                 item['operation'] = progress.get(item['id'])
                 item['title'] = self.title(item['kind'], item['root'])
+                item['status_info'] = describe(item['state'],item['error'],
+                    superseded=item['state']=='paused' and superseded(db,item['id'],item['kind']))
+                if item['state']=='completed' and item['failed']:
+                    item['status_info']['label']='Completed with errors'
                 result.append(item)
             return result
 
@@ -165,12 +170,15 @@ class Jobs:
         if not state:
             raise ValueError('Unknown job action.')
         with self.catalogue.connect() as db:
-            old = db.execute('SELECT state FROM jobs WHERE id=?', (ident,)).fetchone()
+            old = db.execute('SELECT state,kind FROM jobs WHERE id=?', (ident,)).fetchone()
             if not old or old[0] not in ('queued', 'running', 'paused'):
                 raise ValueError('Job cannot be changed in its current state.')
             if action == 'resume' and old[0] != 'paused':
                 raise ValueError('Only paused jobs can be resumed.')
-            db.execute('UPDATE jobs SET state=?,error=\'\',updated=? WHERE id=?', (state, stamp(), ident))
+            if action == 'resume' and superseded(db,ident,old['kind']):
+                raise ValueError('These images have already been processed. This job is superseded.')
+            reason = 'Paused by operator.' if action == 'pause' else ''
+            db.execute('UPDATE jobs SET state=?,error=?,updated=? WHERE id=?', (state, reason, stamp(), ident))
         with self.catalogue.connect() as db:
             job = db.execute('SELECT kind,request FROM jobs WHERE id=?', (ident,)).fetchone()
         root = json.loads(job['request']).get('root', '')
@@ -183,7 +191,10 @@ class Jobs:
             job = db.execute('SELECT id,kind,state,error,created,updated FROM jobs WHERE id=?', (ident,)).fetchone()
             if not job: raise KeyError('Job not found.')
             errors = [dict(r) for r in db.execute("SELECT item,error FROM job_items WHERE job_id=? AND state='error' ORDER BY item LIMIT 100", (ident,))]
-            return {'job':dict(job), 'errors':errors}
+            data = dict(job)
+            data['status_info'] = describe(data['state'],data['error'],
+                superseded=data['state']=='paused' and superseded(db,ident,data['kind']))
+            return {'job':data, 'errors':errors}
 
     def run(self):
         owner = None
@@ -201,6 +212,8 @@ class Jobs:
             with self.catalogue.connect() as db:
                 rows = db.execute("SELECT id,kind,state,request,error FROM jobs WHERE state IN ('queued','paused')").fetchall()
             for row in rows:
+                with self.catalogue.connect() as db:
+                    if row['state']=='paused' and superseded(db,row['id'],row['kind']): continue
                 root = json.loads(row['request']).get('root', '')
                 interrupted = (row['error'] or '').startswith('Interrupted;')
                 state = 'queued' if row['state']=='queued' else 'warning'
@@ -235,13 +248,20 @@ class Jobs:
                                  'Complete with errors' if failed else 'Complete',
                                  done, total,
                                  message=f'{failed} items failed' if failed else '')
+                    if job['kind']=='classify':
+                        with self.catalogue.connect() as db:
+                            for old in db.execute("SELECT id FROM jobs WHERE kind='classify' AND state='paused'"):
+                                if superseded(db,old['id'],'classify'): registry.forget('irl:'+old['id'])
             except Exception as exc:
                 with self.catalogue.connect() as db:
                     changed = db.execute("UPDATE jobs SET state='paused',error=?,updated=? WHERE id=? AND state='running'",
                                (str(exc)[:1000], stamp(), job['id'])).rowcount
                     db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND state='running'", (job['id'],))
                 if changed:
-                    self.publish(job['id'], job['kind'], root, 'error', 'Paused after failure', message=str(exc))
+                    status = describe('paused',str(exc))
+                    resource = status['label']=='Waiting for resources or calibration'
+                    self.publish(job['id'], job['kind'], root, 'warning' if resource else 'error',
+                                 'System-paused for resources' if resource else 'Paused after failure', message=str(exc))
             self.wake.set()
 
     def active(self, ident):

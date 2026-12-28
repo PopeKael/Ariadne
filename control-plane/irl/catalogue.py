@@ -24,6 +24,22 @@ _metrics_lock = threading.Lock()
 _metrics = {}
 
 
+def encode_thumbnail(path):
+    with Image.open(path) as im:
+        if im.format == 'JPEG':
+            # Decode JPEGs at reduced resolution before EXIF transpose.
+            # Keep a 2x working image for the final high-quality resize.
+            orientation = im.getexif().get(274, 1)
+            bw, bh = (240, 320) if orientation in (5, 6, 7, 8) else (320, 240)
+            scale = min(1, 2*bw/im.width, 2*bh/im.height)
+            im.draft('RGB', (max(1, round(im.width*scale)), max(1, round(im.height*scale))))
+        im = ImageOps.exif_transpose(im)
+        im.thumbnail((320, 240))
+        out = io.BytesIO()
+        im.convert('RGB').save(out, 'JPEG', quality=82)
+        return out.getvalue()
+
+
 def measure(name, started):
     elapsed = (time.perf_counter() - started) * 1000
     with _metrics_lock:
@@ -525,12 +541,15 @@ class Catalogue:
         with self.connect() as db:
             started = time.perf_counter()
             total = db.execute('SELECT count(*)' + source + clause, [*search_args,*args]).fetchone()[0]
-            fields = ("a.id,a.root,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created,"
+            fields = ("a.id,a.root,a.path,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created,"
                       "(SELECT target_id FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as' LIMIT 1) AS linked_asset") if compact else 'a.*'
             rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
                               [*search_args,*args, min(100, max(1, limit)), max(0, offset)]).fetchall()
             measure('browse_sql', started)
-        return {'items': [dict(r) if compact else self.unpack(r) for r in rows], 'total': total}
+        items = [dict(r) if compact else self.unpack(r) for r in rows]
+        if compact:
+            for item in items: item['filename'] = Path(item.pop('path')).name
+        return {'items': items, 'total': total}
 
     def review(self, ident, fields):
         before = self.get(ident)
@@ -619,16 +638,26 @@ class Catalogue:
 
     def summary(self):
         with self.connect() as db:
+            # All counters describe the same committed catalogue snapshot.
+            db.execute('BEGIN')
             counts = dict(db.execute("SELECT status,count(*) FROM assets WHERE root='inbox' GROUP BY status"))
             has_ops = db.execute("SELECT 1 FROM sqlite_master WHERE name='operations'").fetchone()
             filed = counts.get('source_removed',0)
             errors = db.execute('SELECT count(*) FROM exceptions WHERE resolved=0').fetchone()[0]
             ready = db.execute("""SELECT count(*) FROM assets a WHERE root='inbox' AND status='reviewed'
                 AND NOT EXISTS(SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""").fetchone()[0]
+            linked = db.execute("""SELECT count(*) FROM assets a WHERE root='inbox' AND EXISTS
+                (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""").fetchone()[0]
+            cleanup = db.execute("""SELECT count(*) FROM assets a WHERE root='inbox' AND status='reviewed' AND EXISTS
+                (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""").fetchone()[0]
+            filing = db.execute("""SELECT count(DISTINCT i.item) FROM job_items i JOIN jobs j ON j.id=i.job_id
+                WHERE j.kind IN ('file','cleanup') AND j.state IN ('queued','running')
+                AND i.state IN ('pending','running')""").fetchone()[0]
             return {'awaiting_analysis':sum(counts.get(x,0) for x in ('indexed','unverified')),
                     'awaiting_review':counts.get('needs_review',0)+counts.get('analysed',0),
                     'ready_to_file':ready,
                     'filed':filed, 'exceptions':errors,
+                    'archive_verified':linked, 'awaiting_cleanup':cleanup, 'filing_in_progress':filing,
                     'active_inbox':sum(n for status,n in counts.items() if status != 'source_removed'),
                     'processing':db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]}
 
@@ -636,8 +665,10 @@ class Catalogue:
         """Derive the next step from durable records on every visit."""
         summary = self.summary()
         with self.connect() as db:
+            from .job_state import superseded
             paused = [dict(r) for r in db.execute(
-                "SELECT id,kind,error FROM jobs WHERE state='paused' ORDER BY updated DESC")]
+                "SELECT id,kind,error FROM jobs WHERE state='paused' ORDER BY updated DESC")
+                if not superseded(db,r['id'],r['kind'])]
             review = db.execute("""SELECT id FROM assets WHERE root='inbox'
                 AND status IN ('needs_review','analysed') ORDER BY created,id LIMIT 1""").fetchone()
             ready = db.execute("""SELECT id FROM assets a WHERE root='inbox' AND status='reviewed'
@@ -652,7 +683,7 @@ class Catalogue:
         elif summary['exceptions']: action = {'kind':'exceptions','label':'Inspect exceptions'}
         elif paused: action = {'kind':'paused','job':paused[0]['id'], 'label':'Inspect paused job',
                                'reason':paused[0]['error'] or 'Paused by operator.'}
-        elif summary['awaiting_analysis']: action = {'kind':'analyse','label':'Queue assisted analysis'}
+        elif summary['awaiting_analysis']: action = {'kind':'analyse','label':'Select a page for assisted analysis'}
         else: action = {'kind':'browse','label':'Browse active Inbox'}
         summary['next_action'] = action
         return summary
@@ -787,13 +818,9 @@ class Catalogue:
         if (st.st_size, st.st_mtime_ns) != (item['size'], item['mtime_ns']):
             raise ValueError('Source changed. Rescan before preview.')
         try:
-            with Image.open(p) as im:
-                im = ImageOps.exif_transpose(im)
-                im.thumbnail((320, 240))
-                out = io.BytesIO(); im.convert('RGB').save(out, 'JPEG', quality=82)
+            data = encode_thumbnail(p)
         except Image.DecompressionBombError as exc:
             raise ValueError('Image exceeds the preview safety limit.') from exc
-        data = out.getvalue()
         temporary = cache / (str(uuid.uuid4()) + '.tmp')
         temporary.write_bytes(data); os.replace(temporary, dest)
         with _cache_lock:
