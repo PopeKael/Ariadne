@@ -30,3 +30,58 @@
 @media(max-width:850px){.review-workspace{grid-template-columns:1fr}.review-image{position:static}}
 
 .review-mode #nav,.review-mode #summary-panel,.review-mode #operation-panel{display:none}
+
+.shell{padding-top:14px}
+.library-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;border-bottom:1px solid #25414e}
+.library-heading header{border:0;padding:7px 0 9px}
+.library-heading h1{font-size:clamp(25px,2.4vw,36px);margin:1px 0 3px}
+.library-heading p{margin:0}
+.activity-drawer{position:relative;flex-shrink:0;max-width:45%}
+.activity-drawer>summary,#batch-actions>summary,#rules>summary{cursor:pointer;color:#79d6d2}
+.activity-drawer>summary{border:1px solid #33515d;border-radius:8px;background:#112733;padding:8px 12px}
+.activity-drawer[open]{z-index:5}
+.activity-content{position:absolute;right:0;top:calc(100% + 5px);width:min(420px,85vw);max-height:70vh;overflow:auto;
+ background:#10232e;border:1px solid #33515d;border-radius:10px;padding:10px;box-shadow:0 8px 28px #0008}
+.timing-details{font-size:13px;color:#a8bdc8}
+.timing-details pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.review-mode .activity-drawer{display:none}
+.activity-drawer .panel h2{font-size:16px;margin-bottom:3px}
+.activity-drawer .panel{padding:12px}
+.activity-drawer .actions{gap:5px;margin:5px 0}
+.activity-drawer button{padding:5px 8px;font-size:13px}
+.activity-drawer #next-step{padding:2px 0}
+.activity-drawer #operation-list{max-height:125px;overflow:auto}
+.activity-drawer #summary-panel{max-height:65vh;overflow:auto}
+.shell>nav{margin:8px 0;gap:6px}
+.shell>nav a,.toolbar button,.selection-bar button{padding:6px 10px}
+#inbox-total{display:none}
+.toolbar,.selection-bar{gap:7px;margin:8px 0}
+.toolbar input,.toolbar select{padding:6px 8px;min-width:0}
+.toolbar input{min-width:160px}
+.selection-bar #selected{white-space:nowrap}
+#batch-actions,#rules{display:inline-block;margin:0 12px 4px 0;font-size:13px}
+#batch-actions[open],#rules[open]{display:block}
+#batch-actions .actions{margin:5px 0}
+#results-heading{padding:3px 0}
+#browse-state:empty{display:none}
+#browse-state{margin:2px 0 6px}
+#analysis-monitor{padding:9px 12px;margin:6px 0}
+#analysis-progress{width:min(320px,100%);height:9px;accent-color:#69ceca}
+#analysis-controls{margin:4px 0;gap:6px}
+#analysis-controls button{padding:4px 9px;font-size:13px}
+.analysis-result-list{display:flex;gap:5px;flex-wrap:wrap;margin:6px 0;max-height:180px;overflow:auto}
+.analysis-result-list .button{font-size:13px;padding:4px 8px}
+button.primary:hover,button.primary:focus-visible{background:#8ce0dc;color:#08202a;border-color:#8ce0dc}
+.extra-filters{font-size:13px;position:relative}
+.extra-filters summary{cursor:pointer;color:#79d6d2;padding:6px}
+.extra-filters[open]>div{position:absolute;z-index:3;right:0;top:100%;display:flex;gap:6px;
+ background:#10232e;border:1px solid #33515d;border-radius:8px;padding:8px;box-shadow:0 8px 20px #0008}
+.card{position:relative}
+.card .actions input[type=checkbox]{position:absolute;top:17px;left:17px;z-index:1;width:24px;height:24px;
+ margin:0;padding:0;cursor:pointer;accent-color:#69ceca;box-shadow:0 1px 5px #000b}
+@media(max-width:720px){
+ .library-heading{align-items:flex-start;gap:6px}
+ .activity-drawer{max-width:42%}
+ .activity-drawer>summary{padding:5px 7px;font-size:12px}
+ .toolbar input{flex-basis:100%}
+}

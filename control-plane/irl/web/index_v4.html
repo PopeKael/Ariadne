@@ -1,35 +1,87 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Image Reference Library · Ariadne</title>
 <script>
-// Start the default archive query while the shared shell scripts load.
+// Navigation-to-gallery measurements, available with ?perf=1.
+(() => {
+ const enabled=new URLSearchParams(location.search).get('perf')==='1';
+ const times=window.irlLifecycle={};
+ const render=()=>{
+  const output=document.getElementById('timing-report');if(!output)return;
+  const nav=performance.getEntriesByType('navigation')[0];
+  const lines=nav?['Document TTFB · '+Math.round(nav.responseStart)+' ms']:[];
+  for(const [name,ms] of Object.entries(times))lines.push(name+' · '+ms+' ms');
+  for(const e of performance.getEntriesByType('resource')){
+   const path=new URL(e.name).pathname;
+   if(['/irl/api/v1/assets','/irl-ui.js','/page-shell.js','/irl-ui.css','/page-shell.css'].includes(path))
+    lines.push(path+' · start '+Math.round(e.startTime)+' ms · TTFB '+Math.round(e.responseStart-e.requestStart)+' ms · end '+Math.round(e.responseEnd)+' ms');
+  }
+  output.textContent=lines.join('\n');
+ };
+ const mark=name=>{if(times[name]!==undefined)return;times[name]=Math.round(performance.now());
+  if(enabled)console.info('IRL lifecycle '+name+' '+times[name]+' ms');requestAnimationFrame(render);};
+ window.irlMark=mark;mark('bootstrap');
+ if(typeof PerformanceObserver!=='undefined'){
+  new PerformanceObserver(list=>{for(const e of list.getEntries()){
+   const path=new URL(e.name).pathname;
+   if(enabled&&(path==='/irl/api/v1/assets'||path==='/irl-ui.js'||path==='/page-shell.js'))
+    console.info('IRL resource '+path+' start '+Math.round(e.startTime)+' ms, TTFB '+Math.round(e.responseStart-e.requestStart)+' ms, end '+Math.round(e.responseEnd)+' ms');
+  }requestAnimationFrame(render);}).observe({type:'resource',buffered:true});
+ }
+ document.addEventListener('DOMContentLoaded',()=>mark('dom-content-loaded'));
+ window.addEventListener('load',()=>mark('window-loaded'));
+ document.addEventListener('load',e=>{
+  const t=e.target;
+  if(t.tagName==='SCRIPT')mark('script-'+new URL(t.src||location.href).pathname.split('/').pop());
+  if(t.tagName==='IMG'&&t.closest('#gallery')){
+   mark('first-thumbnail-loaded');
+   requestAnimationFrame(()=>requestAnimationFrame(()=>{
+    const r=t.getBoundingClientRect();if(r.bottom>0&&r.top<innerHeight)mark('first-visible-thumbnail');
+   }));
+  }
+ },true);
+ document.addEventListener('error',e=>{if(e.target.tagName==='IMG'&&e.target.closest('#gallery'))mark('thumbnail-error');},true);
+ new MutationObserver(()=>{if(document.querySelector('#gallery .card'))mark('gallery-inserted');})
+  .observe(document.documentElement,{childList:true,subtree:true});
+})();
+</script>
+<script>
+// Start the default catalogue query while the shared shell scripts load.
 if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
  const p=new URLSearchParams(location.search);
- if((!p.has('view')||p.get('view')==='browse')&&[...p.keys()].every(k=>['view','perf'].includes(k))){
-  const key='q=&category=&root=archive&offset=0&limit=40&sort=newest&compact=1';
-  window.irlInitialPage={key,promise:fetch('/irl/api/v1/assets?'+key).catch(()=>null)};
+ const view=p.get('view')||'browse';
+ if(['browse','inbox'].includes(view)&&[...p.keys()].every(k=>['view','perf'].includes(k))){
+  const key='q=&category=&root='+(view==='inbox'?'inbox':'archive')+'&offset=0&limit=40&sort=newest&compact=1';
+  window.irlInitialPage={key,promise:fetch('/irl/api/v1/assets?'+key,{signal:AbortSignal.timeout(12000)}).catch(error=>({error}))};
  }
 }
 </script>
 <link rel="stylesheet" href="/page-shell.css"><link rel="stylesheet" href="/irl-ui.css"><link rel="stylesheet" href="/reference-viewer.css"></head>
 <body class="ariadne-page"><main class="shell"><a class="back" href="/create">← Back to Create</a>
-<header><span class="kicker" id="kicker">CREATE / IMAGE REFERENCE LIBRARY</span><h1 id="heading">Image Reference Library</h1><p id="subtitle">Discover the archive and review incoming images.</p></header>
-<nav id="nav" aria-label="Library views"></nav><div id="notice" role="status" aria-live="polite"></div>
+<div class="library-heading"><header><span class="kicker" id="kicker">CREATE / IMAGE REFERENCE LIBRARY</span><h1 id="heading">Image Reference Library</h1><p id="subtitle">Discover the archive and review incoming images.</p></header>
+<details class="activity-drawer" id="activity-drawer"><summary><span id="activity-caption">Library activity</span></summary><div class="activity-content">
 <section id="operation-panel" class="panel" aria-label="Library operations" hidden>
 <h2>Library activity</h2><div id="operation-list" role="status" aria-live="polite"></div></section>
 <section id="summary-panel" class="panel" hidden><h2>Inbox workflow</h2><div id="next-step" role="status"></div><div id="summary-actions" class="actions"></div>
 <div id="exception-list"></div></section>
+<details class="timing-details"><summary>Page load timings</summary><pre id="timing-report">Waiting for the gallery…</pre></details>
+</div></details></div>
+<nav id="nav" aria-label="Library views"></nav><div id="notice" role="status" aria-live="polite"></div>
 <section id="browser"><p id="inbox-total" role="status" hidden></p>
  <div class="toolbar"><input id="search" placeholder="Search titles, descriptions and tags" aria-label="Search library">
  <select id="category" aria-label="Category"><option value="">All categories</option></select>
- <select id="type-filter" aria-label="Asset type"><option value="">All asset types</option></select>
- <select id="origin-filter" aria-label="Origin"><option value="">All origins</option></select>
  <select id="status" aria-label="Status"><option value="">All statuses</option><option value="awaiting_analysis">Awaiting analysis</option><option value="unverified">Awaiting verification</option><option value="indexed">Indexed</option><option value="needs_review">Needs review</option><option value="reviewed">Reviewed</option><option value="ready_to_file">Ready to file</option><option value="awaiting_cleanup">Awaiting cleanup</option><option value="source_removed">Filed</option></select>
  <select id="sort" aria-label="Sort images"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="recently_added">Recently added</option><option value="alphabetical">Alphabetical</option><option value="relevance">Search relevance</option></select>
- <button id="find">Search</button></div>
- <div class="actions"><button id="scan">Scan this source</button><button id="select-all" disabled>Select all on page</button><button id="clear">Clear selection</button><span id="selected" role="status">0 selected</span></div>
- <details id="batch-actions"><summary>Actions for selected images</summary><div class="actions"><button id="classify">Analyse selected</button><button id="file">File reviewed selection</button><button id="cleanup" hidden>Clean up filed inbox copies</button>
- <button id="approve-selected">Approve selected suggestions</button><button id="plan-selected">Preview filing destinations</button><button id="import-selected">Add selected to VRL</button></div></details><div id="plan-results" role="status"></div>
+ <button id="find">Search</button>
+ <details class="extra-filters"><summary>More filters</summary><div>
+ <select id="type-filter" aria-label="Asset type"><option value="">All asset types</option></select>
+ <select id="origin-filter" aria-label="Origin"><option value="">All origins</option></select>
+ </div></details></div>
+ <div class="actions selection-bar"><button id="select-all" disabled>Select all on page</button><button id="clear">Clear selection</button><span id="selected" role="status">0 selected</span><button id="classify" class="primary" disabled>Analyse selected</button></div>
+ <div id="analysis-monitor" class="panel" hidden><div id="analysis-status" role="status" aria-live="polite"></div><progress id="analysis-progress" hidden></progress><div id="analysis-controls" class="actions"></div><div id="analysis-results"></div></div>
+ <details id="batch-actions"><summary>More actions</summary><div class="actions"><button id="scan">Scan this source</button><button id="file">File reviewed selection</button><button id="cleanup" hidden>Clean up filed inbox copies</button>
+ <button id="approve-selected">Approve selected suggestions</button><button id="plan-selected">Preview filing destinations</button><button id="import-selected">Add selected to VRL</button></div>
  <details id="rules" hidden><summary>Autonomous classification rules</summary><label>Minimum confidence (0.9–1)<input id="threshold" type="number" min="0.9" max="1" step="0.01" value="0.95"></label><label>Accepted category<select id="allowed-category"></select></label><button id="auto">Run selected with these rules</button></details>
+ </details><div id="plan-results" role="status"></div>
 <div id="results-heading" tabindex="-1"><strong id="filter-label"></strong></div><p id="browse-state" role="status" aria-live="polite">Loading images…</p><div id="gallery" class="gallery"></div><div class="pager"><button id="prev">Previous</button><span id="count"></span><button id="next">Next</button></div>
 </section>
 <section id="review" hidden><div class="review-workspace"><div class="panel review-image"><div id="review-viewer"></div><p id="facts"></p>
@@ -64,4 +116,4 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <label>Existing category<select id="manage-category"></select></label><button id="toggle-category">Enable or disable category</button></section>
 <section id="import" hidden><div class="panel"><h2>Import selected image</h2><p>Copy into VRL managed storage. Approval remains a separate VRL decision.</p>
 <label>Reference name<input id="import-title"></label><label>Origin<select id="import-origin"><option value="other">Unspecified</option><option value="photograph">Photograph</option><option value="generated">Generated</option></select></label><button id="import-go" class="primary">Import for review</button></div></section>
-</main><script src="/page-shell.js"></script><script src="/reference-viewer.js" defer></script><script src="/irl-ui.js" defer></script></body></html>
+</main><script src="/page-shell.js" defer></script><script src="/reference-viewer.js" defer></script><script src="/irl-ui.js" defer></script></body></html>
