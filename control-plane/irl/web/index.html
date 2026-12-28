@@ -1,5 +1,5 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Image Reference Library · Ariadne</title><link rel="stylesheet" href="/page-shell.css"><link rel="stylesheet" href="/irl-ui.css"></head>
+<title>Image Reference Library · Ariadne</title><link rel="stylesheet" href="/page-shell.css"><link rel="stylesheet" href="/irl-ui.css"><link rel="stylesheet" href="/reference-viewer.css"></head>
 <body class="ariadne-page"><main class="shell"><a class="back" href="/create">← Back to Create</a>
 <header><span class="kicker" id="kicker">CREATE / IMAGE REFERENCE LIBRARY</span><h1 id="heading">Image Reference Library</h1><p id="subtitle">Discover the archive and review incoming images.</p></header>
 <nav id="nav" aria-label="Library views"></nav><div id="notice" role="status" aria-live="polite"></div>
@@ -13,13 +13,13 @@
  <details id="rules" hidden><summary>Autonomous classification rules</summary><label>Minimum confidence (0.9–1)<input id="threshold" type="number" min="0.9" max="1" step="0.01" value="0.95"></label><label>Accepted category<select id="allowed-category"></select></label><button id="auto">Run selected with these rules</button></details>
  <p id="browse-state" role="status" aria-live="polite"></p><div id="gallery" class="gallery"></div><div class="pager"><button id="prev">Previous</button><span id="count"></span><button id="next">Next</button></div>
 </section>
-<section id="review" hidden><div class="split"><div class="panel"><img id="review-image" alt="Selected image"><p id="facts"></p></div>
+<section id="review" hidden><div class="split"><div class="panel"><div id="review-viewer"></div><p id="facts"></p></div>
 <form id="review-form" class="panel"><span class="kicker">REVIEW</span><h2>Classification</h2><p id="suggestion"></p>
 <label>Title<input id="title" required></label><label>Category<select id="review-category"></select></label><label>Subcategory<input id="subcategory" placeholder="Optional"></label>
 <label>Description<textarea id="description" rows="4"></textarea></label><label>Tags, separated by commas<input id="tags"></label>
-<button class="primary" type="submit">Save reviewed metadata</button><button id="undo-review" type="button">Undo last review</button><a class="button" href="?view=review">Back to queue</a></form></div></section>
+<button class="primary" type="submit">Save reviewed metadata</button><button id="undo-review" type="button">Undo last review</button><a class="button" id="review-back" href="?view=review">Back to queue</a></form></div></section>
 <section id="jobs" hidden><div class="panel"><h2>Bulk processing</h2><p>Jobs run in the background and pause on resource denial or restart.</p>
 <div class="actions"><button id="scan-archive">Inventory archive</button><button id="scan-inbox">Inventory inbox</button><button id="verify-archive">Verify archive contents</button><button id="refresh">Refresh jobs</button></div></div><div id="job-list"></div></section>
 <section id="import" hidden><div class="panel"><h2>Import selected image</h2><p>Copy into VRL managed storage. Approval remains a separate VRL decision.</p>
 <label>Reference name<input id="import-title"></label><label>Origin<select id="import-origin"><option value="other">Unspecified</option><option value="photograph">Photograph</option><option value="generated">Generated</option></select></label><button id="import-go" class="primary">Import for review</button></div></section>
-</main><script src="/page-shell.js"></script><script src="/irl-ui.js" defer></script></body></html>
+</main><script src="/page-shell.js"></script><script src="/reference-viewer.js" defer></script><script src="/irl-ui.js" defer></script></body></html>

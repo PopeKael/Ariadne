@@ -1,0 +1,18 @@
+.rv-viewer {display:flex;flex-direction:column;min-width:0;background:#101820;color:#edf5f7;border-radius:8px;overflow:hidden}
+.rv-stage {position:relative;overflow:hidden;height:clamp(240px,48vh,650px);min-height:0;background:#101820;touch-action:none;cursor:grab}
+.rv-stage.rv-dragging {cursor:grabbing}
+.rv-viewer .rv-image {position:absolute;left:50%;top:50%;max-width:none;max-height:none;object-fit:fill;transform-origin:center;user-select:none;pointer-events:none;border:0;border-radius:0;background:none}
+.rv-viewer .rv-image[hidden],.rv-status[hidden] {display:none!important}
+.rv-status {position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:10px;padding:18px;text-align:center;cursor:default}
+.rv-controls {display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px;background:#182733}
+.rv-controls button,.rv-close,.rv-status button {font:inherit;color:#e5f4f5;background:#203746;border:1px solid #456272;border-radius:6px;padding:5px 10px;cursor:pointer}
+.rv-readout {font-size:12px;color:#b8cbd2;margin-left:auto}
+.rv-dialog {box-sizing:border-box;position:fixed;inset:0;margin:auto;width:96vw;height:94vh;max-width:none;max-height:none;border:1px solid #456272;border-radius:10px;padding:10px;background:#101820;color:#edf5f7}
+.rv-dialog[open] {display:flex;flex-direction:column;gap:8px}
+.rv-dialog::backdrop {background:rgba(0,0,0,.75)}
+.rv-close {align-self:flex-end}
+.rv-host,.rv-dialog .rv-viewer {flex:1;min-height:0;display:flex;flex-direction:column}
+.rv-dialog .rv-stage,.rv-viewer:fullscreen .rv-stage {height:auto;flex:1}
+.rv-viewer:fullscreen {width:100vw;height:100vh;border-radius:0}
+.rv-thumb {display:block;width:100%;padding:0!important;border:0!important;background:transparent!important;cursor:zoom-in}
+.rv-thumb:focus-visible,.rv-viewer:focus-visible {outline:2px solid #70d5d2;outline-offset:2px}

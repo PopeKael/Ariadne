@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
+from reference_viewer import resource
 
 from .catalogue import Catalogue, measure, performance_metrics
 from .jobs import Jobs
@@ -57,7 +58,7 @@ def instance():
 
 
 def handles(path):
-    return path in ('/image-reference-library', '/irl-ui.js', '/irl-ui.css', '/visual-reference-library/discover') or path.startswith('/irl/api/v1/')
+    return path in ('/image-reference-library', '/irl-ui.js', '/irl-ui.css', '/reference-viewer.js', '/reference-viewer.css', '/visual-reference-library/discover') or path.startswith('/irl/api/v1/')
 
 
 def dispatch(method, url, body=None, importer=None):
@@ -74,6 +75,9 @@ def dispatch(method, url, body=None, importer=None):
 def _dispatch(method, url, body=None, importer=None):
     parsed = urlsplit(url); path = parsed.path; query = parse_qs(parsed.query)
     get = lambda key, default='': query.get(key, [default])[0]
+    if method == 'GET' and path in ('/reference-viewer.js', '/reference-viewer.css'):
+        mime, data = resource(path[1:])
+        return 200, mime, data
     if method == 'GET' and path in ('/image-reference-library', '/visual-reference-library/discover'):
         return 200, 'text/html; charset=utf-8', (WEB / 'index.html').read_bytes()
     if method == 'GET' and path in ('/irl-ui.js', '/irl-ui.css'):
@@ -89,9 +93,12 @@ def _dispatch(method, url, body=None, importer=None):
         result = performance_metrics()
     elif method == 'GET' and path == '/irl/api/v1/assets':
         result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1')
-    elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})(?:/(thumbnail|content))?', path)):
+    elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})(?:/(thumbnail|content|original))?', path)):
         ident, part = m.groups()
         if part == 'thumbnail': return 200, 'image/jpeg', cat.thumbnail(ident)
+        if part == 'original':
+            mime, data = cat.original(ident)
+            return 200, mime, data
         if part == 'content':
             p = cat.content(ident)
             return 200, mimetypes.guess_type(p.name)[0] or 'application/octet-stream', p.read_bytes()

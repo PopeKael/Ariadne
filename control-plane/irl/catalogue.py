@@ -389,6 +389,33 @@ class Catalogue:
             raise ValueError('Source changed. Reindex before use.')
         return p
 
+    def original(self, ident):
+        """Read source pixels on demand without indexing or modifying the source."""
+        item = self.get(ident)
+        p = self.path(item['root'], item['path'])
+        with p.open('rb') as source:
+            before = os.fstat(source.fileno())
+            if (before.st_size, before.st_mtime_ns) != (item['size'], item['mtime_ns']):
+                raise ValueError('Source changed. Rescan before viewing.')
+            data = source.read()
+            after = os.fstat(source.fileno())
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError('Source changed while loading.')
+        if item['sha256'] and hashlib.sha256(data).hexdigest() != item['sha256']:
+            raise ValueError('Source changed. Rescan before viewing.')
+        mime = {'.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.png':'image/png',
+                '.webp':'image/webp', '.gif':'image/gif', '.bmp':'image/bmp',
+                '.avif':'image/avif'}.get(p.suffix.lower())
+        if mime:
+            return mime, data
+        # Browsers generally cannot decode TIFF. Preserve native pixel dimensions.
+        with Image.open(io.BytesIO(data)) as im:
+            im = ImageOps.exif_transpose(im)
+            if im.mode not in ('RGB', 'RGBA', 'L', 'LA', 'I;16'):
+                im = im.convert('RGB')
+            out = io.BytesIO(); im.save(out, 'PNG')
+        return 'image/png', out.getvalue()
+
     def thumbnail(self, ident):
         global _cache_writes
         started = time.perf_counter()
