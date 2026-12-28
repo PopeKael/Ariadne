@@ -6,6 +6,7 @@ import os
 from urllib.request import Request, urlopen
 
 from PIL import Image, ImageOps
+from operation_state import report
 
 PROMPT = '''Describe this image factually. Return JSON with description, short_name,
 category (people, places, documents, food, nature, technology, screenshots, vehicles, receipts, other),
@@ -23,7 +24,9 @@ def classify(path):
     payload = {'model': model, 'prompt': PROMPT, 'images': [base64.b64encode(buf.getvalue()).decode('ascii')],
                'stream': False, 'format': 'json', 'options': {'temperature': 0, 'num_ctx': 4096}}
     # A denied lease pauses the job. No model request is sent without admission.
+    report('waiting', 'Waiting for GPU availability')
     with inference_lease(model, DEFAULT_ENDPOINT, context_length=4096, allow_calibration=False):
+        report('working', 'AI analysis and classification')
         req = Request(DEFAULT_ENDPOINT + '/api/generate', data=json.dumps(payload).encode(),
                       headers={'Content-Type': 'application/json'})
         with urlopen(req, timeout=120) as response:

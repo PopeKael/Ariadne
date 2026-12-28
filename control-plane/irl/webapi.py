@@ -8,6 +8,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 from reference_viewer import resource
+from operation_state import registry
 
 from .catalogue import Catalogue, measure, performance_metrics
 from .jobs import Jobs
@@ -107,6 +108,10 @@ def _dispatch(method, url, body=None, importer=None):
         result = cat.review(m[1], body)
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/undo-review', path)):
         result = cat.undo_review(m[1])
+    elif method == 'GET' and path == '/irl/api/v1/operations':
+        with cat.connect() as db:
+            count = db.execute("SELECT count(*) FROM assets WHERE root='inbox'").fetchone()[0]
+        result = {'items': registry.snapshot('irl'), 'inbox_total': count}
     elif method == 'GET' and path == '/irl/api/v1/jobs':
         result = jobs.list()
     elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/jobs/({ID})', path)):

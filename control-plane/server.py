@@ -128,6 +128,7 @@ from ollama_runtime import (
     stop_owned_ollama,
 )
 from tls_transport import client_context, server_context
+from library_activity import preferred as library_preferred, start as start_library_activity, note_media, media_active, invalidate as invalidate_library_activity
 
 
 def emit_state(state, status=None):
@@ -143,6 +144,10 @@ def emit_state(state, status=None):
         activity = globals().get("VAULT_AVATAR_ACTIVITY")
         if activity:
             return emit_host_state(activity[1], activity[2])
+    if state == 'idle':
+        activity = library_preferred()
+        if activity:
+            return emit_host_state(*activity)
     return emit_host_state(state, status)
 
 
@@ -4133,6 +4138,7 @@ VIDEO_ACTIVITY_STATUS = None
 def queue_media_avatar(state: str, message: str | None, *, lifecycle_capability=None) -> None:
     """Coalesce presentation hints while preserving their delivery order."""
     global MEDIA_AVATAR_REVISION
+    note_media(state)
     with MEDIA_AVATAR_LOCK:
         if lifecycle_capability == 'Video' and VIDEO_ACTIVITY_ACTIVE:
             return
@@ -6722,6 +6728,7 @@ def _monitor_vault_operation(job_id: str) -> None:
                     if VAULT_AVATAR_ACTIVITY and VAULT_AVATAR_ACTIVITY[0] == job_id:
                         VAULT_AVATAR_ACTIVITY = None
                     emit("vault_terminal", state=view["avatar"], status=view["speech"])
+                    invalidate_library_activity()
                 else:
                     VAULT_AVATAR_ACTIVITY = (job_id, *signature)
                     emit_host_state(*signature)
@@ -14505,6 +14512,13 @@ def main() -> None:
     HTTP_SERVER = httpd
     STARTUP_TRACE.mark("background_lifecycle_start", "started")
     start_lifecycle_watchdog()
+    import vrl_bridge as library_vrl_bridge
+    start_library_activity(
+        emit_host_state,
+        lambda: not VIDEO_ACTIVITY_ACTIVE and not VAULT_AVATAR_ACTIVITY and not media_active()
+        and HOME_ACTIVITY_STREAM.current_snapshot().state == 'idle',
+        library_vrl_bridge.BASE,
+    )
     STARTUP_TRACE.worker_done("lifecycle", True)
     print(f"Ariadne listening at {'https' if tls is not None else 'http'}://{HOST}:{PORT}")
     gateway_worker = start_gateway(gateway) if gateway is not None else None

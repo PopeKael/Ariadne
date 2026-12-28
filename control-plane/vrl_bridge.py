@@ -114,7 +114,7 @@ def proxy_path(path):
         raise ValueError("Invalid VRL path.")
     target = "/" + parsed.path.removeprefix("/vrl/")
     ident = r"[0-9a-f-]{36}"
-    if not re.fullmatch(rf"/(?:app\.js|style\.css|reference-viewer\.(?:js|css)|api/v1/(?:info|inspect|assets(?:/{ident}(?:/(?:content|thumbnail|history))?)?|references(?:/{ident}(?:/history)?)?))?", target):
+    if not re.fullmatch(rf"/(?:app\.js|style\.css|reference-viewer\.(?:js|css)|api/v1/(?:info|inspect|operations|assets(?:/{ident}(?:/(?:content|thumbnail|history))?)?|references(?:/{ident}(?:/history)?)?))?", target):
         raise ValueError("Unknown VRL route.")
     return target + ("?" + parsed.query if parsed.query else "")
 

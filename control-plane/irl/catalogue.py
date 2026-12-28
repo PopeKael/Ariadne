@@ -14,6 +14,7 @@ import time
 import uuid
 
 from PIL import Image, ImageOps
+from operation_state import BatchActivity
 
 EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.tif', '.tiff', '.bmp', '.gif', '.avif'}
 _decode_slots = threading.BoundedSemaphore(2)
@@ -120,6 +121,9 @@ def digest(path):
 def is_reparse(path):
     s = path.lstat()
     return path.is_symlink() or bool(getattr(s, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400))
+
+
+_thumbnails = BatchActivity('irl', 'IRL thumbnails', 'Generating thumbnails')
 
 
 class Catalogue:
@@ -434,21 +438,26 @@ class Catalogue:
                 data = dest.read_bytes()
                 measure('thumbnail_hit', started)
                 return data
-            access = time.perf_counter()
-            p = self.path(item['root'], item['path']); st = p.stat()
-            measure('source_stat', access)
-            if (st.st_size, st.st_mtime_ns) != (item['size'], item['mtime_ns']):
-                raise ValueError('Source changed. Rescan before preview.')
-            try:
-                with Image.open(p) as im:
-                    im = ImageOps.exif_transpose(im)
-                    im.thumbnail((320, 240))
-                    out = io.BytesIO(); im.convert('RGB').save(out, 'JPEG', quality=82)
-            except Image.DecompressionBombError as exc:
-                raise ValueError('Image exceeds the preview safety limit.') from exc
-            data = out.getvalue()
-            temporary = cache / (str(uuid.uuid4()) + '.tmp')
-            temporary.write_bytes(data); os.replace(temporary, dest)
+            with _thumbnails.work():
+                return self._generate_thumbnail(item, dest, cache, started)
+
+    def _generate_thumbnail(self, item, dest, cache, started):
+        global _cache_writes
+        access = time.perf_counter()
+        p = self.path(item['root'], item['path']); st = p.stat()
+        measure('source_stat', access)
+        if (st.st_size, st.st_mtime_ns) != (item['size'], item['mtime_ns']):
+            raise ValueError('Source changed. Rescan before preview.')
+        try:
+            with Image.open(p) as im:
+                im = ImageOps.exif_transpose(im)
+                im.thumbnail((320, 240))
+                out = io.BytesIO(); im.convert('RGB').save(out, 'JPEG', quality=82)
+        except Image.DecompressionBombError as exc:
+            raise ValueError('Image exceeds the preview safety limit.') from exc
+        data = out.getvalue()
+        temporary = cache / (str(uuid.uuid4()) + '.tmp')
+        temporary.write_bytes(data); os.replace(temporary, dest)
         with _cache_lock:
             _cache_writes += 1
             trim = _cache_writes % 1000 == 0

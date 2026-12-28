@@ -3,7 +3,9 @@
 <body class="ariadne-page"><main class="shell"><a class="back" href="/create">← Back to Create</a>
 <header><span class="kicker" id="kicker">CREATE / IMAGE REFERENCE LIBRARY</span><h1 id="heading">Image Reference Library</h1><p id="subtitle">Discover the archive and review incoming images.</p></header>
 <nav id="nav" aria-label="Library views"></nav><div id="notice" role="status" aria-live="polite"></div>
-<section id="browser" hidden>
+<section id="operation-panel" class="panel" aria-label="Library operations" hidden>
+<h2>Library activity</h2><div id="operation-list" role="status" aria-live="polite"></div></section>
+<section id="browser" hidden><p id="inbox-total" role="status" hidden></p>
  <div class="toolbar"><input id="search" placeholder="Search titles, descriptions and tags" aria-label="Search library">
  <select id="category" aria-label="Category"><option value="">All categories</option></select>
  <select id="status" aria-label="Status"><option value="">All statuses</option><option value="unverified">Awaiting verification</option><option value="indexed">Indexed</option><option value="needs_review">Needs review</option><option value="reviewed">Reviewed</option></select>

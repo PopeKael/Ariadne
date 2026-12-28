@@ -2,10 +2,12 @@
 import json
 import os
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import Image
 
+from operation_state import registry, reporting
 from .catalogue import dump, stamp
 from .filing import file_asset, cleanup_inbox
 
@@ -45,6 +47,16 @@ class Jobs:
         self.thread = threading.Thread(target=self.run, name='irl-worker', daemon=True)
         self.thread.start()
 
+    @staticmethod
+    def title(kind, root=''):
+        return {'inventory': ('Inbox discovery' if root == 'inbox' else 'Archive discovery'),
+                'scan': ('Inbox verification' if root == 'inbox' else 'Archive verification'),
+                'classify': 'Image classification', 'file': 'Filing images',
+                'cleanup': 'Inbox cleanup'}.get(kind, kind)
+
+    def publish(self, ident, kind, root, state, stage, done=None, total=None, message=''):
+        return registry.publish('irl:' + ident, 'irl', self.title(kind, root), state, stage, done, total, message, guard=True)
+
     def close(self):
         self.stop.set(); self.wake.set(); self.thread.join(timeout=5)
 
@@ -74,20 +86,34 @@ class Jobs:
         ident = str(uuid.uuid4())
         request = {'root': root, 'ids': ids or [], 'mode': mode, 'rules': rules or {}}
         with self.catalogue.connect() as db:
+            if kind == 'inventory':
+                db.execute('BEGIN IMMEDIATE')
+                for old in db.execute("SELECT id,request FROM jobs WHERE kind='inventory' AND state IN ('queued','running')"):
+                    if json.loads(old['request']).get('root') == root:
+                        return old['id']
             db.execute('INSERT INTO jobs(id,kind,state,request,created,updated) VALUES(?,?,?,?,?,?)',
                        (ident, kind, 'queued', dump(request), stamp(), stamp()))
             if kind not in ('scan', 'inventory'):
                 db.executemany('INSERT OR IGNORE INTO job_items(job_id,item) VALUES(?,?)', ((ident, str(i)) for i in ids))
+        self.publish(ident, kind, root, 'queued', 'Queued')
         self.wake.set()
         return ident
 
     def list(self):
         with self.catalogue.connect() as db:
-            rows = db.execute('''SELECT j.id,j.kind,j.state,j.created,j.updated,j.error,
+            rows = db.execute('''SELECT j.id,j.kind,j.state,j.created,j.updated,j.error,j.request,
              count(i.item) total, sum(CASE WHEN i.state='done' THEN 1 ELSE 0 END) done,
              sum(CASE WHEN i.state='error' THEN 1 ELSE 0 END) failed
              FROM jobs j LEFT JOIN job_items i ON i.job_id=j.id GROUP BY j.id ORDER BY j.created DESC LIMIT 100''')
-            return [dict(r) for r in rows]
+            progress = {r['id'][4:]: r for r in registry.snapshot('irl')}
+            result = []
+            for row in rows:
+                item = dict(row)
+                item['root'] = json.loads(item.pop('request')).get('root', '')
+                item['operation'] = progress.get(item['id'])
+                item['title'] = self.title(item['kind'], item['root'])
+                result.append(item)
+            return result
 
     def action(self, ident, action):
         if action == 'retry':
@@ -97,6 +123,8 @@ class Jobs:
                 count = db.execute("UPDATE job_items SET state='pending',error='' WHERE job_id=? AND state='error'", (ident,)).rowcount
                 if not count: raise ValueError('No failed items to retry.')
                 db.execute("UPDATE jobs SET state='queued',error='',updated=? WHERE id=?", (stamp(), ident))
+                job = db.execute('SELECT kind,request FROM jobs WHERE id=?', (ident,)).fetchone()
+            self.publish(ident, job['kind'], json.loads(job['request']).get('root',''), 'queued', 'Queued')
             self.wake.set(); return
         state = {'pause': 'paused', 'resume': 'queued', 'cancel': 'cancelled'}.get(action)
         if not state:
@@ -108,6 +136,11 @@ class Jobs:
             if action == 'resume' and old[0] != 'paused':
                 raise ValueError('Only paused jobs can be resumed.')
             db.execute('UPDATE jobs SET state=?,error=\'\',updated=? WHERE id=?', (state, stamp(), ident))
+        with self.catalogue.connect() as db:
+            job = db.execute('SELECT kind,request FROM jobs WHERE id=?', (ident,)).fetchone()
+        root = json.loads(job['request']).get('root', '')
+        self.publish(ident, job['kind'], root, {'paused':'warning','queued':'queued','cancelled':'cancelled'}[state],
+                     {'paused':'Paused','queued':'Queued','cancelled':'Cancelled'}[state])
         self.wake.set()
 
     def detail(self, ident):
@@ -129,6 +162,17 @@ class Jobs:
             with self.catalogue.connect() as db:
                 db.execute("UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.' WHERE state='running'")
                 db.execute("UPDATE job_items SET state='pending' WHERE state='running'")
+            # Restore durable queue state after a host restart without resuming work implicitly.
+            with self.catalogue.connect() as db:
+                rows = db.execute("SELECT id,kind,state,request,error FROM jobs WHERE state IN ('queued','paused')").fetchall()
+            for row in rows:
+                root = json.loads(row['request']).get('root', '')
+                interrupted = (row['error'] or '').startswith('Interrupted;')
+                state = ('queued' if row['state']=='queued' else
+                         'error' if row['error'] and not interrupted else 'warning')
+                self.publish(row['id'], row['kind'], root, state,
+                             'Queued' if state=='queued' else 'Paused after failure' if state=='error' else 'Paused',
+                             message=row['error'] or '')
             self._run_owned()
         finally:
             if owner: owner.close()
@@ -144,13 +188,25 @@ class Jobs:
                 if job:
                     db.execute("UPDATE jobs SET state='running',updated=? WHERE id=?", (stamp(), job['id']))
             if not job: continue
+            root = json.loads(job['request']).get('root', '')
+            self.publish(job['id'], job['kind'], root, 'working', 'Starting')
             try:
                 self.process(dict(job))
+                with self.catalogue.connect() as db:
+                    final = db.execute('SELECT state FROM jobs WHERE id=?', (job['id'],)).fetchone()[0]
+                if final == 'completed':
+                    with self.catalogue.connect() as db:
+                        failed = db.execute("SELECT count(*) FROM job_items WHERE job_id=? AND state='error'", (job['id'],)).fetchone()[0]
+                    self.publish(job['id'], job['kind'], root, 'warning' if failed else 'success',
+                                 'Complete with errors' if failed else 'Complete',
+                                 message=f'{failed} items failed' if failed else '')
             except Exception as exc:
                 with self.catalogue.connect() as db:
-                    db.execute("UPDATE jobs SET state='paused',error=?,updated=? WHERE id=? AND state='running'",
-                               (str(exc)[:1000], stamp(), job['id']))
+                    changed = db.execute("UPDATE jobs SET state='paused',error=?,updated=? WHERE id=? AND state='running'",
+                               (str(exc)[:1000], stamp(), job['id'])).rowcount
                     db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND state='running'", (job['id'],))
+                if changed:
+                    self.publish(job['id'], job['kind'], root, 'error', 'Paused after failure', message=str(exc))
             self.wake.set()
 
     def active(self, ident):
@@ -161,6 +217,10 @@ class Jobs:
     def process(self, job):
         ident, kind, request = job['id'], job['kind'], json.loads(job['request'])
         if kind == 'inventory':
+            count = 0
+            last = 0
+            root = request['root']
+            self.publish(ident, kind, root, 'working', 'Discovering images', 0)
             batch = []
             def commit(entries):
                 with self.catalogue.connect() as db:
@@ -168,11 +228,17 @@ class Jobs:
                     db.executemany("INSERT OR REPLACE INTO job_items(job_id,item,state) VALUES(?,?,'done')",
                                    ((ident, relative) for relative, _ in entries))
             for entry in self.catalogue.discover_entries(request['root']):
+                count += 1
+                if time.monotonic() - last >= .5:
+                    self.publish(ident, kind, root, 'working', 'Discovering images', count)
+                    last = time.monotonic()
                 batch.append(entry)
                 if len(batch) >= 500:
                     if not self.active(ident): return
                     commit(batch); batch.clear()
             if batch and self.active(ident): commit(batch)
+            if not self.active(ident): return
+            self.publish(ident, kind, root, 'working', 'Updating catalogue', count, count)
             with self.catalogue.connect() as db:
                 db.execute("UPDATE jobs SET state='completed',updated=? WHERE id=? AND state='running'", (stamp(), ident))
             return
@@ -194,6 +260,9 @@ class Jobs:
         if kind == 'scan':
             self.process_scan(ident, request['root'])
             return
+        with self.catalogue.connect() as db:
+            done, total = db.execute("SELECT sum(state='done'),count(*) FROM job_items WHERE job_id=?", (ident,)).fetchone()
+        done = done or 0
         while self.active(ident):
             with self.catalogue.connect() as db:
                 row = db.execute("SELECT item FROM job_items WHERE job_id=? AND state='pending' ORDER BY item LIMIT 1", (ident,)).fetchone()
@@ -201,6 +270,8 @@ class Jobs:
                     db.execute("UPDATE job_items SET state='running' WHERE job_id=? AND item=?", (ident, row[0]))
             if not row: break
             item = row[0]
+            stage = {'classify':'AI analysis and classification','file':'Filing and indexing','cleanup':'Checking recovery copies'}.get(kind, kind)
+            self.publish(ident, kind, request.get('root',''), 'working', stage, done or 0, total)
             try:
                 if kind == 'scan':
                     self.catalogue.index(request['root'], item)
@@ -209,7 +280,15 @@ class Jobs:
                 elif kind == 'cleanup':
                     cleanup_inbox(self.catalogue, item, self.allow_cleanup)
                 else:
-                    result, model = self.classifier(self.catalogue.content(item))
+                    with reporting(lambda state, stage, message: self.publish(ident, kind, '', state, stage, done or 0, total, message)):
+                        self.publish(ident, kind, '', 'working', 'Verifying image contents', done, total)
+                        path = self.catalogue.content(item)
+                        self.publish(ident, kind, '', 'working', 'AI analysis and classification', done, total)
+                        result, model = self.classifier(path)
+                    if not self.active(ident):
+                        with self.catalogue.connect() as db:
+                            db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND item=?", (ident, item))
+                        return
                     if not isinstance(result, dict): raise ValueError('Invalid classifier response.')
                     with self.catalogue.connect() as db:
                         db.execute('INSERT OR REPLACE INTO suggestions VALUES(?,?,?,?)', (item, dump(result), model, stamp()))
@@ -235,10 +314,13 @@ class Jobs:
                 raise
             with self.catalogue.connect() as db:
                 db.execute('UPDATE job_items SET state=?,error=? WHERE job_id=? AND item=?', (state, error, ident, item))
+            done += 1
         with self.catalogue.connect() as db:
             db.execute("UPDATE jobs SET state='completed',updated=? WHERE id=? AND state='running'", (stamp(), ident))
 
     def process_scan(self, ident, root):
+        with self.catalogue.connect() as db:
+            total = db.execute('SELECT count(*) FROM job_items WHERE job_id=?', (ident,)).fetchone()[0]
         # Bounded parallel reads hide SMB latency without using GPU resources.
         workers = max(1, min(8, int(os.environ.get('ARIADNE_IRL_SCAN_WORKERS', '4'))))
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -256,6 +338,9 @@ class Jobs:
                         sql = 'SELECT * FROM assets WHERE root=? AND path_key IN (' + ','.join('?' for _ in keys) + ')'
                         old = {r['path_key']:r for r in db.execute(sql, [root, *keys])}
                 if not rows: break
+                with self.catalogue.connect() as db:
+                    done = db.execute("SELECT count(*) FROM job_items WHERE job_id=? AND state IN ('done','error')", (ident,)).fetchone()[0]
+                self.publish(ident, 'scan', root, 'working', 'Verifying image contents', done, total)
                 futures = {pool.submit(self.catalogue.prepare_index, root, r[0], old.get(k)):r[0] for r,k in zip(rows,keys)}
                 results, prepared = [], []
                 for future in as_completed(futures):
