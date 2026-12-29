@@ -4,6 +4,15 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ## [Unreleased]
 
+### 29 December 2026 — Character references and operator corrections
+
+- Added VRL character profile proxy routes and forwarded PATCH through the HTTPS
+  gateway. Metadata and reference saves now reach VRL with correlated diagnostics.
+- Integrated IRL pagination, lifecycle labels, source evidence, metadata-only
+  enrichment, transfer receipts and pending-batch recovery feedback.
+- Character approval and master selection remain explicit operator actions.
+  Unattended IRL processing remains disabled.
+
 ### 29 December 2026 — IRL assisted operational acceptance
 
 - Integrated the independent Image Reference Library alongside the Visual Reference Library in Create; added searchable local catalogue, shared full-resolution reference viewing and optional selective IRL-to-VRL import.

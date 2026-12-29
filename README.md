@@ -14,6 +14,13 @@ Assisted IRL ingestion passed live operator acceptance: 160 of 160 images analys
 - [VRL companion project](https://github.com/PopeKael/VRL)
 - [Development retrospective — 20 stages from concept to acceptance](https://github.com/PopeKael/VRL/blob/main/docs/DEVELOPMENT-RETROSPECTIVE-2026-12-29.md)
 
+The Create workspace also exposes structured VRL character profiles, a compact
+approved-master gallery and configurable reference packs. Operators review
+sources and confirm reuse approval and master selection separately. IRL transfer
+preserves provenance, and pending batches retain guarded filing and recovery.
+See the [operator and integration development record](docs/irl-acceptance-2026-12-29.md#operator-and-character-reference-follow-up)
+and the [VRL character guide](https://github.com/PopeKael/VRL/blob/main/docs/CHARACTER-PROFILES.md).
+
 ## Repository guide
 
 - [`00_System/`](00_System/README.md) — Ariadne's operational framework, scripts, configuration, and system documentation.

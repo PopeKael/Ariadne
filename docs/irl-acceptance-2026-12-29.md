@@ -20,6 +20,22 @@ The final four-page test was performed by the operator after a restart. The UI r
 
 Accepted software revisions: Ariadne [c8a5dc1](https://github.com/PopeKael/Ariadne/commit/c8a5dc1fd34f9e67f2fb89a1dfcb57a3e4bea801), VRL [3d99e83](https://github.com/PopeKael/VRL/commit/3d99e839aead5d32ba3431277719d43167603bd6). The development report recorded clean, synchronized trees; 66 VRL Python, 7 VRL JavaScript and 12 Ariadne Python tests passed, plus Ariadne Create UI checks. This is a record of the accepted source baseline, not a new test performed on the documentation revision.
 
+## Operator and character reference follow-up
+
+The later operator corrections added synchronized gallery pagination, clearer
+lifecycle and origin verification labels, metadata-only enrichment, persistent
+VRL transfer confirmation and guarded pending-batch recovery. The Create
+workspace continues to use separate IRL and VRL catalogues.
+
+VRL now provides structured character profiles, a configurable 15-slot reference
+pack with SVG guides, explicit approval and master confirmation, and a compact
+master-thumbnail gallery. The Ariadne proxy exposes character routes. The HTTPS
+gateway forwards PATCH after a missing handler caused metadata saves to return
+HTTP 501 HTML. Correlated request logs and browser-tab drafts support recovery.
+See the [VRL development record](https://github.com/PopeKael/VRL/blob/main/docs/DEVELOPMENT-CHARACTER-REFERENCE-2026-12-29.md)
+and [save investigation](https://github.com/PopeKael/VRL/blob/main/docs/VRL-SAVE-HTTP.md)
+for verification and limitations.
+
 ## Boundaries and next work
 
 Assisted ingestion is accepted for ordinary operational use. Unattended processing remains disabled. The existing archive is not being reorganised or fully enriched as part of this checkpoint. VRL production continuity acceptance is separate.
