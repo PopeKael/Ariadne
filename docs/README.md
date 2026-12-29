@@ -12,6 +12,9 @@ Start with:
 
 - [29 December IRL assisted acceptance](irl-acceptance-2026-12-29.md) — production integration, verified batches and linked development retrospective.
 
+- [Regression triage](REGRESSION-TRIAGE-2026-12-29.md) — upstream comparison,
+  shutdown correction, verification results and 12 outstanding modules.
+
 - [18 December navigation checkpoint](checkpoint-2026-12-18-navigation.md) —
   accepted production baseline and remaining work.
 - [Four architectural parcels](FOUR-PARCELS.md) — Knowledge Vault, MCP,

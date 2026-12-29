@@ -4,6 +4,15 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ## [Unreleased]
 
+### 29 December 2026 — Regression investigation
+
+- Guarded VRL POST and PATCH mutations during shutdown and added regression
+  coverage. Image-first character identities now link to the same profile
+  workflow in VRL, with Chanya reconciled in place.
+- The isolated full run passed 114 of 130 modules. Four more passed on controlled
+  reruns. Twelve remain outstanding, including environment-dependent checks.
+  See the [triage report](docs/REGRESSION-TRIAGE-2026-12-29.md).
+
 ### 29 December 2026 — Character references and operator corrections
 
 - Added VRL character profile proxy routes and forwarded PATCH through the HTTPS

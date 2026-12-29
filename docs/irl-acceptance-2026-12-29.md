@@ -36,6 +36,25 @@ See the [VRL development record](https://github.com/PopeKael/VRL/blob/main/docs/
 and [save investigation](https://github.com/PopeKael/VRL/blob/main/docs/VRL-SAVE-HTTP.md)
 for verification and limitations.
 
+## Regression investigation follow-up
+
+VRL image review now creates or adopts the character profile using the same
+identity as character-first creation. The existing Chanya record was adopted
+without reimport or a change to its approved master and provenance.
+
+The [regression triage report](REGRESSION-TRIAGE-2026-12-29.md) compares all 21
+original failures against upstream. A shutdown routing defect was fixed and
+covered by a new test. The full isolated run passed 114/130 modules and four
+more passed on controlled reruns. The focused shutdown, gateway and IRL tests
+passed 18 tests and 4 subtests. These results do not constitute a full suite pass.
+
+The 12 outstanding modules are `application_shell`, `coding_agent`,
+`configuration_persistence`, `home_attachment_retention`, `hermes_pilot`,
+`music_generation`, `news_admin_password_real`, `news_service_routes`,
+`quick_capture`, `turn_assembly`, `vault_completion` and `vault_v2_controls`.
+The report distinguishes existing contract mismatches, sandbox restrictions
+and startup timing limitations. Unattended processing remains disabled.
+
 ## Boundaries and next work
 
 Assisted ingestion is accepted for ordinary operational use. Unattended processing remains disabled. The existing archive is not being reorganised or fully enriched as part of this checkpoint. VRL production continuity acceptance is separate.

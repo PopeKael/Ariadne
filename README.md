@@ -21,6 +21,13 @@ preserves provenance, and pending batches retain guarded filing and recovery.
 See the [operator and integration development record](docs/irl-acceptance-2026-12-29.md#operator-and-character-reference-follow-up)
 and the [VRL character guide](https://github.com/PopeKael/VRL/blob/main/docs/CHARACTER-PROFILES.md).
 
+Image-first character review now creates or links the same persistent profile as
+the character editor. The existing Chanya identity was reconciled in place,
+preserving her approved master and provenance. See the
+[regression triage report](docs/REGRESSION-TRIAGE-2026-12-29.md) for the shutdown
+fix and 12 outstanding modules. The full regression suite remains partially
+failing.
+
 ## Repository guide
 
 - [`00_System/`](00_System/README.md) — Ariadne's operational framework, scripts, configuration, and system documentation.
