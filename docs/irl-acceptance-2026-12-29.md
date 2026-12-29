@@ -1,0 +1,29 @@
+# Image Reference Library integration — accepted assisted workflow
+
+**29 December 2026** · Production acceptance checkpoint.
+
+Ariadne's Create workspace now exposes the independent Image Reference Library (IRL) and Visual Reference Library (VRL). IRL supports discovery, catalogue search, metadata suggestions and explicitly approved filing. VRL remains the separate curated reference library for visual production. Optional selective import connects them without requiring a single merged catalogue.
+
+The assisted IRL workflow uses the local vision model through the existing Rust-host GPU admission mechanism. It reuses saved suggestions, supports selection across pages, validates destinations, verifies archive and catalogue state and retains recovery copies before removing incoming files.
+
+The final corrections addressed conflicting selection/filing paths, verified held-copy cleanup, short approved descriptions requiring explicit acknowledgement and meaningful approved titles incorrectly caught by generated-identifier validation. The underlying filing guards remain in place.
+
+## Production verification
+
+| Batch | Analysis | Filing |
+| --- | --- | --- |
+| 12 | 12/12 in 1:29 | 12/12 |
+| 80 | 80/80 in 9:40 | 78 eligible filed; two validation exceptions later resolved and filed |
+| 160 | 160/160 in 19:55 | 160/160; zero destination failures or exclusions |
+
+The final four-page test was performed by the operator after a restart. The UI reported archive, catalogue and recovery verification and source cleanup. Throughput was approximately 7.25–7.47 seconds per image across these runs.
+
+Accepted software revisions: Ariadne [c8a5dc1](https://github.com/PopeKael/Ariadne/commit/c8a5dc1fd34f9e67f2fb89a1dfcb57a3e4bea801), VRL [3d99e83](https://github.com/PopeKael/VRL/commit/3d99e839aead5d32ba3431277719d43167603bd6). The development report recorded clean, synchronized trees; 66 VRL Python, 7 VRL JavaScript and 12 Ariadne Python tests passed, plus Ariadne Create UI checks. This is a record of the accepted source baseline, not a new test performed on the documentation revision.
+
+## Boundaries and next work
+
+Assisted ingestion is accepted for ordinary operational use. Unattended processing remains disabled. The existing archive is not being reorganised or fully enriched as part of this checkpoint. VRL production continuity acceptance is separate.
+
+Deferred: top pagination, visible actionable exception resolution, selection across all matching results, separately tested unattended policies and archive metadata enrichment. The historical intermittent cold-start timeout and initiating event of an earlier unexpected filing request are not conclusively explained; retain diagnostics and safeguards.
+
+The complete [20-stage development retrospective and operational acceptance record](https://github.com/PopeKael/VRL/blob/main/docs/DEVELOPMENT-RETROSPECTIVE-2026-12-29.md) is maintained in the VRL repository, alongside [IRL operations](https://github.com/PopeKael/VRL/blob/main/docs/IRL-OPERATIONS.md) and earlier checkpoint reports. This avoids duplicating detailed integration and recovery documentation.

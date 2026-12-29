@@ -4,6 +4,15 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ## [Unreleased]
 
+### 29 December 2026 — IRL assisted operational acceptance
+
+- Integrated the independent Image Reference Library alongside the Visual Reference Library in Create; added searchable local catalogue, shared full-resolution reference viewing and optional selective IRL-to-VRL import.
+- Connected saved AI suggestions, GPU admission, multi-page selection, collective review and guarded filing with destination/hash verification, recovery retention and source cleanup.
+- Corrected selection and filing handoffs, lifecycle status, bulk resolution of verified held copies, short-description acknowledgement and generated-identifier validation for meaningful approved titles.
+- Operator accepted the assisted workflow after a 160-image batch completed analysis, validation and filing without destination failure or exclusion. The reported final regression suites passed.
+- Unattended processing remains disabled. Existing-archive enrichment and intermittent cold-start investigation are separate work.
+- See the [integration acceptance checkpoint](docs/irl-acceptance-2026-12-29.md) and [development retrospective](https://github.com/PopeKael/VRL/blob/main/docs/DEVELOPMENT-RETROSPECTIVE-2026-12-29.md) for evidence, limitations and follow-up.
+
 ### 18 December 2026 — accepted navigation checkpoint
 
 - Accepted the Phase 1 shell navigation and Phase 2 read-only operational state,
