@@ -141,6 +141,12 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/prepare', path)):
         from .batches import prepare
         result = prepare(cat,m[1])
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/prepare-start', path)):
+        from .preparation import start
+        result = start(cat,m[1])
+    elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/preparations/({ID})', path)):
+        from .preparation import status
+        result = status(m[1],m[2])
     elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/plan/({ID})', path)):
         from .batches import members, describe
         _, ids, deferred = members(cat,m[1])

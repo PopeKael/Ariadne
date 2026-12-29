@@ -217,14 +217,15 @@ def results(cat, job):
     return {'id':job,'created':row['created'],'items':[dict(describe(cat,i), deferred=i in deferred) for i in ids]}
 
 
-def prepare(cat, job):
+def prepare(cat, job, *, entries=None, progress=None):
     """Validate the selected group's destinations in filing order without writing files."""
     from .filing import plan_asset
     _, ids, deferred = members(cat,job)
     plans, errors, reserved, hashes = {}, {}, set(), {}
-    for ident in ids:
+    for number, ident in enumerate(ids, 1):
+        if progress: progress('destinations', number - 1, len(ids))
         if ident in deferred: continue
-        entry = describe(cat,ident)
+        entry = entries[ident] if entries is not None else describe(cat,ident)
         if entry['blocking']: continue
         try:
             item = dict(cat.get(ident), **entry['fields'])
@@ -239,6 +240,7 @@ def prepare(cat, job):
             plans[ident] = dict(plan,token=entry['token'],sha256=sha,concerns=entry['concerns'])
         except (ValueError, OSError, KeyError) as exc:
             errors[ident] = str(exc)
+    if progress: progress('destinations', len(ids), len(ids))
     return {'plans':plans,'errors':errors,'authorization':authorize_prepared(job,plans) if plans else None}
 
 
