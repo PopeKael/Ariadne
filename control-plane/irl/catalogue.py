@@ -186,7 +186,30 @@ def is_reparse(path):
 
 
 _thumbnails = BatchActivity('irl', 'IRL thumbnails', 'Generating thumbnails')
-_schema_objects = set(re.findall(r'CREATE (?:VIRTUAL )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)', SCHEMA))
+SCHEMA += '''
+CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, asset_id TEXT NOT NULL,
+ destination TEXT NOT NULL, sha256 TEXT NOT NULL, stage TEXT NOT NULL, state TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS operations_asset ON operations(asset_id,updated);
+CREATE INDEX IF NOT EXISTS job_items_item_state ON job_items(item,state,job_id);
+CREATE VIEW IF NOT EXISTS asset_lifecycle AS
+ SELECT a.id, CASE
+ WHEN a.root='archive' THEN 'archived'
+ WHEN a.status='source_removed' THEN 'filed'
+ WHEN EXISTS(SELECT 1 FROM job_items i JOIN jobs j ON j.id=i.job_id WHERE i.item=a.id
+   AND i.state IN ('pending','running') AND j.state IN ('queued','running') AND j.kind IN ('file','cleanup')) THEN 'filing'
+ WHEN EXISTS(SELECT 1 FROM exceptions e WHERE e.asset_id=a.id AND e.resolved=0) THEN 'exception'
+ WHEN EXISTS(SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as') THEN
+   CASE WHEN (SELECT o.state FROM operations o WHERE o.asset_id=a.id ORDER BY o.updated DESC LIMIT 1)
+     IN ('indexed','retained') THEN 'cleanup_pending' ELSE 'exception' END
+ WHEN EXISTS(SELECT 1 FROM operations o WHERE o.asset_id=a.id AND o.state NOT IN ('cleaned')) THEN 'exception'
+ WHEN a.status='reviewed' THEN 'ready_to_file'
+ WHEN EXISTS(SELECT 1 FROM job_items i JOIN jobs j ON j.id=i.job_id WHERE i.item=a.id
+   AND i.state IN ('pending','running') AND j.state IN ('queued','running') AND j.kind='classify') THEN 'analysing'
+ WHEN a.status IN ('needs_review','analysed') OR EXISTS(SELECT 1 FROM suggestions s WHERE s.asset_id=a.id) THEN 'awaiting_approval'
+ WHEN a.status IN ('indexed','unverified') THEN 'awaiting_analysis'
+ ELSE 'exception' END AS state FROM assets a;
+'''
+_schema_objects = set(re.findall(r'CREATE (?:VIRTUAL )?(?:TABLE|INDEX|TRIGGER|VIEW) IF NOT EXISTS (\w+)', SCHEMA))
 _schema_objects.update(('assets_browse_date', 'assets_browse_created', 'assets_browse_title'))
 
 
@@ -413,6 +436,7 @@ class Catalogue:
             if not row:
                 raise KeyError('Asset not found.')
             result = self.unpack(row)
+            result['lifecycle'] = db.execute('SELECT state FROM asset_lifecycle WHERE id=?',(ident,)).fetchone()[0]
             suggestion = db.execute('SELECT * FROM suggestions WHERE asset_id=?', (ident,)).fetchone()
             result['suggestion'] = json.loads(suggestion['payload']) if suggestion else None
             details = db.execute('SELECT details FROM asset_details WHERE asset_id=?', (ident,)).fetchone()
@@ -545,20 +569,15 @@ class Catalogue:
             raise ValueError('Unknown sort order.')
         where, args = [], []
         if root == 'inbox' and not status:
-            where.append("a.status<>'source_removed'")
-            where.append("NOT EXISTS (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')")
+            where.append("EXISTS(SELECT 1 FROM asset_lifecycle w WHERE w.id=a.id AND w.state<>'filed')")
         for col, val in [('root', root), ('status', status)]:
             if val:
-                if col == 'status' and val == 'needs_review':
-                    where.append("a.status IN ('needs_review','analysed')")
-                elif col == 'status' and val == 'ready_to_file':
-                    where.append("""a.status='reviewed' AND NOT EXISTS
-                        (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""")
-                elif col == 'status' and val == 'awaiting_cleanup':
-                    where.append("""a.status='reviewed' AND EXISTS
-                        (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""")
-                elif col == 'status' and val == 'awaiting_analysis':
-                    where.append("a.status IN ('indexed','unverified') AND NOT EXISTS (SELECT 1 FROM suggestions s WHERE s.asset_id=a.id)")
+                states = {'needs_review':'awaiting_approval','awaiting_analysis':'awaiting_analysis',
+                          'ready_to_file':'ready_to_file','awaiting_cleanup':'cleanup_pending',
+                          'source_removed':'filed','filing':'filing','exception':'exception'}
+                if col == 'status' and val in states:
+                    where.append('EXISTS(SELECT 1 FROM asset_lifecycle w WHERE w.id=a.id AND w.state=?)')
+                    args.append(states[val])
                 else:
                     where.append('a.' + col + '=?'); args.append(val)
         for col, val in [('asset_type', asset_type), ('origin', origin)]:
@@ -588,6 +607,7 @@ class Catalogue:
             total = db.execute('SELECT count(*)' + source + clause, [*search_args,*args]).fetchone()[0]
             measure('browse_sql_count', count_started)
             fields = ("a.id,a.root,a.path,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created,"
+                      "(SELECT state FROM asset_lifecycle w WHERE w.id=a.id) lifecycle,"
                       "(SELECT target_id FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as' LIMIT 1) AS linked_asset") if compact else 'a.*'
             page_started = time.perf_counter()
             rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
@@ -692,52 +712,31 @@ class Catalogue:
 
     def summary(self):
         with self.connect() as db:
-            # All counters describe the same committed catalogue snapshot.
             db.execute('BEGIN')
-            counts = dict(db.execute("SELECT status,count(*) FROM assets WHERE root='inbox' GROUP BY status"))
-            has_ops = db.execute("SELECT 1 FROM sqlite_master WHERE name='operations'").fetchone()
-            filed = counts.get('source_removed',0)
+            counts = dict(db.execute("SELECT w.state,count(*) FROM asset_lifecycle w JOIN assets a ON a.id=w.id WHERE a.root='inbox' GROUP BY w.state"))
             errors = db.execute('SELECT count(*) FROM exceptions WHERE resolved=0').fetchone()[0]
-            ready = db.execute("""SELECT count(*) FROM assets a WHERE root='inbox' AND status='reviewed'
-                AND NOT EXISTS(SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""").fetchone()[0]
-            linked = db.execute("""SELECT count(*) FROM assets a WHERE root='inbox' AND EXISTS
-                (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""").fetchone()[0]
-            cleanup = db.execute("""SELECT count(*) FROM assets a WHERE root='inbox' AND status='reviewed' AND EXISTS
-                (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""").fetchone()[0]
-            filing = db.execute("""SELECT count(DISTINCT i.item) FROM job_items i JOIN jobs j ON j.id=i.job_id
-                WHERE j.kind IN ('file','cleanup') AND j.state IN ('queued','running')
-                AND i.state IN ('pending','running')""").fetchone()[0]
-            return {'awaiting_analysis':sum(counts.get(x,0) for x in ('indexed','unverified')),
-                    'awaiting_review':counts.get('needs_review',0)+counts.get('analysed',0),
-                    'ready_to_file':ready,
-                    'filed':filed, 'exceptions':errors,
-                    'archive_verified':linked, 'awaiting_cleanup':cleanup, 'filing_in_progress':filing,
-                    'active_inbox':sum(n for status,n in counts.items() if status != 'source_removed')-cleanup,
+            linked = db.execute("SELECT count(DISTINCT l.target_id) FROM asset_links l WHERE l.relation='filed_as'").fetchone()[0]
+            return {'awaiting_analysis':counts.get('awaiting_analysis',0), 'awaiting_review':counts.get('awaiting_approval',0),
+                    'ready_to_file':counts.get('ready_to_file',0), 'filed':counts.get('filed',0), 'exceptions':errors,
+                    'archive_verified':linked, 'awaiting_cleanup':counts.get('cleanup_pending',0),
+                    'filing_in_progress':counts.get('filing',0), 'analysis_in_progress':counts.get('analysing',0),
+                    'active_inbox':sum(counts.values())-counts.get('filed',0),
                     'processing':db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]}
 
     def workflow(self):
-        """Derive the next step from durable records on every visit."""
         summary = self.summary()
         with self.connect() as db:
             from .job_state import superseded
-            paused = [dict(r) for r in db.execute(
-                "SELECT id,kind,error FROM jobs WHERE state='paused' ORDER BY updated DESC")
-                if not superseded(db,r['id'],r['kind'])]
-            review = db.execute("""SELECT id FROM assets WHERE root='inbox'
-                AND status IN ('needs_review','analysed') ORDER BY created,id LIMIT 1""").fetchone()
-            ready = db.execute("""SELECT id FROM assets a WHERE root='inbox' AND status='reviewed'
-                AND NOT EXISTS(SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')
-                ORDER BY created,id LIMIT 1""").fetchone()
-            cleanup = db.execute("""SELECT a.id FROM assets a JOIN asset_links l ON l.source_id=a.id
-                WHERE a.root='inbox' AND a.status='reviewed' AND l.relation='filed_as' LIMIT 1""").fetchone()
+            paused = [dict(r) for r in db.execute("SELECT id,kind,error FROM jobs WHERE state='paused' ORDER BY updated DESC")
+                      if not superseded(db,r['id'],r['kind'])]
+            states = dict(db.execute("SELECT state,min(w.id) FROM asset_lifecycle w JOIN assets a ON a.id=w.id WHERE a.root='inbox' GROUP BY state"))
         summary['paused_jobs'] = paused
-        if review: action = {'kind':'review','asset':review[0], 'label':'Resume assisted review'}
-        elif ready: action = {'kind':'file','asset':ready[0], 'label':'Preview approved image'}
-        elif cleanup: action = {'kind':'cleanup','asset':cleanup[0], 'label':'Check filed source cleanup'}
+        if states.get('awaiting_approval'): action = {'kind':'review','asset':states['awaiting_approval'],'label':'Review saved suggestions'}
+        elif states.get('ready_to_file'): action = {'kind':'file','asset':states['ready_to_file'],'label':'File approved image'}
+        elif states.get('cleanup_pending'): action = {'kind':'cleanup','asset':states['cleanup_pending'],'label':'Inspect interrupted filing'}
         elif summary['exceptions']: action = {'kind':'exceptions','label':'Inspect exceptions'}
-        elif paused: action = {'kind':'paused','job':paused[0]['id'], 'label':'Inspect paused job',
-                               'reason':paused[0]['error'] or 'Paused by operator.'}
-        elif summary['awaiting_analysis']: action = {'kind':'analyse','label':'Select a page for assisted analysis'}
+        elif paused: action = {'kind':'paused','job':paused[0]['id'],'label':'Inspect paused job','reason':paused[0]['error'] or 'Paused by operator.'}
+        elif summary['awaiting_analysis']: action = {'kind':'analyse','label':'Select images for analysis'}
         else: action = {'kind':'browse','label':'Browse active Inbox'}
         summary['next_action'] = action
         return summary

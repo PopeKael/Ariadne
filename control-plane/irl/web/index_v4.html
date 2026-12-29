@@ -80,7 +80,7 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <section id="browser"><p id="inbox-total" role="status" hidden></p>
  <div class="toolbar"><input id="search" placeholder="Search titles, descriptions and tags" aria-label="Search library">
  <select id="category" aria-label="Category"><option value="">All categories</option></select>
- <select id="status" aria-label="Status"><option value="">All statuses</option><option value="awaiting_analysis">Awaiting analysis</option><option value="unverified">Awaiting verification</option><option value="indexed">Indexed</option><option value="needs_review">Needs review</option><option value="reviewed">Reviewed</option><option value="ready_to_file">Ready to file</option><option value="awaiting_cleanup">Awaiting cleanup</option><option value="source_removed">Filed</option></select>
+ <select id="status" aria-label="Status"><option value="">All statuses</option><option value="awaiting_analysis">Awaiting analysis</option><option value="needs_review">Awaiting approval</option><option value="ready_to_file">Ready to file</option><option value="filing">Filing</option><option value="awaiting_cleanup">Interrupted filing</option><option value="exception">Exception</option><option value="source_removed">Filed</option></select>
  <select id="sort" aria-label="Sort images"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="recently_added">Recently added</option><option value="alphabetical">Alphabetical</option><option value="relevance">Search relevance</option></select>
  <button id="find">Search</button>
  <details class="extra-filters"><summary>More filters</summary><div>
@@ -89,7 +89,7 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
  </div></details></div>
  <div class="actions selection-bar"><button id="select-all" disabled>Select all on page</button><button id="clear" disabled>Clear selection</button><span id="selected" role="status">0 selected</span><button id="classify" class="primary" disabled>Analyse selected</button><button id="review-selected" disabled>Review selected</button></div>
  <div id="analysis-monitor" class="panel" hidden><div id="analysis-status" role="status" aria-live="polite"></div><progress id="analysis-progress" hidden></progress><div id="analysis-controls" class="actions"></div><div id="analysis-results"></div></div>
- <details id="batch-actions"><summary>More actions</summary><div class="actions"><button id="scan">Scan this source</button><button id="cleanup" hidden>Clean up filed inbox copies</button>
+<details id="batch-actions"><summary>More actions</summary><div class="actions"><button id="scan">Scan this source</button>
  <button id="import-selected">Add selected to VRL</button></div>
  <details id="rules" hidden><summary>Autonomous classification rules</summary><label>Minimum confidence (0.9–1)<input id="threshold" type="number" min="0.9" max="1" step="0.01" value="0.95"></label><label>Accepted category<select id="allowed-category"></select></label><button id="auto">Run selected with these rules</button></details>
  </details><section id="plan-results" class="panel" aria-label="Filing preview" hidden></section>
@@ -102,7 +102,7 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <button id="inspect-metadata" type="button">Inspect source metadata</button><p id="inspection-status" role="status" aria-live="polite"></p></div>
 <form id="review-form" class="panel"><span class="kicker">REVIEW</span><h2 id="classification-heading">Classification</h2><p id="suggestion"></p>
 <div id="approved-actions" hidden><p id="approved-info"></p><div id="file-preview" role="status" aria-live="polite"></div>
-<button id="file-image" class="primary" type="button" disabled>File image to archive</button><button id="preview-file" type="button" hidden>Retry destination check</button><button id="clean-image" type="button" hidden>Clean up verified inbox copy</button>
+<button id="file-image" class="primary" type="button" disabled>File image to archive</button><button id="preview-file" type="button" hidden>Retry destination check</button>
 <button id="edit-reviewed" type="button">Edit approved metadata</button><div id="next-filing-task" class="actions"></div></div>
 <details id="accepted-suggestions"><summary>AI suggestions</summary>
 <section id="enrichment-panel"><h3>AI metadata suggestions</h3>

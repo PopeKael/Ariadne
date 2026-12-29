@@ -157,7 +157,7 @@ def _dispatch(method, url, body=None, importer=None):
         from .batches import defer
         result = defer(cat,m[1],body.get('ids'),body.get('deferred'))
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/approve-and-file', path)):
-        from .batches import approve
+        from .batches import approve, consume_authorization
         if not jobs.allow_writes: raise ValueError('Archive writes are disabled.')
         entries = body.get('entries')
         if not isinstance(entries,list): raise ValueError('Select eligible images.')
@@ -168,6 +168,8 @@ def _dispatch(method, url, body=None, importer=None):
             if not isinstance(relative,str) or '\\' in relative: raise ValueError('A validated destination is required.')
             validate_filename(PurePosixPath(relative).name)
             cat.path('archive',relative)
+        if body.get('confirmed') is not True: raise ValueError('Explicit filing approval is required.')
+        consume_authorization(m[1],entries,body.get('authorization'))
         ids = approve(cat,m[1],entries)
         try:
             result = {'approved':ids,'job':jobs.submit('file',ids=ids,destinations=destinations)}
@@ -206,8 +208,8 @@ def _dispatch(method, url, body=None, importer=None):
         result = cat.inspect_provenance(m[1])
     elif method == 'GET' and path == '/irl/api/v1/operations':
         with cat.connect() as db:
-            count = db.execute("""SELECT count(*) FROM assets a WHERE root='inbox' AND status<>'source_removed'
-                AND NOT EXISTS (SELECT 1 FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as')""").fetchone()[0]
+            count = db.execute("""SELECT count(*) FROM assets a JOIN asset_lifecycle w ON w.id=a.id
+                WHERE a.root='inbox' AND w.state<>'filed'""").fetchone()[0]
             ack = {r[0]:r[1] for r in db.execute('SELECT operation_id,revision FROM acknowledgements')}
         result = {'items': [r for r in operation_rows(cat) if str(ack.get(r['id'])) != r['ack_token']], 'inbox_total': count}
     elif method == 'POST' and path == '/irl/api/v1/acknowledge':
@@ -223,6 +225,8 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/jobs/({ID})', path)):
         result = jobs.detail(m[1])
     elif method == 'POST' and path == '/irl/api/v1/jobs':
+        if body.get('kind') in ('file','cleanup'):
+            raise ValueError('Use the prepared filing action. Recovery requires a verified journal.')
         result = {'id': jobs.submit(body.get('kind'), body.get('root', ''), body.get('ids'), body.get('mode', 'assisted'), body.get('rules'), body.get('batch_size'))}
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/jobs/({ID})/(pause|resume|cancel|retry)', path)):
         jobs.action(m[1], m[2]); result = {'ok': True}

@@ -91,11 +91,15 @@ class Jobs:
                 raise ValueError('Open the linked archive image for enrichment.')
         if kind == 'file' and not self.allow_writes:
             raise ValueError('Archive writes are disabled.')
+        if kind == 'file' and (not self.allow_cleanup or not destinations):
+            raise ValueError('Filing requires prepared destinations and verified source cleanup.')
         if kind == 'cleanup' and not self.allow_cleanup:
             raise ValueError('Inbox cleanup is disabled.')
         if mode not in ('analysis_only', 'assisted', 'autonomous', 'autonomous_file'):
             raise ValueError('Invalid processing mode.')
-        if mode == 'autonomous_file' and (not self.allow_unattended or root == 'archive' or kind != 'classify'):
+        if mode in ('autonomous','autonomous_file') and not self.allow_unattended:
+            raise ValueError('Unattended processing is disabled.')
+        if mode == 'autonomous_file' and (root == 'archive' or kind != 'classify'):
             raise ValueError('Unattended filing is disabled or the source is not the inbox.')
         if mode == 'autonomous_file' and not scoped:
             with self.catalogue.connect() as db:
@@ -118,6 +122,16 @@ class Jobs:
         request = {'root': root, 'ids': ids or [], 'mode': mode, 'rules': rules or {}}
         if destinations is not None: request['destinations'] = destinations
         with self.catalogue.connect() as db:
+            if kind in ('classify','file','cleanup') and ids:
+                db.execute('BEGIN IMMEDIATE')
+                conflicts = ('classify',) if kind=='classify' else ('file','cleanup')
+                for start in range(0,len(ids),500):
+                    part=ids[start:start+500]
+                    sql = ('SELECT 1 FROM job_items i JOIN jobs j ON j.id=i.job_id WHERE i.item IN ('+
+                           ','.join('?' for _ in part)+') AND j.kind IN ('+','.join('?' for _ in conflicts)+
+                           ") AND j.state IN ('queued','running','paused') AND i.state IN ('pending','running') LIMIT 1")
+                    if db.execute(sql,[*part,*conflicts]).fetchone():
+                        raise ValueError('A selected image is already being processed. Check Bulk jobs.')
             if kind == 'inventory':
                 db.execute('BEGIN IMMEDIATE')
                 for old in db.execute("SELECT id,request FROM jobs WHERE kind='inventory' AND state IN ('queued','running')"):
@@ -345,7 +359,7 @@ class Jobs:
                 if kind == 'scan':
                     self.catalogue.index(request['root'], item)
                 elif kind == 'file':
-                    file_asset(self.catalogue, item, self.allow_writes, request.get('destinations',{}).get(item))
+                    file_asset(self.catalogue, item, self.allow_writes, request.get('destinations',{}).get(item),self.allow_cleanup)
                 elif kind == 'cleanup':
                     cleanup_inbox(self.catalogue, item, self.allow_cleanup)
                 elif kind == 'enrich':
@@ -414,8 +428,7 @@ class Jobs:
                                                      'tags': result.get('tags', []), 'status': 'reviewed'})
                         if request['mode'] == 'autonomous_file':
                             try:
-                                file_asset(self.catalogue, item, self.allow_writes)
-                                cleanup_inbox(self.catalogue, item, self.allow_cleanup)
+                                file_asset(self.catalogue, item, self.allow_writes,allow_cleanup=self.allow_cleanup)
                             except (ValueError, OSError) as exc:
                                 self.catalogue.exception(item, 'Filing requires attention: ' + str(exc))
                     elif request['mode'] in ('autonomous','autonomous_file'):

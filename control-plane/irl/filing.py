@@ -106,11 +106,37 @@ def initialise(catalogue):
         db.execute('CREATE INDEX IF NOT EXISTS operations_asset ON operations(asset_id,updated)')
 
 
-def file_asset(catalogue, ident, allow_writes=False, expected=None):
+def file_asset(catalogue, ident, allow_writes=False, expected=None, allow_cleanup=True):
     if not allow_writes:
         raise ValueError('Archive writes are disabled in this configuration.')
+    if not allow_cleanup:
+        raise ValueError('Filing requires verified Inbox cleanup to be enabled.')
     with filing_lock(catalogue):
-        return _file_asset(catalogue, ident, expected)
+        item = catalogue.get(ident)
+        if item['root']=='inbox' and not catalogue.path('inbox',item['path']).exists():
+            with catalogue.connect() as db:
+                op = db.execute("SELECT * FROM operations WHERE asset_id=? AND state IN ('indexed','retained','cleaned') ORDER BY updated DESC LIMIT 1", (ident,)).fetchone()
+            if not op or (expected is not None and expected != op['destination']):
+                raise ValueError('Missing source has no matching verified filing operation.')
+            _cleanup_inbox(catalogue, ident)
+            target = next(x['id'] for x in item['filing_links'] if x['relation']=='filed_as' and x['path'].casefold()==op['destination'].casefold())
+            return {'operation':op['id'],'archive_asset':target,'source_retained':False}
+        if item['root']=='inbox' and item['status']=='source_removed':
+            if catalogue.path('inbox',item['path']).exists():
+                raise ValueError('A source reappeared after filing. Inspect it without removing it.')
+            with catalogue.connect() as db:
+                op = db.execute("SELECT * FROM operations WHERE asset_id=? AND state='cleaned' ORDER BY updated DESC LIMIT 1", (ident,)).fetchone()
+            if not op or (expected is not None and expected != op['destination']):
+                raise ValueError('Completed filing does not match the approved destination.')
+            _cleanup_inbox(catalogue, ident)
+            target = next(x['id'] for x in item['filing_links'] if x['relation']=='filed_as' and x['path'].casefold()==op['destination'].casefold())
+            return {'operation':op['id'],'archive_asset':target,'source_retained':False}
+        result = _file_asset(catalogue, ident, expected)
+        _cleanup_inbox(catalogue, ident)
+        with catalogue.connect() as db:
+            db.execute("UPDATE exceptions SET resolved=1 WHERE asset_id=? AND reason LIKE 'Filing requires attention:%'", (ident,))
+        result['source_retained'] = False
+        return result
 
 
 def _file_asset(catalogue, ident, expected=None):
@@ -174,8 +200,10 @@ def _file_asset(catalogue, ident, expected=None):
     if catalogue.get(indexed)['sha256'] != item['sha256']:
         raise OSError('Destination index verification failed.')
     catalogue.link_filed(ident, indexed)
+    linked = catalogue.get(ident)['filing_links']
+    if not any(x['id']==indexed and x['relation']=='filed_as' for x in linked):
+        raise OSError('Filing catalogue link could not be verified.')
     checkpoint('indexed')
-    # Source is retained. Cleanup is a separate human-controlled action.
     return {'operation': operation, 'archive_asset': indexed, 'source_retained': True}
 
 
@@ -198,6 +226,9 @@ def _cleanup_inbox(catalogue, ident):
                              (op['destination'].casefold(),)).fetchone()
     if not indexed or indexed[0] != op['sha256'] or item['sha256'] != op['sha256']:
         raise ValueError('Destination index does not match the source.')
+    if not any(x['root']=='archive' and x['relation']=='filed_as' and x['path'].casefold()==op['destination'].casefold()
+               for x in item['filing_links']):
+        raise ValueError('The corresponding archive catalogue link is missing.')
     dest = catalogue.path('archive', op['destination'])
     if digest(dest) != op['sha256']: raise ValueError('Destination failed verification.')
     source = catalogue.path('inbox', item['path'])
@@ -211,7 +242,10 @@ def _cleanup_inbox(catalogue, ident):
         partial = retention / (op['id'] + '.partial')
         if partial.exists() and digest(partial) != op['sha256']: partial.unlink()
         if not partial.exists():
-            with source.open('rb') as src, partial.open('xb') as dst: shutil.copyfileobj(src, dst, 1024 * 1024)
+            with source.open('rb') as src, partial.open('xb') as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
         if digest(partial) != op['sha256']: raise ValueError('Recovery staging failed verification.')
         os.rename(partial, saved)
     if digest(saved) != op['sha256']: raise ValueError('Recovery copy failed verification.')
@@ -219,6 +253,7 @@ def _cleanup_inbox(catalogue, ident):
         db.execute("UPDATE operations SET state='retained',updated=? WHERE id=?", (stamp(), op['id']))
     if source.exists():
         remove_verified(source,op['sha256'])
+    if source.exists(): raise OSError('Inbox source removal could not be verified.')
     with catalogue.connect() as db:
         db.execute("UPDATE operations SET state='cleaned',updated=? WHERE id=?", (stamp(), op['id']))
         db.execute("UPDATE assets SET status='source_removed' WHERE id=?", (ident,))

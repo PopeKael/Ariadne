@@ -2,11 +2,37 @@
 import hashlib
 import re
 import uuid
+import secrets
+import threading
+import time
 from pathlib import Path
 
 from .catalogue import dump, stamp, store_details
 from .semantic import assess_title, proposal, quality
 from .filing_policy import machine_name, functional_state_name
+
+_authorizations = {}
+_authorization_lock = threading.Lock()
+
+
+def authorize_prepared(job, plans):
+    token = secrets.token_urlsafe(32)
+    expected = {i:(p['token'],p['relative']) for i,p in plans.items()}
+    with _authorization_lock:
+        now = time.monotonic()
+        for key in list(_authorizations):
+            if _authorizations[key][0] < now: del _authorizations[key]
+        _authorizations[token] = (now+900,job,expected)
+    return token
+
+
+def consume_authorization(job, entries, token):
+    with _authorization_lock:
+        record = _authorizations.get(token) if isinstance(token,str) else None
+        actual = {e['id']:(e.get('token'),e.get('destination')) for e in entries}
+        if not record or record[0]<time.monotonic() or record[1]!=job or record[2]!=actual:
+            raise ValueError('Prepare and explicitly approve the current destinations again.')
+        del _authorizations[token]
 
 
 def candidate(item, result):
@@ -58,6 +84,8 @@ def describe(cat, ident):
             else:
                 hard.append(issue)
     if filed: hard.append('Already filed or linked to an archive copy.')
+    if item['lifecycle'] in ('filing','cleanup_pending','exception'):
+        hard.append('Lifecycle requires attention: '+item['lifecycle']+'.')
     with cat.connect() as db:
         exception = db.execute('SELECT reason FROM exceptions WHERE asset_id=? AND resolved=0',(ident,)).fetchone()
     if exception: hard.append('Unresolved exception: '+exception[0])
@@ -117,17 +145,14 @@ def selection_state(cat, ids):
         for start in range(0,len(ids),500):
             part = ids[start:start+500]
             sql = '''SELECT a.id,a.root,a.status,a.title,a.path,
+                (SELECT state FROM asset_lifecycle w WHERE w.id=a.id) lifecycle,
                 (SELECT target_id FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as' LIMIT 1) linked_asset,
                 EXISTS(SELECT 1 FROM suggestions s WHERE s.asset_id=a.id) has_suggestion
                 FROM assets a WHERE a.id IN (''' + ','.join('?' for _ in part) + ')'
             for row in db.execute(sql,part):
                 item = dict(row); item['filename'] = Path(item.pop('path')).name
-                if item['linked_asset'] or item['status']=='source_removed': workflow = 'filed'
-                elif item['root']=='inbox' and item['status']=='reviewed': workflow = 'filing'
-                elif item['root']=='inbox' and (item['status'] in ('needs_review','analysed') or
-                        (item['has_suggestion'] and item['status'] in ('indexed','unverified'))): workflow = 'review'
-                elif item['status'] in ('indexed','unverified') and not item['has_suggestion']: workflow = 'analysis'
-                else: workflow = 'other'
+                workflow = {'filed':'filed','ready_to_file':'filing','awaiting_approval':'review',
+                            'awaiting_analysis':'analysis'}.get(item['lifecycle'],'other')
                 item['workflow'] = workflow
                 if workflow=='review' and item['has_suggestion']:
                     full = cat.get(item['id'])
@@ -163,7 +188,7 @@ def prepare(cat, job):
             plans[ident] = dict(plan,token=entry['token'],sha256=sha)
         except (ValueError, OSError, KeyError) as exc:
             errors[ident] = str(exc)
-    return {'plans':plans,'errors':errors}
+    return {'plans':plans,'errors':errors,'authorization':authorize_prepared(job,plans) if plans else None}
 
 
 def defer(cat, job, ids, value):
