@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .catalogue import dump, stamp, store_details
 from .semantic import assess_title, proposal, quality
-from .filing_policy import machine_name
+from .filing_policy import machine_name, functional_state_name
 
 
 def candidate(item, result):
@@ -18,7 +18,10 @@ def candidate(item, result):
     provenance = d.get('field_provenance', {})
     title = item['title']
     filename = Path(item.get('original_filename') or item['path']).stem
-    identifier = bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*', title))
+    state_name = functional_state_name(title) or functional_state_name(filename)
+    if state_name and 'title' not in provenance: title = state_name
+    identifier = (d.get('asset_type') in ('overlay','production thumbnail') and not machine_name(title)
+                  and bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*', title)))
     if ('title' not in provenance and not identifier and (title == filename or machine_name(title) or assess_title(title, d.get('asset_type')) != 'meaningful')
             and p.get('title')):
         title = p['title']
@@ -118,13 +121,49 @@ def selection_state(cat, ids):
                 EXISTS(SELECT 1 FROM suggestions s WHERE s.asset_id=a.id) has_suggestion
                 FROM assets a WHERE a.id IN (''' + ','.join('?' for _ in part) + ')'
             for row in db.execute(sql,part):
-                item = dict(row); item['filename'] = Path(item.pop('path')).name; rows.append(item)
+                item = dict(row); item['filename'] = Path(item.pop('path')).name
+                if item['linked_asset'] or item['status']=='source_removed': workflow = 'filed'
+                elif item['root']=='inbox' and item['status']=='reviewed': workflow = 'filing'
+                elif item['root']=='inbox' and (item['status'] in ('needs_review','analysed') or
+                        (item['has_suggestion'] and item['status'] in ('indexed','unverified'))): workflow = 'review'
+                elif item['status'] in ('indexed','unverified') and not item['has_suggestion']: workflow = 'analysis'
+                else: workflow = 'other'
+                item['workflow'] = workflow
+                if workflow=='review' and item['has_suggestion']:
+                    full = cat.get(item['id'])
+                    item['display_title'] = candidate(full,full['suggestion'])['title']
+                else: item['display_title'] = item['title']
+                rows.append(item)
     return rows
 
 
 def results(cat, job):
     row, ids, deferred = members(cat, job)
     return {'id':job,'created':row['created'],'items':[dict(describe(cat,i), deferred=i in deferred) for i in ids]}
+
+
+def prepare(cat, job):
+    """Validate the selected group's destinations in filing order without writing files."""
+    from .filing import plan_asset
+    _, ids, deferred = members(cat,job)
+    plans, errors, reserved, hashes = {}, {}, set(), {}
+    for ident in ids:
+        if ident in deferred: continue
+        entry = describe(cat,ident)
+        if entry['blocking']: continue
+        try:
+            item = dict(cat.get(ident), **entry['fields'])
+            sha = item['sha256']
+            if sha and sha in hashes:
+                plan = dict(hashes[sha],duplicate=True)
+            else:
+                plan = plan_asset(cat,ident,item_override=item,reserved=reserved)
+                reserved.add(plan['relative'])
+                if sha: hashes[sha] = plan
+            plans[ident] = dict(plan,token=entry['token'],sha256=sha)
+        except (ValueError, OSError, KeyError) as exc:
+            errors[ident] = str(exc)
+    return {'plans':plans,'errors':errors}
 
 
 def defer(cat, job, ids, value):

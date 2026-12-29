@@ -21,6 +21,12 @@ HEX = re.compile(r'(?i)(?<![a-z0-9])[0-9a-f]{8,64}(?![a-z0-9])')
 GENERATED = re.compile(r'(?i)^\s*ariadne[-_](?:image|video|render|output)(?:[-_]|$)')
 
 
+def functional_state_name(value):
+    match = re.fullmatch(r'(?i)ariadne[ _-]+([a-z]+(?:[ _-]+[a-z]+)*)[ _-]+cromakey', str(value or '').strip())
+    if not match: return ''
+    return 'Ariadne ' + ' '.join(re.split(r'[ _-]+',match[1])).title() + ' Cromakey'
+
+
 def clean_description(value):
     text = str(value or '')
     text = UUID.sub(' ', text)
@@ -33,6 +39,7 @@ def clean_description(value):
 
 def machine_name(value):
     text = str(value or '').strip()
+    if functional_state_name(text): return False
     return bool(GENERATED.match(text) or UUID.search(text) or STAMP.search(text) or HEX.search(text)
                 or re.match(r'(?i)^(?:IMG|DSC|PXL|DSCF|DCIM)[_ -]*\d', text)
                 or re.match(r'(?i)^ariadne[_-]', text))
@@ -46,7 +53,10 @@ def archive_filename(item, day, extension):
     functional = (kind in ('overlay','production thumbnail') and
                   re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*', title or '')
                   and not machine_name(title))
-    if functional:
+    state_name = functional_state_name(title)
+    if state_name:
+        description = state_name
+    elif functional:
         description = title
     else:
         suggested = (item.get('suggestion') or {}).get('short_name','')
@@ -73,7 +83,8 @@ def validate_filename(name):
     except ValueError as exc: raise ValueError('Invalid archive filename date.') from exc
     body = match[2]
     if (STAMP.search(body) or UUID.search(body) or HEX.search(body) or GENERATED.match(body)
-            or re.match(r'^(?:ariadne-|(?:img|dsc|pxl|dscf|dcim)-?\d|untitled(?:-|$))',body)
+            or (re.match(r'^ariadne-',body) and not functional_state_name(body))
+            or re.match(r'^(?:(?:img|dsc|pxl|dscf|dcim)-?\d|untitled(?:-|$))',body)
             or body in ('image','photo','untitled','file')):
         raise ValueError('Archive filename contains a machine identifier or lacks a description.')
     return name

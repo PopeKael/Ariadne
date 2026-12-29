@@ -126,13 +126,6 @@ def _dispatch(method, url, body=None, importer=None):
         result = cat.taxonomy()
     elif method == 'POST' and path == '/irl/api/v1/taxonomy':
         result = cat.taxonomy(body.get('subject'), body.get('enabled'))
-    elif method == 'POST' and path == '/irl/api/v1/approve':
-        from .batches import describe
-        ids = body.get('ids')
-        if not isinstance(ids,list) or not 1 <= len(ids) <= 100: raise ValueError('Select 1–100 images.')
-        if any((r['blocking'] or r['concerns']) for r in (describe(cat,i) for i in ids)):
-            raise ValueError('Review classification concerns in Batch results or individual review first.')
-        result = cat.approve_suggestions(body.get('ids'))
     elif method == 'GET' and path == '/irl/api/v1/batches':
         from .batches import list_batches
         result = list_batches(cat)
@@ -145,6 +138,9 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})', path)):
         from .batches import results
         result = results(cat,m[1])
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/prepare', path)):
+        from .batches import prepare
+        result = prepare(cat,m[1])
     elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/batches/({ID})/plan/({ID})', path)):
         from .batches import members, describe
         _, ids, deferred = members(cat,m[1])

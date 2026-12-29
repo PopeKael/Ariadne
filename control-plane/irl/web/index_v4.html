@@ -69,13 +69,13 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 </div></details></div>
 <nav id="nav" aria-label="Library views"></nav><div id="notice" role="status" aria-live="polite"></div>
 <section id="batch-results" class="panel" hidden><h2>Completed analysis batches</h2>
-<label>Analysis group<select id="batch-select"></select></label>
+<label id="batch-group-label">Analysis group<select id="batch-select"></select></label>
 <p id="batch-status" role="status" aria-live="polite"></p>
-<div id="batch-actions" hidden><div class="actions">
+<div id="batch-result-actions" hidden><div class="actions">
 <button id="batch-file" class="primary" type="button" disabled>Approve and file selected</button>
 <button id="batch-review" type="button">Review individually</button>
 <button id="batch-defer" type="button">Defer selected images</button></div>
-<p id="batch-approval-note"></p></div><div id="batch-cards"></div>
+<p id="batch-approval-note"></p></div><details id="batch-details" open><summary>Selected metadata and destinations</summary><div id="batch-cards"></div></details>
 <a id="batch-continue" class="button primary" href="?view=inbox" hidden>Continue to Inbox</a></section>
 <section id="browser"><p id="inbox-total" role="status" hidden></p>
  <div class="toolbar"><input id="search" placeholder="Search titles, descriptions and tags" aria-label="Search library">
@@ -87,10 +87,10 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
  <select id="type-filter" aria-label="Asset type"><option value="">All asset types</option></select>
  <select id="origin-filter" aria-label="Origin"><option value="">All origins</option></select>
  </div></details></div>
- <div class="actions selection-bar"><button id="select-all" disabled>Select all on page</button><button id="clear" disabled>Clear selection</button><span id="selected" role="status">0 selected</span><button id="classify" class="primary" disabled>Analyse selected</button><button id="review-selected" class="primary" disabled>Review selected</button><button id="plan-selected" class="primary" disabled>Preview filing</button></div>
+ <div class="actions selection-bar"><button id="select-all" disabled>Select all on page</button><button id="clear" disabled>Clear selection</button><span id="selected" role="status">0 selected</span><button id="classify" class="primary" disabled>Analyse selected</button><button id="review-selected" disabled>Review selected</button></div>
  <div id="analysis-monitor" class="panel" hidden><div id="analysis-status" role="status" aria-live="polite"></div><progress id="analysis-progress" hidden></progress><div id="analysis-controls" class="actions"></div><div id="analysis-results"></div></div>
  <details id="batch-actions"><summary>More actions</summary><div class="actions"><button id="scan">Scan this source</button><button id="cleanup" hidden>Clean up filed inbox copies</button>
- <button id="approve-selected">Approve selected suggestions</button><button id="import-selected">Add selected to VRL</button></div>
+ <button id="import-selected">Add selected to VRL</button></div>
  <details id="rules" hidden><summary>Autonomous classification rules</summary><label>Minimum confidence (0.9–1)<input id="threshold" type="number" min="0.9" max="1" step="0.01" value="0.95"></label><label>Accepted category<select id="allowed-category"></select></label><button id="auto">Run selected with these rules</button></details>
  </details><section id="plan-results" class="panel" aria-label="Filing preview" hidden></section>
  <section id="filing-monitor" class="panel" role="status" aria-live="polite" hidden></section>
