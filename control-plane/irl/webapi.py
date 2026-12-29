@@ -251,12 +251,21 @@ def _dispatch(method, url, body=None, importer=None):
         result = {'id': jobs.submit(body.get('kind'), body.get('root', ''), body.get('ids'), body.get('mode', 'assisted'), body.get('rules'), body.get('batch_size'))}
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/jobs/({ID})/(pause|resume|cancel|retry)', path)):
         jobs.action(m[1], m[2]); result = {'ok': True}
+    elif method == 'GET' and path == '/irl/api/v1/transfers':
+        with cat.connect() as db:
+            result = [dict(json.loads(r['detail']), created=r['created'], asset=r['asset_id'])
+                      for r in db.execute("SELECT asset_id,detail,created FROM events WHERE action='vrl_transferred' ORDER BY seq DESC LIMIT 50")]
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/import', path)):
         if importer is None: raise ValueError('VRL integration is unavailable.')
         p = cat.content(m[1]); item = cat.get(m[1])
         if p.stat().st_size > 24 * 1024 * 1024: raise ValueError('VRL accepts images up to 24 MiB.')
-        cat.inspect_provenance(m[1]); item = cat.get(m[1])
-        result = importer(item, p.read_bytes(), body)
+        from operation_state import operation
+        with operation('irl', 'IRL to VRL transfer', 'Verifying and copying image'):
+            cat.inspect_provenance(m[1]); item = cat.get(m[1])
+            result = importer(item, p.read_bytes(), body)
+            with cat.connect() as db:
+                cat.event(db, 'vrl_transferred', m[1], {'vrl_id':result['id'], 'duplicate':bool(result.get('duplicate')),
+                          'title':item['title']})
     else:
         return 404, 'application/json', {'error': 'Route not found.'}
     return 200, 'application/json; charset=utf-8', result

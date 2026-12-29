@@ -102,3 +102,5 @@ button.primary:hover,button.primary:focus-visible{background:#8ce0dc;color:#0820
  .activity-drawer>summary{padding:5px 7px;font-size:12px}
  .toolbar input{flex-basis:100%}
 }
+
+.card small{display:block;overflow-wrap:anywhere}

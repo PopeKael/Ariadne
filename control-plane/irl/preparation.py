@@ -3,6 +3,7 @@ import logging
 import threading
 import time
 import uuid
+from operation_state import registry
 
 from . import batches
 
@@ -32,10 +33,14 @@ def start(cat, batch):
         ident = str(uuid.uuid4())
         _runs[ident] = dict(batch=batch, state='running', phase='metadata', done=0,
                             total=len(ids), updated=now)
+    activity = 'irl:preview:' + ident
+    registry.publish(activity, 'irl', 'Filing preparation', 'working', 'Reading saved metadata', 0, len(ids))
 
     def progress(phase, done, total):
         with _lock:
             _runs[ident].update(phase=phase, done=done, total=total, updated=time.monotonic())
+        registry.publish(activity, 'irl', 'Filing preparation', 'working',
+                         'Reading saved metadata' if phase=='metadata' else 'Validating destinations', done, total)
 
     def work():
         try:
@@ -48,8 +53,10 @@ def start(cat, batch):
             prepared = batches.prepare(cat, batch, entries={i['id']: i for i in items}, progress=progress)
             with _lock:
                 _runs[ident].update(state='completed', data=data, prepared=prepared, updated=time.monotonic())
+            registry.publish(activity, 'irl', 'Filing preparation', 'success', 'Preparation complete', len(current_ids), len(current_ids))
         except Exception:
             logging.exception('IRL filing preview failed')
+            registry.publish(activity, 'irl', 'Filing preparation', 'error', 'Preparation failed')
             with _lock:
                 _runs[ident].update(state='failed', error='Filing preview failed. Retry or check Ariadne logs.',
                                     updated=time.monotonic())

@@ -12,6 +12,23 @@ let analysisActive=false,filingActive=false,approvedFiling=null;
 let latestOperations=[], gallerySignature='';
 let selectionSignature='', previewSerial=0;
 let infoReady=false;
+let sourceOriginSuggestion=null;
+function galleryPager(busy=false){
+ // Both sets of controls share the same offset and selection.
+ for(const id of ['prev','prev-top'])$(id).disabled=busy||offset===0;
+ for(const id of ['next','next-top'])$(id).disabled=busy||offset+pageSize>=total;
+ $('count-top').textContent=$('count').textContent;
+}
+function imagePresentation(item){
+ const approved=['reviewed','source_removed'].includes(item.status)||['ready_to_file','filed'].includes(item.lifecycle);
+ const review=['needs_review','analysed'].includes(item.status)||item.lifecycle==='awaiting_approval';
+ const labels={indexed:'Indexed',unverified:'Unverified',analysed:'Analysed',needs_review:'Awaiting approval',
+  reviewed:'Approved',reviewedFile:'Approved',source_removed:'Source removed',filing:'Filing',
+  awaiting_cleanup:'Awaiting cleanup',exception:'Needs attention'};
+ return {action:approved?'View image':review?'Review image':'Inspect image',
+  physical:item.root==='archive'?'In archive':item.status==='source_removed'?'Source removed':'In Inbox',
+  semantic:labels[item.status]||String(item.status||'Unknown').replace(/([a-z])([A-Z])/g,'$1 $2').replaceAll('_',' ')};
+}
 function markGalleryReady(){
  if(pageReady&&infoReady)window.irlMark?.('controls-usable');
  requestAnimationFrame(()=>requestAnimationFrame(()=>{
@@ -136,7 +153,7 @@ async function browse(preserve=false){
  const signal=controller.signal;
  const scroll=window.scrollY;
  $('browse-state').textContent=preserve?'Updating images…':'Loading images…';if(!preserve)$('gallery').replaceChildren();
- $('prev').disabled=$('next').disabled=true;performance.mark('irl-browse-start');
+ galleryPager(true);performance.mark('irl-browse-start');
  window.irlMark?.('catalogue-request-start');
  let data;
  try{
@@ -161,14 +178,14 @@ async function browse(preserve=false){
    $('gallery').setAttribute('aria-busy','false');pageReady=true;
    $('browse-state').textContent='Could not refresh images. Showing the previous page. '+e.message+' ';
    const retry=el('button','Retry refresh');retry.onclick=safe(()=>browse(true));$('browse-state').append(retry);
-   $('prev').disabled=offset===0;$('next').disabled=offset+pageSize>=total;
+   galleryPager();
    $('select-all').disabled=!selectionInfo.size;updateBatchActions();return;
   }
   saveSelection();
   $('gallery').replaceChildren();$('gallery').setAttribute('aria-busy','false');
   $('browse-state').textContent='Could not load images. '+e.message+' ';
   const retry=el('button','Retry loading');retry.onclick=safe(()=>browse());$('browse-state').append(retry);
-  $('count').textContent='';return;}
+  $('count').textContent='';galleryPager(true);return;}
  if(serial!==browseRequest)return;
  const signature=JSON.stringify(data);
  gallerySignature=signature;
@@ -188,7 +205,9 @@ async function browse(preserve=false){
   const thumb=el('button',undefined,'rv-thumb');thumb.type='button';thumb.setAttribute('aria-label','View original: '+item.title);thumb.append(img);
   thumb.onclick=()=>ReferenceViewer.open({source:api+'assets/'+displayId+'/original',metadata:{title:item.title},errorHint:'Check the KStore connection.',
    actions:[{label:'Add to VRL',run:safe(()=>importImages([displayId]))}]});
-  card.append(thumb,el('h3',item.title),el('small',`${item.format} · ${item.width?item.width+' × '+item.height:'Dimensions pending'} · ${item.status}`));
+  const presentation=imagePresentation(item);
+  card.append(thumb,el('h3',item.title),el('small',`${item.format} · ${item.width?item.width+' × '+item.height:'Dimensions pending'}`),
+   el('small',presentation.physical+' · '+presentation.semantic));
   if(item.filename&&item.filename.replace(/\.[^.]+$/,'')!==item.title)card.append(el('small','File · '+item.filename));
   const actions=el('div',undefined,'actions');
   if(view==='discover'){
@@ -198,7 +217,7 @@ async function browse(preserve=false){
    selectionInfo.set(item.id,item);
    check.onchange=()=>{check.checked?selected.add(item.id):selected.delete(item.id);saveSelection();updateBatchActions();};
    const target=base+'?view=review&asset='+displayId+'&from=browse';
-   const label=item.status==='source_removed'?'View filed record':item.status==='reviewed'?'View approved image':item.status==='needs_review'||item.status==='analysed'?'Review':'Inspect image';
+   const label=presentation.action;
    const review=link(label,item.status==='source_removed'?base+'?view=review&asset='+item.id+'&from=browse':target);
    review.addEventListener('click',rememberBrowse);actions.append(check,review);
   }
@@ -207,7 +226,7 @@ async function browse(preserve=false){
  performance.mark('irl-gallery-rendered');performance.measure('irl-gallery-render','irl-browse-start','irl-gallery-rendered');
  reportTiming('irl-gallery-render');
  $('count').textContent=total?`${offset+1}–${Math.min(offset+pageSize,total)} of ${total}`:'0 results';
- $('prev').disabled=offset===0;$('next').disabled=offset+pageSize>=total;saveSelection();updateBatchActions();
+ galleryPager();saveSelection();updateBatchActions();
  const eligible=new Set(data.items.filter(x=>x.status!=='source_removed').map(x=>x.id));
  if(selected.size||view==='inbox'){
   try{const fresh=await request('selection-state',{ids:[...new Set([...selected,...(view==='inbox'?data.items.map(x=>x.id):[])])]});if(serial!==browseRequest)return;
@@ -361,11 +380,21 @@ async function importImages(ids){
  if(!ids.length||ids.length>100)throw Error('Select between 1 and 100 images.');
  if(!confirm('Copy '+ids.length+' original image(s) to VRL for review?'))return;
  let ok=0,duplicates=0,errors=[];
- for(const id of ids){try{const a=await request('assets/'+id);
+ $('transfer-receipts').hidden=false;
+ for(const id of ids){$('transfer-list').textContent='Transferring to VRL · '+(ok+duplicates+errors.length)+' / '+ids.length;
+  try{const a=await request('assets/'+id);
   const r=await request('assets/'+id+'/import',{title:a.title,origin:'other'});
   r.duplicate?duplicates++:ok++;
  }catch(e){errors.push(id+': '+e.message);}}
  notice('VRL · '+ok+' imported, '+duplicates+' already present, '+errors.length+' failed. '+errors.join(' · '));
+ await loadTransferReceipts();
+}
+async function loadTransferReceipts(){
+ const rows=await request('transfers');
+ $('transfer-receipts').hidden=!rows.length;
+ const box=$('transfer-list');box.replaceChildren();
+ for(const r of rows){const row=el('p',r.title+' · '+(r.duplicate?'Already in VRL; existing metadata retained':'Transferred')+' · '+r.created+' ');
+  row.append(link('Open in VRL','/vrl/?asset='+encodeURIComponent(r.vrl_id)));box.append(row);}
 }
 $('import-selected').onclick=safe(()=>importImages([...selected]));
 async function appendNextFilingTask(target,continueAction=false){
@@ -484,6 +513,7 @@ $('search').oninput=()=>{
 $('category').onchange=$('sort').onchange=$('type-filter').onchange=$('origin-filter').onchange=()=>{offset=0;safe(browse)();};
 $('status').onchange=safe(()=>goStatus($('status').value));
 $('prev').onclick=safe(()=>{offset=Math.max(0,offset-pageSize);return browse();});$('next').onclick=safe(()=>{offset+=pageSize;return browse();});
+$('prev-top').onclick=()=>$('prev').onclick();$('next-top').onclick=()=>$('next').onclick();
 $('scan').onclick=safe(()=>submitJob({kind:'inventory',root:view==='inbox'?'inbox':'archive'}));
 $('classify').onclick=safe(async()=>{
  const ids=selectionGroups([...selected].map(id=>selectionInfo.get(id)).filter(Boolean)).analysis;
@@ -560,6 +590,7 @@ async function loadReview(id){
  $('next-filing-task').replaceChildren();
  if(filed||completed)appendNextFilingTask($('next-filing-task'),true);
  renderSource(a.metadata||{});
+ if(completed)$('use-origin-suggestion').hidden=true;
  const provenance=$('catalogue-provenance');provenance.replaceChildren(
   el('p','Original filename · '+(a.original_filename||'Unknown')),
   el('p','Origin · '+(a.details?.origin||'unknown')+' / '+(a.details?.origin_basis||'unknown')));
@@ -636,10 +667,14 @@ $('generate-enrichment').onclick=async()=>{
 function renderSource(metadata){
  const target=$('source-metadata');target.replaceChildren();
  const inspection=metadata.source_inspection;
+ sourceOriginSuggestion=inspection?.origin_suggestion?.basis==='inferred'?inspection.origin_suggestion:null;
+ $('use-origin-suggestion').hidden=!sourceOriginSuggestion;
  $('inspection-status').textContent=inspection?.state==='unavailable'?'Inspection unavailable · '+inspection.error:
   inspection?.state==='extracted'?'Inspection complete · verified technical metadata saved.':'Not yet inspected.';
  if(!inspection){target.append(el('p','Inspect the source to extract embedded metadata and companions.'));return;}
  if(inspection.technical)target.append(el('p','Verified · '+inspection.technical.width+' × '+inspection.technical.height+' · '+inspection.technical.format));
+ if(inspection.origin_suggestion){const h=inspection.origin_suggestion;
+  target.append(el('p','Origin suggestion · '+h.origin+' · '+h.basis+' · '+h.evidence+' (approved metadata unchanged)'));}
  const source=metadata.source_provenance||{};
  let found=false;
  for(const [group,values] of Object.entries(source)){
@@ -649,6 +684,15 @@ function renderSource(metadata){
  }
  if(!found)target.append(el('p','No supported embedded or companion metadata found.'));
 }
+$('use-origin-suggestion').onclick=()=>{
+ if(!sourceOriginSuggestion)return;
+ // Applying evidence opens an editable draft. Saving still requires operator approval.
+ if($('review-fields').hidden)$('edit-reviewed').onclick();
+ $('review-origin').value=sourceOriginSuggestion.origin;
+ $('origin-basis').value='inferred';
+ $('origin-notes').value=sourceOriginSuggestion.evidence;
+ notice('Origin suggestion added to the review draft. Save to apply it.');
+};
 let approvedPlanSerial=0;
 async function prepareApprovedDestination(id){
  const serial=++approvedPlanSerial;
@@ -1059,6 +1103,7 @@ safe(async()=>{
  let firstPage;
  if(browsing){
   restoreBrowse();
+  if(['inbox','browse'].includes(view))loadTransferReceipts().catch(()=>{});
   if(view==='discover')for(const id of ['scan','classify','select-all','clear','rules','selected'])$(id).hidden=true;
   firstPage=browse(); // Catalogue results do not depend on host status or taxonomy.
  }

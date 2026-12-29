@@ -9,6 +9,26 @@ from PIL import IptcImagePlugin
 LIMIT = 256 * 1024
 
 
+def origin_hint(facts):
+    """Metadata can suggest origin, but only an operator can confirm it."""
+    generation = facts.get('generation') or {}
+    if any(generation.get(k) for k in ('parameters', 'prompt', 'workflow', 'negative_prompt')):
+        return {'origin':'ai-generated', 'basis':'inferred', 'evidence':'Embedded generation parameters or workflow'}
+    exif = facts.get('exif') or {}
+    if exif.get('make') and exif.get('model'):
+        return {'origin':'photograph', 'basis':'inferred', 'evidence':'EXIF camera make and model'}
+    return {'origin':'unknown', 'basis':'unknown', 'evidence':'No conclusive embedded origin evidence'}
+
+
+def with_origin_evidence(result, facts):
+    hint = origin_hint(facts)
+    result = dict(result)
+    # Visual guesses never become confirmed provenance automatically.
+    if hint['basis'] == 'inferred':
+        result.update(origin=hint['origin'], origin_evidence=hint['evidence'])
+    return result
+
+
 def exif_fields(image):
     """Extract a bounded set of useful EXIF values for display."""
     try:

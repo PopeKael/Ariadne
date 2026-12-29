@@ -543,11 +543,14 @@ class Catalogue:
         if item['sha256'] and technical['sha256'] != item['sha256']:
             raise ValueError('Source changed during inspection.')
         facts['companions'] = companions(source)
+        from .source_metadata import origin_hint
+        # Extraction updates technical evidence only, never reviewed catalogue fields.
+        hint = origin_hint(facts)
         with self.connect() as db:
             current = db.execute('SELECT metadata FROM assets WHERE id=?', (ident,)).fetchone()
             metadata = json.loads(current[0])
             metadata['source_provenance'] = facts
-            metadata['source_inspection'] = {'state':'extracted', 'technical':technical}
+            metadata['source_inspection'] = {'state':'extracted', 'technical':technical, 'origin_suggestion':hint}
             if (dump(metadata) == current[0] and item['width'] == technical['width']
                     and item['height'] == technical['height'] and item['format'] == technical['format']):
                 return {'state':'extracted','technical':technical,'source':facts}

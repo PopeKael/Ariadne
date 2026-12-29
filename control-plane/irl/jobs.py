@@ -387,9 +387,13 @@ class Jobs:
                     with reporting(lambda state, stage, message: self.publish(ident, kind, '', state, stage, done, total, message)):
                         self.publish(ident, kind, '', 'working', 'Verifying image contents', done, total)
                         path = self.catalogue.content(item)
+                        self.publish(ident, kind, '', 'working', 'Extracting source metadata', done, total)
+                        evidence = self.catalogue.inspect_provenance(item)['source']
                         result, model = self.classifier(path, context={
                             'title':existing['title'], 'category':existing['category'],
                             'asset_type':existing.get('details',{}).get('asset_type','image')})
+                        from .source_metadata import with_origin_evidence
+                        result = with_origin_evidence(result, evidence)
                     if not self.active(ident):
                         with self.catalogue.connect() as db:
                             db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND item=?", (ident,item))
@@ -414,7 +418,10 @@ class Jobs:
                             done += 1
                             continue
                         self.publish(ident, kind, '', 'working', 'AI analysis and classification', done, total)
+                        evidence = self.catalogue.inspect_provenance(item)['source']
                         result, model = self.classifier(path)
+                        from .source_metadata import with_origin_evidence
+                        result = with_origin_evidence(result, evidence)
                     if not self.active(ident):
                         with self.catalogue.connect() as db:
                             db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND item=?", (ident, item))
