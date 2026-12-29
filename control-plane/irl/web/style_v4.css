@@ -70,7 +70,11 @@
 #batch-actions,#rules{display:inline-block;margin:0 12px 4px 0;font-size:13px}
 #batch-actions[open],#rules[open]{display:block}
 #batch-actions .actions{margin:5px 0}
-#results-heading{padding:3px 0}
+#results-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;padding:3px 0}
+.gallery-count,.gallery-page-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.gallery-count #count-top{color:#a8bdc8;font-size:13px}
+.gallery-count #count-top:empty{display:none}
+.gallery-page-actions{margin-left:auto}
 #browse-state:empty{display:none}
 #browse-state{margin:2px 0 6px}
 #analysis-monitor{padding:9px 12px;margin:6px 0}
