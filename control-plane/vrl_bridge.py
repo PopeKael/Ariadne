@@ -90,13 +90,15 @@ def unavailable_page():
 <a style="color:#7ddbc5" href="./">Retry library</a></body></html>"""
 
 
-def request(path, method="GET", data=None, content_type=None):
+def request(path, method="GET", data=None, content_type=None, request_id=None):
     u = urlsplit(BASE)
     if u.scheme != "http" or u.hostname not in ("127.0.0.1", "localhost") or u.path or u.query or u.fragment:
         raise ValueError("VRL URL must be a loopback HTTP origin.")
     ensure_running()
-    req = urllib.request.Request(BASE + path, data=data, method=method,
-                                 headers={"Content-Type": content_type} if content_type else {})
+    headers = {"Content-Type": content_type} if content_type else {}
+    if request_id:
+        headers["X-VRL-Request-ID"] = request_id
+    req = urllib.request.Request(BASE + path, data=data, method=method, headers=headers)
     try:
         response = urllib.request.urlopen(req, timeout=30)
     except urllib.error.HTTPError as exc:

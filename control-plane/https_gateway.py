@@ -3,6 +3,11 @@
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+import re
+import uuid
 from pathlib import Path
 import threading
 from urllib.parse import urlsplit
@@ -12,6 +17,42 @@ from tls_transport import server_context
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"}
 EMBED_CONTEXT_TOKENS = 2_048
 EMBED_NUM_GPU = 0
+
+_vrl_log_lock = threading.Lock()
+_vrl_log = None
+
+def vrl_request_id(value=None):
+    return value if value and re.fullmatch(r"[0-9a-f]{32}", value) else uuid.uuid4().hex
+
+def vrl_trace(hop, method, path, status, content_type, request_id):
+    # Log only routing diagnostics. Never record titles, bodies, query strings or credentials.
+    global _vrl_log
+    route = urlsplit(path).path
+    if not route.startswith("/vrl/api/v1/"):
+        return
+    if method == "GET" and status < 400:
+        return
+    resource = route.removeprefix("/vrl/api/v1/").split("/")[0]
+    if resource not in {"assets", "references", "characters", "character-templates", "inspect", "info", "operations"}:
+        resource = "unknown"
+    try:
+        with _vrl_log_lock:
+            if _vrl_log is None:
+                directory = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Ariadne"
+                directory.mkdir(parents=True, exist_ok=True)
+                logger = logging.getLogger("ariadne.vrl.http")
+                logger.setLevel(logging.INFO)
+                logger.propagate = False
+                handler = RotatingFileHandler(directory / "vrl-http.log", maxBytes=1_048_576, backupCount=3, encoding="utf-8")
+                handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+                logger.addHandler(handler)
+                _vrl_log = logger
+        _vrl_log.info("%s", json.dumps({"hop": hop, "method": method, "resource": resource,
+            "status": status, "content_type": (content_type or "").split(";")[0],
+            "request_id": vrl_request_id(request_id)}, separators=(",", ":")))
+    except OSError:
+        # Diagnostics must never prevent the request from completing.
+        pass
 
 
 def create_gateway(settings):
@@ -37,6 +78,14 @@ def create_gateway(settings):
             self.wfile.write(body)
             self.close_connection = True
 
+        def send_error(self, code, message=None, explain=None):
+            # BaseHTTPRequestHandler otherwise emits HTML for unsupported API methods.
+            if getattr(self, "path", "").startswith("/vrl/api/v1/"):
+                request_id = vrl_request_id(self.headers.get("X-VRL-Request-ID"))
+                vrl_trace("https-gateway", self.command, self.path, code, "application/json", request_id)
+                self.error(code, "The VRL API could not accept this request. Check the request method and retry.")
+            else:
+                super().send_error(code, message, explain)
         def forward(self):
             if self.server.admissions_closed.is_set():
                 self.error(503, "Ariadne is shutting down; the HTTPS gateway is not accepting new work.")
@@ -87,7 +136,7 @@ def create_gateway(settings):
             origin = origins["ollama_url" if internal else "core_url"]
             forwarded_host = str(self.headers.get("Host") or "").split(",")[0].strip()
             headers = {key: value for key, value in self.headers.items()
-                       if key.casefold() not in HOP_HEADERS | {"host", "content-length", "x-forwarded-host", "x-forwarded-proto"}}
+                       if key.casefold() not in HOP_HEADERS | {"host", "content-length", "x-forwarded-host", "x-forwarded-proto", "x-vrl-request-id"}}
             if body is not None:
                 # The embedding request may have been normalized above. Never
                 # forward the caller's length for a rewritten body: Ollama
@@ -99,11 +148,18 @@ def create_gateway(settings):
                 # CSPEE preview scopes match location.origin.
                 headers["X-Forwarded-Host"] = forwarded_host
             headers["X-Forwarded-Proto"] = "https"
+            request_id = None
+            if not internal and self.path.startswith("/vrl/api/v1/"):
+                request_id = vrl_request_id(self.headers.get("X-VRL-Request-ID"))
+                headers["X-VRL-Request-ID"] = request_id
             upstream = http.client.HTTPConnection(origin.hostname, origin.port, timeout=300)
             started = False
             try:
                 upstream.request(self.command, route, body=body, headers=headers)
                 response = upstream.getresponse()
+                if request_id:
+                    vrl_trace("https-gateway", self.command, self.path, response.status,
+                              response.getheader("Content-Type"), request_id)
                 rewritten = None
                 if internal and self.command == "GET" and response.status == 200:
                     catalogue = json.loads(response.read())
@@ -125,6 +181,8 @@ def create_gateway(settings):
                         self.wfile.write(chunk)
                         self.wfile.flush()
             except (OSError, ValueError, http.client.HTTPException):
+                if request_id and not started:
+                    vrl_trace("https-gateway", self.command, self.path, 502, "application/json", request_id)
                 if not started:
                     self.error(502, "The local backend could not complete this request.")
             finally:
@@ -135,6 +193,8 @@ def create_gateway(settings):
         do_POST = forward
         do_DELETE = forward
         do_PUT = forward
+        # VRL metadata and reference updates use PATCH through this TLS edge.
+        do_PATCH = forward
         do_HEAD = forward
 
         def log_message(self, *args):

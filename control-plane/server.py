@@ -155,7 +155,7 @@ def emit_review_state(job_id, state, status=None):
     """Scope review presentation so leaving it cannot clear another activity."""
     return emit("vault_review_state", run_id=job_id, state=state, status=status)
 
-from https_gateway import EMBED_CONTEXT_TOKENS, load_gateway, start_gateway
+from https_gateway import EMBED_CONTEXT_TOKENS, load_gateway, start_gateway, vrl_request_id, vrl_trace
 from evidence_router import decide as decide_evidence, external_search_needed
 from conversation_orchestration import (validate_focus, personality_mode, normalize_intensity,
     generation_messages, size, history_candidates, planner_state, assembled_history, context_recipe, turn_context, semantic_receipt)
@@ -11908,7 +11908,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
                 if content_type != "application/json" or not 0 < length <= 36 * 1024 * 1024:
                     raise ValueError("Invalid VRL request body.")
                 data = self.rfile.read(length)
-            status, mime, payload = vrl_bridge.request(target, self.command, data, content_type)
+            request_id = vrl_request_id(self.headers.get("X-VRL-Request-ID"))
+            status, mime, payload = vrl_bridge.request(target, self.command, data, content_type, request_id)
+            vrl_trace("ariadne-core", self.command, urlparse(self.path).path, status, mime, request_id)
             self.send_bytes(payload, mime, status)
         except ValueError as exc:
             self.send_json({"error": str(exc)}, 400)
