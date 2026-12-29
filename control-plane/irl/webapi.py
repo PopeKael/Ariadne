@@ -126,6 +126,21 @@ def _dispatch(method, url, body=None, importer=None):
         result = cat.taxonomy()
     elif method == 'POST' and path == '/irl/api/v1/taxonomy':
         result = cat.taxonomy(body.get('subject'), body.get('enabled'))
+    elif method == 'GET' and path == '/irl/api/v1/pending-batch':
+        from .pending import discover
+        result = discover(cat)
+    elif method == 'POST' and path == '/irl/api/v1/pending-batch/prepare':
+        from .pending import start
+        result = start(cat)
+    elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/pending-batch/({ID})/({ID})/status', path)):
+        from .pending import status
+        result = status(m[1],m[2])
+    elif method == 'GET' and (m := re.fullmatch(rf'/irl/api/v1/pending-batch/({ID})/({ID})/items', path)):
+        from .pending import page
+        result = page(m[1],m[2],get('offset','0'))
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/pending-batch/({ID})/approve-and-file', path)):
+        from .pending import submit
+        result = submit(cat,jobs,m[1],body.get('authorization'),body.get('confirmed'))
     elif method == 'GET' and path == '/irl/api/v1/batches':
         from .batches import list_batches
         result = list_batches(cat)

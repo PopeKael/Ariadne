@@ -272,6 +272,7 @@ function updateBatchActions(){
  else if(view==='inbox'&&!selected.size)queueInboxPreparation([]);
  else if(view==='inbox'&&selected.size)$('batch-file').disabled=true;
  if(busy)$('batch-file').disabled=true;
+ if(view==='inbox')updatePendingButton();
 }
 function goStatus(status,clearFilters=false){
  if(clearFilters)for(const id of ['search','category','type-filter','origin-filter'])$(id).value='';
@@ -817,6 +818,88 @@ async function pollOperations(){
 $('refresh').onclick=safe(jobs);$('scan-archive').onclick=safe(()=>submitJob({kind:'inventory',root:'archive'}));$('scan-inbox').onclick=safe(()=>submitJob({kind:'inventory',root:'inbox'}));
 $('verify-archive').onclick=safe(()=>submitJob({kind:'scan',root:'archive'}));
 $('import-go').onclick=safe(async()=>{if(!current)throw Error('Select an image first.');const r=await request('assets/'+current+'/import',{title:$('import-title').value,origin:$('import-origin').value});notice((r.duplicate?'Already registered in VRL · ':'Imported to VRL for review · ')+(r.id||''));});
+let pendingState=null,pendingRefreshing=false,pendingFingerprint='',pendingPreparedAt=0,pendingOffset=0;
+function updatePendingButton(){
+ const b=$('pending-file'), n=pendingState?.count||0;
+ b.textContent='Approve and file pending batch'+(n?' ('+n+')':'');
+ b.disabled=!pendingState?.authorization||!info.filing||!info.cleanup||analysisActive||submittingAnalysis||filingActive;
+}
+async function pendingItems(){
+ if(!pendingState?.run||!$('pending-details').open)return;
+ const state=pendingState, d=await request('pending-batch/'+state.batch+'/'+state.run+'/items?offset='+pendingOffset);
+ if(state!==pendingState)return;
+ const box=$('pending-items');box.replaceChildren();
+ for(const item of d.items){
+  const row=el('article',undefined,'pending-item');
+  row.append(el('strong',item.fields?.title||item.id),el('p',item.fields?.description||'No description'),
+   el('p','Classification · '+(item.fields?.category||'Unclassified')+' · Tags · '+(item.fields?.tags||[]).join(', ')),
+   el('p','Type · '+(item.fields?.details?.asset_type||'image')+' · Origin · '+(item.fields?.details?.origin||'unknown')),
+   el('p','Destination · '+(item.destination||'Unavailable')));
+  for(const key of ['secondary_categories','collections','entities']){
+   const values=item.fields?.details?.[key]||[];if(values.length)row.append(el('p',key.replaceAll('_',' ')+' · '+values.join(', ')));
+  }
+  const issues=[...item.blocking,...item.concerns,item.error].filter(Boolean);
+  if(issues.length)row.append(el('p',issues.join(' · '),'batch-warning'));
+  box.append(row);
+ }
+ $('pending-page').textContent=(d.offset+1)+'–'+Math.min(d.offset+40,d.total)+' of '+d.total;
+ $('pending-prev').disabled=d.offset===0;$('pending-next').disabled=d.offset+40>=d.total;
+}
+async function refreshPending(force=false){
+ if(view!=='inbox'||pendingRefreshing||filingActive)return;
+ pendingRefreshing=true;
+ try{
+  const found=await request('pending-batch');
+  $('pending-batch').hidden=!found.count;
+  if(!found.count){pendingState=null;pendingFingerprint=found.fingerprint;updatePendingButton();return;}
+  if(!force&&found.fingerprint===pendingFingerprint&&pendingState&&Date.now()-pendingPreparedAt<600000)return;
+  pendingState={count:found.count};updatePendingButton();
+  $('pending-details').hidden=true;$('pending-details').open=false;
+  $('pending-progress').hidden=false;$('pending-progress').removeAttribute('value');
+  $('pending-status').textContent='Recovering saved analysis and preparing destinations…';
+  $('pending-note').textContent='No analysis is repeated. Filing requires your approval.';
+  const run=await request('pending-batch/prepare',{});
+  if(!run.count){pendingState=null;pendingFingerprint='';$('pending-batch').hidden=true;return;}
+  pendingState={...run};updatePendingButton();
+  for(;;){
+   const s=await request('pending-batch/'+run.batch+'/'+run.run+'/status');
+   if(s.state==='failed')throw Error(s.error||'Preparation failed.');
+   if(s.state==='completed'){
+    pendingState={...run,...s};pendingFingerprint=run.fingerprint;pendingPreparedAt=Date.now();pendingOffset=0;
+    $('pending-progress').hidden=true;$('pending-details').hidden=false;
+    $('pending-status').textContent=s.ready+' / '+s.count+' destinations validated'+(s.unready?' · '+s.unready+' need attention.':'.');
+    $('pending-note').textContent=s.unready?'Review the issues below and refresh validation before filing.':
+     'Approval applies the displayed metadata and destinations, including any listed concerns. Verified source recovery remains enabled.';
+    updatePendingButton();return;
+   }
+   $('pending-progress').max=s.total||1;$('pending-progress').value=s.done;
+   $('pending-status').textContent=(s.phase==='metadata'?'Reading saved metadata':'Checking filing destinations')+' · '+s.done+' / '+s.total;
+   await new Promise(resolve=>setTimeout(resolve,1500));
+  }
+ }catch(e){
+  pendingState=null;pendingFingerprint='';$('pending-progress').hidden=true;
+  $('pending-status').textContent='Could not prepare the pending batch. '+e.message;
+  updatePendingButton();
+ }finally{pendingRefreshing=false;}
+}
+$('pending-retry').onclick=()=>refreshPending(true);
+$('pending-details').ontoggle=()=>{if($('pending-details').open)pendingItems().catch(e=>notice(e.message));};
+$('pending-prev').onclick=()=>{pendingOffset=Math.max(0,pendingOffset-40);pendingItems().catch(e=>notice(e.message));};
+$('pending-next').onclick=()=>{pendingOffset+=40;pendingItems().catch(e=>notice(e.message));};
+$('pending-file').onclick=safe(async event=>{
+ if(!event.isTrusted||$('pending-file').disabled||!pendingState?.authorization)return;
+ const state=pendingState;filingActive=true;updatePendingButton();updateBatchActions();
+ $('pending-status').textContent='Submitting approved filing to the durable queue…';
+ try{
+  const r=await request('pending-batch/'+state.batch+'/approve-and-file',{authorization:state.authorization,confirmed:true});
+  pendingState=null;pendingFingerprint='';sessionStorage.setItem('irl-filing-job',r.job);
+  $('pending-status').textContent='Filing queued. See filing progress below.';
+  await monitorFiling(r.job);
+ }catch(e){
+  pendingState=null;pendingFingerprint='';filingActive=false;
+  $('pending-status').textContent='Submission could not be confirmed. Check Bulk jobs before retrying. '+e.message;
+ }finally{updatePendingButton();}
+});
 let batchData=null,batchPlans=new Map(),batchLoading=false,batchGeneration=0,batchAuthorization=null;
 function queueInboxPreparation(ids){
  const signature=[...ids].sort().join(',');
@@ -989,6 +1072,10 @@ safe(async()=>{
  }
  $('classify').disabled=!info.classification;
  updateBatchActions();
+ if(view==='inbox'){
+  refreshPending();
+  setInterval(()=>refreshPending(),15000);
+ }
  $('bulk-mode').querySelector('[value="autonomous_file"]').disabled=!info.unattended;
  $('rules').hidden=!info.classification;
  if(view==='batches'){await initBatches();}

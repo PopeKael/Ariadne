@@ -35,6 +35,19 @@ def consume_authorization(job, entries, token):
         del _authorizations[token]
 
 
+def take_prepared(job, token, ids):
+    """Consume a complete server-held preview after explicit operator approval."""
+    with _authorization_lock:
+        record = _authorizations.get(token) if isinstance(token,str) else None
+        if (not record or record[0]<time.monotonic() or record[1]!=job
+                or set(record[2])!=set(ids)):
+            raise ValueError('The complete batch needs a fresh, validated preview.')
+        entries = [dict(id=i,token=record[2][i][0],destination=record[2][i][1],acknowledged=True)
+                   for i in ids]
+        del _authorizations[token]
+        return entries
+
+
 def candidate(item, result):
     """Prepare the same proposed fields for individual and batch review."""
     if item['status'] == 'reviewed':
@@ -105,8 +118,14 @@ def continuation_plan(cat, info):
     return dict(relative=relative,filename=filename,duplicate=True)
 
 
-def describe(cat, ident):
+def describe(cat, ident, filing_job=None):
     item = cat.get(ident)
+    if filing_job and item['lifecycle']=='filing':
+        with cat.connect() as db:
+            own = db.execute("""SELECT 1 FROM job_items i JOIN jobs j ON j.id=i.job_id
+                WHERE i.item=? AND j.id=? AND j.kind='file' AND j.state='running'""",
+                (ident,filing_job)).fetchone()
+        if own: item = dict(item,lifecycle='awaiting_approval')
     result = item.get('suggestion') or {}
     if result and item['status'] in ('indexed','unverified'):
         item = dict(item,status='needs_review')
@@ -153,7 +172,7 @@ def members(cat, job):
             row = db.execute('SELECT * FROM filing_batches WHERE id=?',(job,)).fetchone()
             if not row: raise ValueError('Batch not found.')
             ids = [r[0] for r in db.execute('SELECT asset_id FROM filing_batch_items WHERE batch_id=? ORDER BY asset_id',(job,))]
-        if not ids or len(ids)>10000: raise ValueError('Batch size must be between 1 and 10000.')
+        if not ids: raise ValueError('Batch is empty.')
         deferred = {r[0] for r in db.execute('SELECT asset_id FROM batch_deferrals WHERE job_id=?',(job,))}
         deferred.update(r[0] for r in db.execute('SELECT asset_id FROM filing_batch_exclusions WHERE batch_id=?',(job,)))
     return dict(row), ids, deferred
@@ -257,9 +276,9 @@ def defer(cat, job, ids, value):
     return {'ok':True}
 
 
-def approve(cat, job, entries):
+def approve(cat, job, entries, *, filing_job=None, job_request=None):
     _, group, deferred = members(cat,job)
-    if not isinstance(entries,list) or not 1 <= len(entries) <= 10000: raise ValueError('Select eligible images.')
+    if not isinstance(entries,list) or not entries: raise ValueError('Select eligible images.')
     ids = [e['id'] for e in entries]
     if len(set(ids)) != len(ids) or not set(ids).issubset(group) or set(ids) & deferred:
         raise ValueError('Batch selection changed or includes deferred images.')
@@ -270,7 +289,7 @@ def approve(cat, job, entries):
             raise ValueError('A selected image was deferred. Refresh batch results.')
         prepared = []
         for entry in entries:
-            item = describe(cat,entry['id'])
+            item = describe(cat,entry['id'],filing_job=filing_job)
             if item['token'] != entry.get('token') or item['blocking']:
                 raise ValueError('Metadata or filing state changed. Refresh batch results.')
             if item['concerns'] and entry.get('acknowledged') is not True:
@@ -301,4 +320,9 @@ def approve(cat, job, entries):
             cat.event(db,'reviewed',ident,{'batch':job,'classification_acknowledged':bool(item['concerns']),
                       'before':{k:before[k] for k in ('title','description','category','tags','status','details')},
                       'after':dict(fields,status='reviewed')})
+        if filing_job and job_request is not None:
+            # Approval and its restart checkpoint must commit together.
+            checkpoint = dict(job_request)
+            checkpoint.pop('approval',None)
+            db.execute('UPDATE jobs SET request=? WHERE id=?',(dump(checkpoint),filing_job))
     return ids

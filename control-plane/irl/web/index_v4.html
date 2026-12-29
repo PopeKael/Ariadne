@@ -78,6 +78,17 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <p id="batch-approval-note"></p></div><details id="batch-details" open><summary>Selected metadata and destinations</summary><div id="batch-cards"></div></details>
 <a id="batch-continue" class="button primary" href="?view=inbox" hidden>Continue to Inbox</a></section>
 <section id="browser"><p id="inbox-total" role="status" hidden></p>
+ <section id="pending-batch" class="panel" aria-label="Pending filing batch" hidden>
+ <h2>Pending filing batch</h2>
+ <p id="pending-status" role="status" aria-live="polite"></p>
+ <progress id="pending-progress" hidden></progress>
+ <div class="actions"><button id="pending-file" class="primary" type="button" disabled>Approve and file pending batch</button>
+ <button id="pending-retry" type="button">Refresh validation</button></div>
+ <p id="pending-note"></p>
+ <details id="pending-details" hidden><summary>Review proposed metadata and destinations</summary>
+ <div id="pending-items"></div><div class="pager"><button id="pending-prev" type="button">Previous</button>
+ <span id="pending-page"></span><button id="pending-next" type="button">Next</button></div></details>
+ </section>
  <div class="toolbar"><input id="search" placeholder="Search titles, descriptions and tags" aria-label="Search library">
  <select id="category" aria-label="Category"><option value="">All categories</option></select>
  <select id="status" aria-label="Status"><option value="">All statuses</option><option value="awaiting_analysis">Awaiting analysis</option><option value="needs_review">Awaiting approval</option><option value="ready_to_file">Ready to file</option><option value="filing">Filing</option><option value="awaiting_cleanup">Interrupted filing</option><option value="exception">Exception</option><option value="source_removed">Filed</option></select>

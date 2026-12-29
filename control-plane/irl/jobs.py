@@ -63,14 +63,17 @@ class Jobs:
     def close(self):
         self.stop.set(); self.wake.set(); self.thread.join(timeout=5)
 
-    def submit(self, kind, root='', ids=None, mode='assisted', rules=None, batch_size=None, destinations=None):
+    def submit(self, kind, root='', ids=None, mode='assisted', rules=None, batch_size=None, destinations=None, approval=None):
         if kind not in ('inventory', 'scan', 'classify', 'enrich', 'file', 'cleanup'):
             raise ValueError('Unknown job kind.')
         if kind in ('scan', 'inventory') and root not in self.catalogue.roots:
             raise ValueError('Unknown root.')
         scoped = kind == 'classify' and ids is None and root in self.catalogue.roots
-        if kind not in ('scan', 'inventory') and not scoped and (not isinstance(ids, list) or not ids or len(ids) > 10000):
+        if kind not in ('scan', 'inventory') and not scoped and (not isinstance(ids, list) or not ids or (kind!='file' and len(ids) > 10000)):
             raise ValueError('Select between 1 and 10000 assets.')
+        if approval is not None and (kind!='file' or not isinstance(approval,dict)
+                or {e['id'] for e in approval['entries']}!=set(ids)):
+            raise ValueError('Invalid prepared approval.')
         if kind == 'classify' and not scoped:
             from .batches import selection_state
             rows = selection_state(self.catalogue,ids)
@@ -121,6 +124,7 @@ class Jobs:
         ident = str(uuid.uuid4())
         request = {'root': root, 'ids': ids or [], 'mode': mode, 'rules': rules or {}}
         if destinations is not None: request['destinations'] = destinations
+        if approval is not None: request['approval'] = approval
         with self.catalogue.connect() as db:
             if kind in ('classify','file','cleanup') and ids:
                 db.execute('BEGIN IMMEDIATE')
@@ -299,6 +303,20 @@ class Jobs:
 
     def process(self, job):
         ident, kind, request = job['id'], job['kind'], json.loads(job['request'])
+        if kind=='file' and request.get('approval'):
+            from .batches import approve
+            from .filing_policy import validate_filename
+            from pathlib import PurePosixPath
+            approval = request['approval']
+            for entry in approval['entries']:
+                relative = entry['destination']
+                if not isinstance(relative,str) or '\\' in relative:
+                    raise ValueError('A validated destination is required.')
+                validate_filename(PurePosixPath(relative).name)
+                self.catalogue.path('archive',relative)
+            approve(self.catalogue,approval['batch'],approval['entries'],
+                    filing_job=ident,job_request=request)
+            request.pop('approval')
         if kind == 'inventory':
             count = 0
             last = 0
