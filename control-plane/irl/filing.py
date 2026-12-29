@@ -157,6 +157,8 @@ def _file_asset(catalogue, ident, expected=None):
     if expected is not None and relative != expected:
         raise ValueError('Destination changed since approval. Prepare and approve the destination again.')
     destination = catalogue.path('archive', relative)
+    if previous and (previous['state'] in ('indexed','retained') or item['filing_links']) and not destination.is_file():
+        raise ValueError('Previously verified archive copy is missing. Source retained.')
     if previous:
         operation, stage = previous['id'], catalogue.path('archive', previous['stage'])
         if previous['sha256'] != item['sha256']:

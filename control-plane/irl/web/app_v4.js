@@ -833,7 +833,9 @@ function updatePreparedBatchActions(){
  $('batch-approval-note').textContent='Filing approves the displayed metadata and destinations.'+
   (concerns?' Clicking the button acknowledges the displayed advisory concerns for '+concerns+' images.':'');
  $('batch-file').disabled=batchLoading||analysisActive||submittingAnalysis||filingActive||(view==='inbox'&&!pageReady)||!info.filing||!ready.length||!batchAuthorization;
- $('batch-file').textContent='Approve and file selected ('+ready.length+')';
+ const continuing=ready.some(x=>x.continuation);
+ $('batch-file').textContent=(continuing?'Confirm and file selected (':'Approve and file selected (')+ready.length+')';
+ $('batch-approval-note').textContent=continuing?'Confirm the existing approved metadata and verified archive copies. Source cleanup follows verification.':$('batch-approval-note').textContent;
 }
 async function loadBatch(id){
  const generation=++batchGeneration;batchData=null;batchPlans=new Map();batchAuthorization=null;batchLoading=true;
@@ -886,7 +888,7 @@ async function loadBatch(id){
   for(const {item,dest} of destinations.values()){
    const plan=prepared.plans[item.id];
    if(!plan||plan.token!==item.token){failed++;dest.textContent='Destination unavailable · '+(prepared.errors[item.id]||'Metadata changed. Refresh selection.');continue;}
-   batchPlans.set(item.id,plan);dest.textContent='Destination · '+plan.relative+(plan.duplicate?' (verified duplicate)':'');
+   batchPlans.set(item.id,plan);dest.textContent='Destination · '+plan.relative+(item.continuation?' (existing archive copy; source cleanup pending)':plan.duplicate?' (verified duplicate)':'');
   }
   const ready=batchPlans.size;
   $('batch-status').textContent=data.items.length+' selected · '+ready+' validated · '+failed+' destination failures · '+

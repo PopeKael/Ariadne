@@ -64,17 +64,59 @@ def candidate(item, result):
             'tags':item['tags'] or p.get('tags',[]), 'details':d}
 
 
+def continuation_info(cat, ident):
+    """Discover a previously indexed filing without approving or changing it."""
+    with cat.connect() as db:
+        row=db.execute("""SELECT a.root,a.status,a.path,a.sha256,o.id operation,
+            o.destination,o.sha256 op_sha,o.state,b.path archive_path,b.sha256 archive_sha,e.reason
+            FROM assets a JOIN operations o ON o.asset_id=a.id
+            JOIN asset_links l ON l.source_id=a.id AND l.relation='filed_as'
+            JOIN assets b ON b.id=l.target_id AND b.root='archive'
+            LEFT JOIN exceptions e ON e.asset_id=a.id AND e.resolved=0
+            WHERE a.id=? AND o.state IN ('planned','verified_stage','verified_destination','indexed','retained')
+            ORDER BY o.updated DESC LIMIT 1""",(ident,)).fetchone()
+    if not row or row['root']!='inbox' or row['status']!='reviewed': return None
+    if not row['sha256'] or row['sha256']!=row['op_sha'] or row['sha256']!=row['archive_sha']: return None
+    if row['destination'].casefold()!=row['archive_path'].casefold(): return None
+    reason=row['reason']
+    if reason and not (reason.startswith('Filing approval disputed.') or reason.startswith('Filing requires attention:')):
+        return None
+    return dict(row)
+
+
+def continuation_plan(cat, info):
+    from .catalogue import digest
+    from .filing_policy import validate_filename
+    relative=info['destination']
+    filename=Path(relative).name
+    validate_filename(filename)
+    destination=cat.path('archive',relative)
+    if not destination.is_file() or digest(destination)!=info['sha256']:
+        raise ValueError('Existing archive copy failed SHA-256 verification. Source retained.')
+    source=cat.path('inbox',info['path'])
+    recovery=cat.data/'retained-inbox'/(info['operation']+'.original')
+    if source.exists():
+        if source.samefile(destination) or digest(source)!=info['sha256']:
+            raise ValueError('Incoming source failed SHA-256 verification. Source retained.')
+    elif not recovery.is_file() or digest(recovery)!=info['sha256']:
+        raise ValueError('Neither the incoming source nor a verified recovery copy is available.')
+    if recovery.exists() and digest(recovery)!=info['sha256']:
+        raise ValueError('Existing recovery copy failed SHA-256 verification.')
+    return dict(relative=relative,filename=filename,duplicate=True)
+
+
 def describe(cat, ident):
     item = cat.get(ident)
     result = item.get('suggestion') or {}
     if result and item['status'] in ('indexed','unverified'):
         item = dict(item,status='needs_review')
-    filed = bool(item.get('filing_links')) or item['status'] == 'source_removed'
+    continuation = continuation_info(cat,ident)
+    filed = (bool(item.get('filing_links')) or item['status'] == 'source_removed') and not continuation
     fields = candidate(item, result) if result or item['status']=='reviewed' else None
     hard, concerns = [], []
     if not fields or item['root'] != 'inbox' or item['status'] not in ('needs_review','analysed','reviewed'):
         hard.append('No pending Inbox analysis or approved metadata.')
-    if fields:
+    if fields and not continuation:
         allowed = cat.taxonomy()['subjects']
         if fields['category'].split('/')[0] not in allowed:
             hard.append('Choose an enabled classification.')
@@ -84,15 +126,15 @@ def describe(cat, ident):
             else:
                 hard.append(issue)
     if filed: hard.append('Already filed or linked to an archive copy.')
-    if item['lifecycle'] in ('filing','cleanup_pending','exception'):
+    if not continuation and item['lifecycle'] in ('filing','cleanup_pending','exception'):
         hard.append('Lifecycle requires attention: '+item['lifecycle']+'.')
     with cat.connect() as db:
         exception = db.execute('SELECT reason FROM exceptions WHERE asset_id=? AND resolved=0',(ident,)).fetchone()
-    if exception: hard.append('Unresolved exception: '+exception[0])
+    if exception and not continuation: hard.append('Unresolved exception: '+exception[0])
     token = hashlib.sha256(dump({'id':ident,'status':item['status'],'fields':fields,
-                                 'suggestion':result,'links':item['filing_links']}).encode()).hexdigest()
+                                 'suggestion':result,'links':item['filing_links'],'continuation':continuation}).encode()).hexdigest()
     return {'id':ident,'status':item['status'],'filed':filed,'title':item['title'],
-            'fields':fields,'concerns':concerns,'blocking':hard,'token':token,
+            'fields':fields,'concerns':concerns,'blocking':hard,'token':token,'continuation':bool(continuation),
             'confidence':result.get('confidence'),'uncertainty':result.get('uncertainty','')}
 
 
@@ -128,7 +170,7 @@ def create(cat, ids):
     items = selection_state(cat,ids)
     if len(items)!=len(ids): raise ValueError('A selected image no longer exists.')
     for item in items:
-        if item['root'] != 'inbox' or item['status']=='source_removed' or item['linked_asset']:
+        if item['root'] != 'inbox' or item['status']=='source_removed' or (item['linked_asset'] and not continuation_info(cat,item['id'])):
             raise ValueError('Only unfiled Inbox images may be selected.')
     ident = str(uuid.uuid4())
     with cat.connect() as db:
@@ -153,6 +195,9 @@ def selection_state(cat, ids):
                 item = dict(row); item['filename'] = Path(item.pop('path')).name
                 workflow = {'filed':'filed','ready_to_file':'filing','awaiting_approval':'review',
                             'awaiting_analysis':'analysis'}.get(item['lifecycle'],'other')
+                if item['lifecycle'] in ('exception','cleanup_pending') and continuation_info(cat,item['id']):
+                    workflow='filing'
+                    item['continuation']=True
                 item['workflow'] = workflow
                 if workflow=='review' and item['has_suggestion']:
                     full = cat.get(item['id'])
@@ -179,10 +224,11 @@ def prepare(cat, job):
         try:
             item = dict(cat.get(ident), **entry['fields'])
             sha = item['sha256']
-            if sha and sha in hashes:
+            if sha and sha in hashes and not entry['continuation']:
                 plan = dict(hashes[sha],duplicate=True)
             else:
-                plan = plan_asset(cat,ident,item_override=item,reserved=reserved)
+                plan = (continuation_plan(cat,continuation_info(cat,ident)) if entry['continuation']
+                        else plan_asset(cat,ident,item_override=item,reserved=reserved))
                 reserved.add(plan['relative'])
                 if sha: hashes[sha] = plan
             plans[ident] = dict(plan,token=entry['token'],sha256=sha)
@@ -224,6 +270,12 @@ def approve(cat, job, entries):
                 raise ValueError('Review and acknowledge classification concerns before filing.')
             prepared.append(item)
         for item in prepared:
+            if item['continuation']:
+                continuation=continuation_info(cat,item['id'])
+                if not continuation: raise ValueError('Filing continuation changed. Refresh selection.')
+                db.execute('UPDATE exceptions SET resolved=1 WHERE asset_id=? AND resolved=0',(item['id'],))
+                cat.event(db,'filing_continuation_confirmed',item['id'],
+                          {'batch':job,'operation':continuation['operation'],'destination':continuation['destination']})
             if item['status']=='reviewed': continue
             ident, fields = item['id'], item['fields']
             before = cat.get(ident)
