@@ -4,6 +4,16 @@ Project Ariadne is the combined local-first system for a trusted AI
 Librarian: persistent knowledge, identity, retrieval, MCP access, and the
 local control-plane interface that presents and operates those capabilities.
 
+## Latest milestone — 29 December 2026
+
+The Create workspace now includes two independent image libraries: the **Image Reference Library (IRL)** for catalogue discovery, local AI-assisted metadata and verified filing, and the **Visual Reference Library (VRL)** for curated production references and continuity.
+
+Assisted IRL ingestion passed live operator acceptance: 160 of 160 images analysed, validated and filed in the final four-page batch, with zero destination failures or exclusions. Unattended processing remains disabled.
+
+- [Ariadne integration and operational acceptance](docs/irl-acceptance-2026-12-29.md)
+- [VRL companion project](https://github.com/PopeKael/VRL)
+- [Development retrospective — 20 stages from concept to acceptance](https://github.com/PopeKael/VRL/blob/main/docs/DEVELOPMENT-RETROSPECTIVE-2026-12-29.md)
+
 ## Repository guide
 
 - [`00_System/`](00_System/README.md) — Ariadne's operational framework, scripts, configuration, and system documentation.
