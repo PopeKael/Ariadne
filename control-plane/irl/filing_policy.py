@@ -83,7 +83,6 @@ def validate_filename(name):
     except ValueError as exc: raise ValueError('Invalid archive filename date.') from exc
     body = match[2]
     if (STAMP.search(body) or UUID.search(body) or HEX.search(body) or GENERATED.match(body)
-            or (re.match(r'^ariadne-',body) and not functional_state_name(body))
             or re.match(r'^(?:(?:img|dsc|pxl|dscf|dcim)-?\d|untitled(?:-|$))',body)
             or body in ('image','photo','untitled','file')):
         raise ValueError('Archive filename contains a machine identifier or lacks a description.')

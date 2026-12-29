@@ -121,7 +121,11 @@ def describe(cat, ident):
         if fields['category'].split('/')[0] not in allowed:
             hard.append('Choose an enabled classification.')
         for issue in quality(dict(item, **fields), cat.data):
-            if issue in ('Unresolved uncertainty requires review','Classification uncertainty requires review'):
+            approved_description = (item['status']=='reviewed' and bool(fields.get('description','').strip())
+                and fields.get('details',{}).get('field_provenance',{}).get('description',{}).get('authority')=='operator_approved')
+            if issue=='Description needs review' and approved_description:
+                concerns.append('Approved description is shorter than the recommended minimum. Edit it or acknowledge it when filing.')
+            elif issue in ('Unresolved uncertainty requires review','Classification uncertainty requires review'):
                 concerns.append(issue)
             else:
                 hard.append(issue)
@@ -135,7 +139,8 @@ def describe(cat, ident):
                                  'suggestion':result,'links':item['filing_links'],'continuation':continuation}).encode()).hexdigest()
     return {'id':ident,'status':item['status'],'filed':filed,'title':item['title'],
             'fields':fields,'concerns':concerns,'blocking':hard,'token':token,'continuation':bool(continuation),
-            'confidence':result.get('confidence'),'uncertainty':result.get('uncertainty','')}
+            'confidence':None if item['status']=='reviewed' else result.get('confidence'),
+            'uncertainty':'' if item['status']=='reviewed' else result.get('uncertainty','')}
 
 
 def members(cat, job):
@@ -231,7 +236,7 @@ def prepare(cat, job):
                         else plan_asset(cat,ident,item_override=item,reserved=reserved))
                 reserved.add(plan['relative'])
                 if sha: hashes[sha] = plan
-            plans[ident] = dict(plan,token=entry['token'],sha256=sha)
+            plans[ident] = dict(plan,token=entry['token'],sha256=sha,concerns=entry['concerns'])
         except (ValueError, OSError, KeyError) as exc:
             errors[ident] = str(exc)
     return {'plans':plans,'errors':errors,'authorization':authorize_prepared(job,plans) if plans else None}
@@ -267,7 +272,7 @@ def approve(cat, job, entries):
             if item['token'] != entry.get('token') or item['blocking']:
                 raise ValueError('Metadata or filing state changed. Refresh batch results.')
             if item['concerns'] and entry.get('acknowledged') is not True:
-                raise ValueError('Review and acknowledge classification concerns before filing.')
+                raise ValueError('Review and acknowledge the displayed metadata concerns before filing.')
             prepared.append(item)
         for item in prepared:
             if item['continuation']:

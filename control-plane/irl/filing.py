@@ -94,7 +94,7 @@ def plan_asset(catalogue, ident, preview=False, item_override=None, reserved=())
         dest = catalogue.path('archive', candidate)
         if not dest.exists() or digest(dest) == item['sha256']:
             diagnostic('plan-destination', elapsed_ms=round((time.perf_counter()-started)*1000, 2))
-            return dict(plan, relative=candidate, filename=dest.name, duplicate=dest.exists())
+            return dict(plan, relative=candidate, filename=dest.name, duplicate=dest.exists(), collision_renamed=candidate!=relative)
     raise ValueError('Too many filename collisions.')
 
 
