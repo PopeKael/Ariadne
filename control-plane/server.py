@@ -12837,12 +12837,14 @@ class AriadneHandler(BaseHTTPRequestHandler):
         self.send_bytes(b"Not found", "text/plain; charset=utf-8", 404)
 
     def do_PATCH(self) -> None:  # noqa: N802
+        # Mutations must not reach the VRL service during shutdown.
+        if SHUTDOWN_REQUESTED:
+            self.send_json({"ok": False, "state": "stopping", "message": "Ariadne is shutting down; new work is not being accepted."}, 503)
+            return
         if not self.vrl_request():
             self.send_json({"error": "Route not found."}, 404)
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.vrl_request():
-            return
         global IDLE_SHUTDOWN_DONE, HOME_MODEL_PRELOAD_STATUS
         path = urlparse(self.path).path
         cancel = re.fullmatch(r'/api/video/job/([a-f0-9]{32})/cancel', path)
@@ -12852,6 +12854,9 @@ class AriadneHandler(BaseHTTPRequestHandler):
             return
         if SHUTDOWN_REQUESTED and path != "/api/system/shutdown":
             self.send_json({"ok": False, "state": "stopping", "message": "Ariadne is shutting down; new work is not being accepted."}, 503)
+            return
+        # Check shutdown before forwarding mutations to the VRL service.
+        if self.vrl_request():
             return
         if self.workspace_request():
             return

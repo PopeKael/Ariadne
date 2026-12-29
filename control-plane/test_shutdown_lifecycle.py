@@ -139,6 +139,23 @@ class ShutdownLifecycleTests(unittest.TestCase):
         self.assertEqual(handler.response[1], 503)
         self.assertEqual(handler.response[0]["state"], "stopping")
 
+    def test_vrl_mutations_are_not_forwarded_during_shutdown(self):
+        class Handler:
+            path = "/vrl/api/v1/references"
+
+            def send_json(self, payload, status=200):
+                self.response = (payload, status)
+
+            def vrl_request(self):
+                raise AssertionError("Shutdown must prevent forwarding")
+
+        with patch.object(server, "SHUTDOWN_REQUESTED", True):
+            for method in (server.AriadneHandler.do_POST, server.AriadneHandler.do_PATCH):
+                handler = Handler()
+                method(handler)
+                self.assertEqual(handler.response[1], 503)
+                self.assertEqual(handler.response[0]["state"], "stopping")
+
 
 if __name__ == "__main__":
     unittest.main()
