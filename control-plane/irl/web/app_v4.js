@@ -757,21 +757,16 @@ async function prepareApprovedDestination(id){
  $('file-image').disabled=true;$('preview-file').hidden=true;$('file-preview').textContent='Checking destination…';
  try{const group=await request('batches',{ids:[id]});
   const prepared=await request('batches/'+group.id+'/prepare',{},180000), p=prepared.plans[id];
-  if(!p){
-   const result=await request('batches/'+group.id);
-   const reasons=result.items.find(x=>x.id===id)?.blocking||[];
-   throw Error(prepared.errors[id]||reasons.join(' · ')||'Image is not eligible for filing.');
-  }
+  if(!p)throw Error(prepared.errors[id]||'Image is not eligible for filing.');
   if(id!==current)return;
   if(serial!==approvedPlanSerial)return;
   approvedFiling={group:group.id,authorization:prepared.authorization,entry:{id,token:p.token,acknowledged:true,destination:p.relative}};
   const folder=p.relative.includes('/')?p.relative.slice(0,p.relative.lastIndexOf('/')):'Archive root';
-  $('file-preview').textContent='Destination folder: '+folder+' · Filename: '+p.filename+(p.duplicate?' · Existing verified copy':p.collision_renamed?' · Name collision resolved with a numbered filename':'')+
-   ((p.concerns||[]).length?' · Filing acknowledges: '+p.concerns.join(' · '):'');
+  $('file-preview').textContent='Destination folder: '+folder+' · Filename: '+p.filename+(p.duplicate?' · Existing verified copy':'');
   $('file-image').disabled=!info.filing;
   if(!info.filing)$('file-preview').textContent+=' · Archive writes are disabled. Enable manual filing in Photo Vault configuration.';
  }catch(e){if(id!==current||serial!==approvedPlanSerial)return;
-  $('file-preview').textContent='Filing blocked: '+e.message+' Use Edit metadata to correct the fields, or retry the destination check after resolving the issue.';
+  $('file-preview').textContent='Destination check failed: '+e.message+' Check the archive connection and filename, then retry or edit metadata.';
   $('preview-file').hidden=false;
  }
 }
@@ -1022,11 +1017,9 @@ function updatePreparedBatchActions(){
  const ready=batchData.items.filter(x=>!x.deferred&&!x.blocking.length&&batchPlans.get(x.id)?.token===x.token);
  const concerns=ready.filter(x=>x.concerns.length).length;
  $('batch-approval-note').textContent='Filing approves the displayed metadata and destinations.'+
-  (concerns?' Clicking the button acknowledges the displayed metadata concerns for '+concerns+' images.':'');
+  (concerns?' Clicking the button acknowledges the displayed advisory concerns for '+concerns+' images.':'');
  $('batch-file').disabled=batchLoading||analysisActive||submittingAnalysis||filingActive||(view==='inbox'&&!pageReady)||!info.filing||!ready.length||!batchAuthorization;
- const continuing=ready.some(x=>x.continuation);
- $('batch-file').textContent=(continuing?'Confirm and file selected (':'Approve and file selected (')+ready.length+')';
- $('batch-approval-note').textContent=continuing?'Confirm the existing approved metadata and verified archive copies. Source cleanup follows verification.':$('batch-approval-note').textContent;
+ $('batch-file').textContent='Approve and file selected ('+ready.length+')';
 }
 async function prepareBatch(id,generation){
  const run=await request('batches/'+id+'/prepare-start',{});
@@ -1055,7 +1048,7 @@ async function loadBatch(id){
    groups[key].push(item);
   }
   const destinations=new Map();
-  for(const [key,label] of [['ready','Ready for filing'],['concerns','Metadata concerns · acknowledgement required'],['blocked','Exceptions · individual review required'],['excluded','Deferred or already filed']]){
+  for(const [key,label] of [['ready','Ready for filing'],['concerns','Classification concerns · acknowledgement required'],['blocked','Exceptions · individual review required'],['excluded','Deferred or already filed']]){
    if(!groups[key].length)continue;
    const section=el('section',undefined,'batch-group');section.append(el('h3',label+' ('+groups[key].length+')'));
    for(const item of groups[key]){
@@ -1091,7 +1084,7 @@ async function loadBatch(id){
   for(const {item,dest} of destinations.values()){
    const plan=prepared.plans[item.id];
    if(!plan||plan.token!==item.token){failed++;dest.textContent='Destination unavailable · '+(prepared.errors[item.id]||'Metadata changed. Refresh selection.');continue;}
-   batchPlans.set(item.id,plan);dest.textContent='Destination · '+plan.relative+(item.continuation?' (existing archive copy; source cleanup pending)':plan.duplicate?' (verified duplicate)':plan.collision_renamed?' (name collision resolved with a numbered filename)':'');
+   batchPlans.set(item.id,plan);dest.textContent='Destination · '+plan.relative+(plan.duplicate?' (verified duplicate)':'');
   }
   const ready=batchPlans.size;
   $('batch-status').textContent=data.items.length+' selected · '+ready+' validated · '+failed+' destination failures · '+
@@ -1163,12 +1156,12 @@ async function initHistorical(){
   const selection=[...selected].map(id=>selectionInfo.get(id));
   const pending=selection.every(i=>i?.historical_state==='pending');
   const held=selection.length>0&&selection.length<=10&&selection.every(i=>['exception','failure'].includes(i?.historical_state));
-  window.historicalCanStart=!busy&&(!active||(j.state==='paused'&&j.full&&selected.size>0))&&!!data?.counts?.remaining;
+  window.historicalCanStart=!data?.inventory_pending&&!busy&&(!active||(j.state==='paused'&&j.full&&selected.size>0))&&!!data?.counts?.remaining;
   $('historical-sample').disabled=!info.historical||!window.historicalCanStart||selected.size>10||!pending;
-  $('historical-recover').disabled=busy||!info.historical||!held||!!(active&&!(j.state==='paused'&&j.full));
-  $('historical-full').disabled=busy||!info.historical||!!active||!data?.counts?.remaining;
+  $('historical-recover').disabled=busy||!!data?.inventory_pending||!info.historical||!held||!!(active&&!(j.state==='paused'&&j.full));
+  $('historical-full').disabled=busy||!!data?.inventory_pending||!info.historical||!!active||!data?.counts?.remaining;
   $('historical-stop').disabled=stopPending||!j||!['queued','running'].includes(j.state);
-  $('historical-resume').disabled=busy||!info.historical||j?.state!=='paused'||!j?.resume_ready;
+  $('historical-resume').disabled=busy||!!data?.inventory_pending||!info.historical||j?.state!=='paused'||!j?.resume_ready;
  };
  window.historicalControls=controls;
  async function load(refresh=false){
@@ -1191,6 +1184,7 @@ async function initHistorical(){
    (j.current?' · '+j.current:'')+(j.operation&&!(j.state==='running'&&j.operation.startsWith('Paused'))?' · '+j.operation:'')+(j.error?' · '+j.error:''):
     'No historical job has been started.';
    if(d.discovery_warning)$('historical-progress').textContent+=' · Archive refresh failed: '+d.discovery_warning;
+   if(d.inventory_pending)$('historical-progress').textContent+=' · Indexing missing catalogue facts in the background; browsing remains available.';
    if(!info.historical)$('historical-progress').textContent+=' · Archive writes and local inference are required to start.';
    if(j?.state==='paused'&&!j.resume_ready)$('historical-progress').textContent+=' · Full resume awaits controlled sample acceptance.';
    const bar=$('historical-bar');bar.hidden=!j;if(j){bar.max=j.total||1;bar.value=done;}

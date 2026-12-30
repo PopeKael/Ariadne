@@ -36,9 +36,10 @@ def forget_source(cat, name):
     # Avoid re-enumerating a large SMB directory after every successful move.
     with _cache_lock:
         entry = _cache.get(str(cat.roots['archive']))
-        if entry and 'names' in entry:
-            entry['names'] = [n for n in entry['names'] if n.casefold()!=name.casefold()]
-            if entry.get('refreshing'):
+        if entry:
+            if 'names' in entry:
+                entry['names'] = [n for n in entry['names'] if n.casefold()!=name.casefold()]
+            if entry.get('refreshing') or entry.get('scanning'):
                 entry.setdefault('removed', set()).add(name.casefold())
 
 
@@ -52,26 +53,43 @@ def _scan(cat):
                         and entry.is_file(follow_symlinks=False)
                         and not getattr(entry.stat(follow_symlinks=False), 'st_file_attributes', 0) & 0x400):
                     entries_found.append((entry.name, entry.stat(follow_symlinks=False)))
-        # Add directory facts for previously uncatalogued files only. Existing
-        # metadata and provenance are left untouched during discovery.
-        with stage('historical.catalogue_directory_facts', 250):
-            with cat.connect() as db:
-                existing = {r[0] for r in db.execute(
-                    "SELECT path_key FROM assets WHERE root='archive' AND instr(path,'/')=0 AND instr(path,char(92))=0")}
-            missing = [(n,s) for n,s in entries_found if n.casefold() not in existing]
-            for start in range(0, len(missing), 250):
-                with cat.connect() as db:
-                    cat.inventory_batch(db, 'archive', missing[start:start+250])
         names = [name for name, _ in entries_found]
         with _cache_lock:
             removed = _cache.get(key, {}).get('removed', set())
             _cache[key] = {'names': sorted((n for n in names if n.casefold() not in removed), key=str.casefold),
-                           'at': time.monotonic()}
+                           'at': time.monotonic(), 'inventory_pending': True}
+        threading.Thread(target=_inventory_missing, args=(cat,entries_found), daemon=True).start()
     except (OSError, sqlite3.Error) as exc:
         with _cache_lock:
             previous = _cache.get(key, {})
             _cache[key] = ({'names': previous['names'], 'refresh_error': str(exc), 'at': time.monotonic()}
                            if 'names' in previous else {'error': str(exc), 'at': time.monotonic()})
+
+
+def _inventory_missing(cat, entries_found):
+    """Populate missing directory facts in short transactions after discovery."""
+    key = str(cat.roots['archive'])
+    try:
+        with stage('historical.catalogue_directory_facts', 250):
+            with cat.connect() as db:
+                existing = {r[0] for r in db.execute(
+                    "SELECT path_key FROM assets WHERE root='archive' AND instr(path,'/')=0 AND instr(path,char(92))=0")}
+                claimed = {r[0].casefold() for r in db.execute("""SELECT i.item FROM job_items i
+                  JOIN jobs j ON j.id=i.job_id WHERE j.kind='historical'
+                  AND j.state IN ('queued','running','stopping') AND i.state IN ('pending','running')""")}
+            missing = [(n,s) for n,s in entries_found if n.casefold() not in existing and n.casefold() not in claimed]
+            for start in range(0, len(missing), 25):
+                with cat.connect() as db:
+                    cat.inventory_batch(db, 'archive', missing[start:start+25])
+                if start + 25 < len(missing): time.sleep(.05)
+    except (OSError, sqlite3.Error) as exc:
+        with _cache_lock:
+            entry = _cache.get(key)
+            if entry and 'names' in entry: entry['refresh_error'] = str(exc)
+    finally:
+        with _cache_lock:
+            entry = _cache.get(key)
+            if entry and 'names' in entry: entry['inventory_pending'] = False
 
 
 def discovery(cat, refresh=False):
@@ -81,7 +99,7 @@ def discovery(cat, refresh=False):
     key = str(cat.roots['archive'])
     with _cache_lock:
         entry = _cache.get(key)
-        if entry is None or (not entry.get('scanning') and not entry.get('refreshing') and
+        if entry is None or (not entry.get('scanning') and not entry.get('refreshing') and not entry.get('inventory_pending') and
                              (refresh or time.monotonic() - entry['at'] > 120)):
             if entry and 'names' in entry:
                 entry['refreshing'] = True
@@ -92,6 +110,18 @@ def discovery(cat, refresh=False):
             threading.Thread(target=_scan, args=(cat,), daemon=True).start()
             return {'scanning': True}
         return dict(entry)
+
+
+def reappeared_names(cat):
+    """Previously filed names actually present in the cached root inventory."""
+    with _cache_lock:
+        entry = _cache.get(str(cat.roots['archive']), {})
+        names = {name.casefold() for name in entry.get('names', ())}
+    if not names:
+        return []
+    with cat.connect() as db:
+        return [r[0] for r in db.execute(
+            "SELECT path_key FROM historical_items WHERE state='filed'") if r[0] in names]
 
 
 def inventory(cat, offset=0, limit=40, refresh=False):
@@ -154,6 +184,7 @@ def inventory(cat, offset=0, limit=40, refresh=False):
                   FROM historical_items WHERE job_id=? ORDER BY source LIMIT ?""", (job['id'],SAMPLE_LIMIT))]
         return {'counts': counts, 'items': items[max(0, offset):max(0, offset)+min(100, max(1, limit))],
                 'total': len(items), 'accepted': bool(accepted), 'job': job, 'sample_limit': SAMPLE_LIMIT,
+                'inventory_pending': bool(scan.get('inventory_pending')),
                 'discovery_warning': scan.get('refresh_error', ''),
                 'acceptance_candidate': None, 'accepted_candidate': None}
 
@@ -170,6 +201,7 @@ def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None, 
         raise ValueError('Controlled subsets must contain between 1 and 10 images.')
     scan = discovery(cat)
     if 'names' not in scan: raise ValueError('Wait for the read-only archive discovery to finish.')
+    if scan.get('inventory_pending'): raise ValueError('Catalogue directory facts are still indexing in the background.')
     ident = str(uuid.uuid4())
     with cat.connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -233,6 +265,9 @@ def action(jobs, ident, action, confirmed=False):
         elif action == 'resume' and row['state']=='paused':
             if not jobs.allow_writes or jobs.classifier is None:
                 raise ValueError('Historical processing is unavailable.')
+            with _cache_lock:
+                if _cache.get(str(cat.roots['archive']), {}).get('inventory_pending'):
+                    raise ValueError('Catalogue directory facts are still indexing in the background.')
             if db.execute("SELECT 1 FROM jobs WHERE kind='historical' AND id<>? AND state IN ('queued','running','stopping')", (ident,)).fetchone():
                 raise ValueError('Another historical job is active.')
             # Older recovery jobs temporarily marked held records pending.
@@ -399,14 +434,16 @@ def process_item(jobs, name):
             # field once, keeping the original analysis and its provenance.
             with cat.connect() as db:
                 attempted = db.execute("""SELECT 1 FROM events WHERE asset_id=?
-                  AND action='historical_description_repair' LIMIT 1""", (ident,)).fetchone()
+                  AND action='historical_description_repair'
+                  AND json_extract(detail,'$.method')='description_schema_v1' LIMIT 1""", (ident,)).fetchone()
             if not attempted:
                 path = cat.content(ident)
-                fresh, model = jobs.classifier(path)
+                fresh, model = jobs.classifier(path, description_only=True)
                 repaired = str(fresh.get('description') or '').strip() if isinstance(fresh, dict) else ''
                 with cat.connect() as db:
                     cat.event(db,'historical_description_repair',ident,
-                              {'model':model,'original':result,'response':fresh,'applied':bool(repaired)})
+                              {'model':model,'method':'description_schema_v1','original':result,
+                               'response':fresh,'applied':bool(repaired)})
                     if repaired:
                         result = dict(result, description=repaired)
                         db.execute('UPDATE suggestions SET payload=? WHERE asset_id=?', (dump(result),ident))

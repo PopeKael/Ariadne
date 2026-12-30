@@ -42,7 +42,7 @@ class HistoricalTests(unittest.TestCase):
     def scan(self):
         for _ in range(200):
             d = h.inventory(self.cat)
-            if not d.get('scanning'): return d
+            if not d.get('scanning') and not d.get('inventory_pending'): return d
             time.sleep(.01)
         self.fail('Discovery timed out')
 
@@ -74,6 +74,16 @@ class HistoricalTests(unittest.TestCase):
         h.accept(self.cat,job,confirmed=True)
         with self.assertRaises(ValueError): j.submit('classify',root='archive',mode='autonomous_file')
 
+    def test_full_start_requires_authorisation_without_subset_acceptance(self):
+        self.image('a.jpg')
+        self.scan()
+        j = self.worker()
+        j.maintenance = True  # Hold the isolated job before it can execute.
+        job = h.start(j, confirmed=True, full=True)['job']
+        h.action(j, job, 'stop', confirmed=True)
+        self.wait_state(job, ('paused',))
+        self.assertTrue((self.root/'a.jpg').exists())
+
     def test_refresh_keeps_last_discovery_available(self):
         self.image('a.jpg'); self.scan()
         with patch('irl.historical.threading.Thread') as thread:
@@ -84,15 +94,39 @@ class HistoricalTests(unittest.TestCase):
             self.assertEqual(h.discovery(self.cat)['names'],[])
             self.assertEqual(thread.call_count,1)
 
-    def test_full_start_requires_authorisation_without_subset_acceptance(self):
-        self.image('a.jpg')
+    def test_filed_source_is_hidden_until_discovery_confirms_reappearance(self):
+        p = self.image('a.jpg')
+        self.cat.index('archive', p.name)
+        with self.cat.connect() as db:
+            db.execute("INSERT INTO historical_items(path_key,source,state,updated) VALUES(?,?,'filed',?)",
+                       (p.name, p.name, h.stamp()))
+        self.assertEqual(h.reappeared_names(self.cat), [])
+        self.assertEqual(self.cat.search(root='archive', historical=True)['total'], 0)
         self.scan()
-        j = self.worker()
-        j.maintenance = True
-        job = h.start(j, confirmed=True, full=True)['job']
-        h.action(j, job, 'stop', confirmed=True)
-        self.wait_state(job, ('paused',))
-        self.assertTrue((self.root/'a.jpg').exists())
+        names = h.reappeared_names(self.cat)
+        self.assertEqual(names, ['a.jpg'])
+        result = self.cat.search(root='archive', historical=True, historical_state='exception',
+                                 historical_reappeared=names)
+        self.assertEqual(result['items'][0]['historical_state'], 'reappeared')
+
+    def test_root_gallery_discovery_does_not_wait_for_metadata_indexing(self):
+        self.image('a.jpg'); released=threading.Event()
+        def hold_index(cat, entries): released.wait(3)
+        with patch('irl.historical._inventory_missing',side_effect=hold_index):
+            h._scan(self.cat)
+            d=h.discovery(self.cat)
+            self.assertEqual(d['names'],['a.jpg'])
+            self.assertTrue(d['inventory_pending'])
+            self.assertEqual(h.inventory(self.cat)['items'][0]['name'],'a.jpg')
+            released.set()
+
+    def test_filing_during_initial_scan_does_not_reappear_in_cache(self):
+        self.image('a.jpg')
+        h._cache[str(self.root)]={'scanning':True}
+        h.forget_source(self.cat,'a.jpg')
+        with patch('irl.historical._inventory_missing'):
+            h._scan(self.cat)
+        self.assertEqual(h.discovery(self.cat)['names'],[])
 
     def test_conflict_and_low_confidence_continue(self):
         self.image('a.jpg'); self.image('b.jpg'); self.image('c.jpg')
@@ -226,14 +260,34 @@ class HistoricalTests(unittest.TestCase):
                 db.execute("""INSERT INTO historical_items(path_key,source,asset_id,state,error,updated)
                   VALUES(?,?,?,'exception','old reason',?)""",(name,name,ident,stamp()))
         self.scan(); calls=[]
-        def classify(path):
+        def classify(path, **options):
             calls.append(path.name)
+            self.assertTrue(options.get('description_only'))
             return result(),'repair'
         j=self.worker(classify)
         job=h.start(j,confirmed=True,recover=True,recover_all=True)['job']
         self.wait_state(job)
         self.assertEqual(calls,['b.jpg'])
         self.assertEqual(self.scan()['counts']['filed'],2)
+
+    def test_description_repair_uses_required_schema_and_host_lease(self):
+        import io, json, sys
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from irl.ariadne_ai import classify
+        path=self.image('a.jpg'); requests=[]; leases=[]
+        def lease(model, endpoint, **options):
+            leases.append((model,options)); return nullcontext()
+        def respond(request, **options):
+            requests.append(json.loads(request.data))
+            return io.BytesIO(json.dumps({'response':json.dumps({'description':'A red image.'})}).encode())
+        runtime=SimpleNamespace(DEFAULT_ENDPOINT='http://localhost', inference_lease=lease)
+        with patch.dict(sys.modules,{'ollama_runtime':runtime}), patch('irl.ariadne_ai.urlopen',side_effect=respond):
+            output, model=classify(path,description_only=True)
+        self.assertEqual(output['description'],'A red image.')
+        self.assertEqual(requests[0]['format']['required'],['description'])
+        self.assertEqual(requests[0]['options'],{'temperature':0,'num_ctx':4096})
+        self.assertFalse(leases[0][1]['allow_calibration'])
 
     def test_recovery_keeps_unresolved_exception_visible_until_filed(self):
         from irl.catalogue import dump,stamp

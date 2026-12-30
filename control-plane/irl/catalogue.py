@@ -595,7 +595,8 @@ class Catalogue:
         return {'state':'extracted','technical':technical,'source':facts}
 
     def search(self, q='', root='', status='', category='', offset=0, limit=40, sort='newest', compact=False,
-               asset_type='', origin='', historical_names=None, historical=False, historical_state=''):
+               asset_type='', origin='', historical_names=None, historical=False, historical_state='',
+               historical_reappeared=()):
         orders = {
             'newest': 'a.image_date DESC,a.id DESC',
             'oldest': 'a.image_date ASC,a.id ASC',
@@ -610,6 +611,10 @@ class Catalogue:
             if root != 'archive':
                 raise ValueError('Historical browsing requires the archive root.')
             where.append("instr(a.path,'/')=0 AND instr(a.path,char(92))=0")
+            # Old source records can remain after filing. Only expose a filed
+            # path here when discovery has confirmed that a file reappeared.
+            where.append("(a.path_key NOT IN (SELECT path_key FROM historical_items WHERE state='filed') OR a.path_key IN (SELECT value FROM json_each(?)))")
+            args.append(dump(list(historical_reappeared)))
         if historical_names is not None:
             where.append('a.path_key IN (SELECT value FROM json_each(?))')
             args.append(dump([name.casefold() for name in historical_names]))
@@ -618,6 +623,9 @@ class Catalogue:
                 raise ValueError('Invalid historical state.')
             if historical_state == 'pending':
                 where.append("a.path_key NOT IN (SELECT path_key FROM historical_items WHERE state<>'pending')")
+            elif historical_state == 'exception':
+                where.append("(a.path_key IN (SELECT path_key FROM historical_items WHERE state='exception') OR a.path_key IN (SELECT value FROM json_each(?)))")
+                args.append(dump(list(historical_reappeared)))
             else:
                 where.append('a.path_key IN (SELECT path_key FROM historical_items WHERE state=?)')
                 args.append(historical_state)
