@@ -376,9 +376,11 @@ async function monitorAnalysis(id){
   monitorTimer=setTimeout(()=>monitorAnalysis(id),4000);
  }
 }
+let transferRunning=false,transferRefresh=0;
 async function importImages(ids){
  if(!ids.length||ids.length>100)throw Error('Select between 1 and 100 images.');
  if(!confirm('Copy '+ids.length+' original image(s) to VRL for review?'))return;
+ transferRunning=true;
  let ok=0,duplicates=0,errors=[];
  $('transfer-receipts').hidden=false;
  for(const id of ids){$('transfer-list').textContent='Transferring to VRL · '+(ok+duplicates+errors.length)+' / '+ids.length;
@@ -387,14 +389,24 @@ async function importImages(ids){
   r.duplicate?duplicates++:ok++;
  }catch(e){errors.push(id+': '+e.message);}}
  notice('VRL · '+ok+' imported, '+duplicates+' already present, '+errors.length+' failed. '+errors.join(' · '));
+ transferRunning=false;
  await loadTransferReceipts();
 }
 async function loadTransferReceipts(){
+ if(transferRunning)return;
+ const serial=++transferRefresh;
  const rows=await request('transfers');
+ if(serial!==transferRefresh||transferRunning)return;
  $('transfer-receipts').hidden=!rows.length;
  const box=$('transfer-list');box.replaceChildren();
  for(const r of rows){const row=el('p',r.title+' · '+(r.duplicate?'Already in VRL; existing metadata retained':'Transferred')+' · '+r.created+' ');
-  row.append(link('Open in VRL','/vrl/?asset='+encodeURIComponent(r.vrl_id)));box.append(row);}
+  const dismiss=el('button','Dismiss');dismiss.type='button';
+  dismiss.onclick=safe(async()=>{
+   dismiss.disabled=true;
+   try{await request('transfers/'+r.receipt_id+'/dismiss',{});await loadTransferReceipts();}
+   finally{dismiss.disabled=false;}
+  });
+  row.append(link('Open in VRL','/vrl/?asset='+encodeURIComponent(r.vrl_id)),' ',dismiss);box.append(row);}
 }
 $('import-selected').onclick=safe(()=>importImages([...selected]));
 async function appendNextFilingTask(target,continueAction=false){
@@ -1104,6 +1116,10 @@ safe(async()=>{
  if(browsing){
   restoreBrowse();
   if(['inbox','browse'].includes(view))loadTransferReceipts().catch(()=>{});
+  if(['inbox','browse'].includes(view)){
+   setInterval(()=>{if(!document.hidden)loadTransferReceipts().catch(()=>{});},15000);
+   document.addEventListener('visibilitychange',()=>{if(!document.hidden)loadTransferReceipts().catch(()=>{});});
+  }
   if(view==='discover')for(const id of ['scan','classify','select-all','clear','rules','selected'])$(id).hidden=true;
   firstPage=browse(); // Catalogue results do not depend on host status or taxonomy.
  }

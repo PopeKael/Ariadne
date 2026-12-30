@@ -4,6 +4,8 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ## [Unreleased]
 
+- Added persistent dismissal and refresh of completed IRL-to-VRL transfer notifications.
+
 ### 29 December 2026 — Regression investigation
 
 - Guarded VRL POST and PATCH mutations during shutdown and added regression

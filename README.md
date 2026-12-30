@@ -28,6 +28,9 @@ preserving her approved master and provenance. See the
 fix and 12 outstanding modules. The full regression suite remains partially
 failing.
 
+Completed IRL-to-VRL transfer notifications can be dismissed persistently.
+See [transfer notifications](docs/irl-vrl-transfer-notifications.md).
+
 ## Repository guide
 
 - [`00_System/`](00_System/README.md) — Ariadne's operational framework, scripts, configuration, and system documentation.

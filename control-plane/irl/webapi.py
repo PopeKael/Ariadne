@@ -253,8 +253,18 @@ def _dispatch(method, url, body=None, importer=None):
         jobs.action(m[1], m[2]); result = {'ok': True}
     elif method == 'GET' and path == '/irl/api/v1/transfers':
         with cat.connect() as db:
-            result = [dict(json.loads(r['detail']), created=r['created'], asset=r['asset_id'])
-                      for r in db.execute("SELECT asset_id,detail,created FROM events WHERE action='vrl_transferred' ORDER BY seq DESC LIMIT 50")]
+            result = [dict(json.loads(r['detail']), receipt_id=r['seq'], created=r['created'], asset=r['asset_id'])
+                      for r in db.execute("""SELECT e.seq,e.asset_id,e.detail,e.created FROM events e
+                          LEFT JOIN acknowledgements a ON a.operation_id='vrl-transfer:' || e.seq AND a.revision='1'
+                          WHERE e.action='vrl_transferred' AND a.operation_id IS NULL ORDER BY e.seq DESC""")]
+    elif method == 'POST' and (m := re.fullmatch(r'/irl/api/v1/transfers/([1-9][0-9]{0,17})/dismiss', path)):
+        from .catalogue import stamp
+        with cat.connect() as db:
+            if not db.execute("SELECT 1 FROM events WHERE seq=? AND action='vrl_transferred'", (m[1],)).fetchone():
+                raise ValueError('Transfer notification not found.')
+            db.execute('INSERT OR IGNORE INTO acknowledgements VALUES(?,?,?)',
+                       ('vrl-transfer:' + m[1], '1', stamp()))
+        result = {'ok':True}
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/import', path)):
         if importer is None: raise ValueError('VRL integration is unavailable.')
         p = cat.content(m[1]); item = cat.get(m[1])
