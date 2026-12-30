@@ -46,6 +46,7 @@ class Jobs:
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stop = threading.Event()
+        self.ready = threading.Event()
         self.thread = threading.Thread(target=self.run, name='irl-worker', daemon=True)
         self.thread.start()
 
@@ -54,6 +55,7 @@ class Jobs:
         return {'inventory': ('Inbox discovery' if root == 'inbox' else 'Archive discovery'),
                 'scan': ('Inbox verification' if root == 'inbox' else 'Archive verification'),
                 'classify': 'Image classification', 'file': 'Filing images',
+                'historical': 'Historical archive processing',
                 'enrich': 'Individual AI suggestions',
                 'cleanup': 'Inbox cleanup'}.get(kind, kind)
 
@@ -186,7 +188,9 @@ class Jobs:
     def action(self, ident, action):
         if action == 'retry':
             with self.catalogue.connect() as db:
-                old = db.execute('SELECT state FROM jobs WHERE id=?', (ident,)).fetchone()
+                old = db.execute('SELECT state,kind FROM jobs WHERE id=?', (ident,)).fetchone()
+                if old and old['kind']=='historical':
+                    raise ValueError('Use the Historical Archive controls for this job.')
                 if not old or old[0] != 'completed': raise ValueError('Only completed jobs can retry errors.')
                 count = db.execute("UPDATE job_items SET state='pending',error='' WHERE job_id=? AND state='error'", (ident,)).rowcount
                 if not count: raise ValueError('No failed items to retry.')
@@ -199,6 +203,8 @@ class Jobs:
             raise ValueError('Unknown job action.')
         with self.catalogue.connect() as db:
             old = db.execute('SELECT state,kind FROM jobs WHERE id=?', (ident,)).fetchone()
+            if old and old['kind']=='historical':
+                raise ValueError('Use the Historical Archive controls for this job.')
             if not old or old[0] not in ('queued', 'running', 'paused'):
                 raise ValueError('Job cannot be changed in its current state.')
             if action == 'resume' and old[0] != 'paused':
@@ -238,8 +244,14 @@ class Jobs:
                     self.stop.wait(1)
             if owner is None: return
             with self.catalogue.connect() as db:
+                db.execute("""UPDATE historical_sessions SET ended=max(started,coalesce(
+                  (SELECT cast(strftime('%s',updated) AS REAL) FROM jobs WHERE id=job_id),started))
+                  WHERE ended IS NULL""")
+                db.execute("""UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.'
+                  WHERE kind='historical' AND state IN ('queued','running','stopping')""")
                 db.execute("UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.' WHERE state='running'")
                 db.execute("UPDATE job_items SET state='pending' WHERE state='running'")
+                db.execute("UPDATE historical_items SET state='pending' WHERE state='processing'")
             # Restore durable queue state after a host restart without resuming work implicitly.
             with self.catalogue.connect() as db:
                 rows = db.execute("SELECT id,kind,state,request,error FROM jobs WHERE state IN ('queued','paused')").fetchall()
@@ -252,6 +264,7 @@ class Jobs:
                 self.publish(row['id'], row['kind'], root, state,
                              'Queued' if state=='queued' else 'Paused',
                              message=(row['error'] or 'Paused by operator.') if state=='warning' else '')
+            self.ready.set()
             self._run_owned()
         finally:
             if owner: owner.close()
@@ -265,7 +278,9 @@ class Jobs:
                 job = db.execute("SELECT * FROM jobs WHERE state='queued'" + restriction +
                     " ORDER BY CASE kind WHEN 'scan' THEN 2 WHEN 'inventory' THEN 1 ELSE 0 END,created LIMIT 1").fetchone()
                 if job:
-                    db.execute("UPDATE jobs SET state='running',updated=? WHERE id=?", (stamp(), job['id']))
+                    claimed = db.execute("UPDATE jobs SET state='running',updated=? WHERE id=? AND state='queued'",
+                                         (stamp(), job['id'])).rowcount
+                    if not claimed: job = None
             if not job: continue
             root = json.loads(job['request']).get('root', '')
             self.publish(job['id'], job['kind'], root, 'working', 'Starting')
@@ -303,6 +318,10 @@ class Jobs:
 
     def process(self, job):
         ident, kind, request = job['id'], job['kind'], json.loads(job['request'])
+        if kind == 'historical':
+            from .historical import process
+            process(self, ident)
+            return
         if kind=='file' and request.get('approval'):
             from .batches import approve
             from .filing_policy import validate_filename

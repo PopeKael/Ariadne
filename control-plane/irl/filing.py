@@ -106,6 +106,33 @@ def initialise(catalogue):
         db.execute('CREATE INDEX IF NOT EXISTS operations_asset ON operations(asset_id,updated)')
 
 
+def publish_verified(source, destination, stage, expected_hash, checkpoint):
+    """Publish a journal-owned stage without replacing an existing file."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if digest(destination) != expected_hash:
+            raise ValueError('Destination exists with different content.')
+    else:
+        if stage.exists() and digest(stage) != expected_hash:
+            stage.unlink()  # Only the journal-owned, uniquely named partial.
+        if not stage.exists():
+            with source.open('rb') as src, stage.open('xb') as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
+        if digest(stage) != expected_hash:
+            raise OSError('Staged copy failed verification.')
+        checkpoint('verified_stage')
+        if os.name == 'nt':
+            os.rename(stage, destination)
+        else:
+            os.link(stage, destination)
+            stage.unlink()
+    if digest(destination) != expected_hash:
+        raise OSError('Published copy failed verification.')
+    checkpoint('verified_destination')
+
+
 def file_asset(catalogue, ident, allow_writes=False, expected=None, allow_cleanup=True):
     if not allow_writes:
         raise ValueError('Archive writes are disabled in this configuration.')
@@ -174,30 +201,7 @@ def _file_asset(catalogue, ident, expected=None):
         with catalogue.connect() as db:
             db.execute('UPDATE operations SET state=?,updated=? WHERE id=?', (state, stamp(), operation))
             catalogue.event(db, 'filing_' + state, ident, {'operation': operation, 'destination': relative})
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        if digest(destination) != item['sha256']:
-            raise ValueError('Destination exists with different content.')
-    else:
-        if stage.exists() and digest(stage) != item['sha256']:
-            # Only the journal-owned, uniquely named partial can be replaced.
-            stage.unlink()
-        if not stage.exists():
-            with source.open('rb') as src, stage.open('xb') as dst:
-                shutil.copyfileobj(src, dst, 1024 * 1024)
-                dst.flush()
-                os.fsync(dst.fileno())
-        if digest(stage) != item['sha256']:
-            raise OSError('Staged copy failed verification.')
-        checkpoint('verified_stage')
-        if os.name == 'nt':
-            os.rename(stage, destination)  # Windows refuses an existing destination.
-        else:
-            os.link(stage, destination)  # Atomic no-overwrite publication.
-            stage.unlink()
-    if digest(destination) != item['sha256']:
-        raise OSError('Published copy failed verification.')
-    checkpoint('verified_destination')
+    publish_verified(source, destination, stage, item['sha256'], checkpoint)
     indexed = catalogue.index('archive', relative)
     if catalogue.get(indexed)['sha256'] != item['sha256']:
         raise OSError('Destination index verification failed.')

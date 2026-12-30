@@ -117,7 +117,22 @@ def _dispatch(method, url, body=None, importer=None):
     result = None
     if method == 'GET' and path == '/irl/api/v1/info':
         result = {'readiness_version':4, 'roots': list(cat.roots), 'classification': jobs.classifier is not None, 'filing': jobs.allow_writes,
-                  'cleanup': jobs.allow_cleanup, 'unattended':jobs.allow_unattended}
+                  'cleanup': jobs.allow_cleanup, 'unattended':jobs.allow_unattended,
+                  'historical': bool(jobs.allow_writes and jobs.classifier and 'archive' in cat.roots)}
+    elif method == 'GET' and path == '/irl/api/v1/historical':
+        from .historical import inventory
+        result = inventory(cat,int(get('offset','0')),int(get('limit','40')),get('refresh')=='1')
+    elif method == 'POST' and path == '/irl/api/v1/historical/start':
+        from .historical import start
+        result = start(jobs,confirmed=body.get('confirmed') is True,full=body.get('full') is True,
+                       limit=body.get('limit',10),names=body.get('names'))
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/historical/({ID})/(stop|resume|accept)',path)):
+        from .historical import action, accept
+        result = (accept(cat,m[1],body.get('confirmed') is True) if m[2]=='accept' else
+                  action(jobs,m[1],m[2],body.get('confirmed') is True))
+    elif method == 'POST' and path == '/irl/api/v1/historical/retry':
+        from .historical import retry
+        result = retry(cat,body.get('name'),body.get('confirmed') is True)
     elif method == 'GET' and path == '/irl/api/v1/metrics':
         result = performance_metrics()
     elif method == 'GET' and path == '/irl/api/v1/assets':

@@ -68,6 +68,26 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <details class="timing-details"><summary>Page load timings</summary><pre id="timing-report">Waiting for the gallery…</pre></details>
 </div></details></div>
 <nav id="nav" aria-label="Library views"></nav><div id="notice" role="status" aria-live="polite"></div>
+<section id="historical" class="panel" hidden>
+<h2>Historical Archive</h2>
+<p>Only images directly in the archive root are eligible. Subdirectories and Inbox automation are excluded.</p>
+<p id="historical-counts" role="status"></p>
+<div class="actions">
+<button id="historical-sample" class="primary" disabled>Start controlled subset</button>
+<button id="historical-full" disabled>Start full archive</button>
+<button id="historical-stop" disabled>Stop after current image</button>
+<button id="historical-resume" disabled>Resume</button>
+<button id="historical-accept" disabled>Accept controlled subset</button>
+<button id="historical-refresh">Refresh discovery</button>
+</div>
+<p id="historical-progress" role="status" aria-live="polite"></p>
+<progress id="historical-bar" hidden></progress>
+<details id="historical-results" hidden><summary>Controlled subset results</summary><div id="historical-result-list"></div></details>
+<h3>Root images requiring processing</h3>
+<p>Select up to 10 images for a controlled subset. With no selection, the first 10 eligible images are used.</p>
+<div id="historical-items"></div>
+<div class="actions"><button id="historical-prev">Previous</button><span id="historical-page"></span><button id="historical-next">Next</button></div>
+</section>
 <section id="transfer-receipts" class="panel" hidden><h2>VRL transfers</h2><div id="transfer-list" role="status" aria-live="polite"></div></section>
 <section id="batch-results" class="panel" hidden><h2>Selected filing workflow</h2>
 <label id="batch-group-label">Analysis group<select id="batch-select"></select></label>

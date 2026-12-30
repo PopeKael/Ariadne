@@ -121,9 +121,9 @@ def routes(data):
     return result, subjects
 
 
-def proposal(catalogue, item, details=None):
+def proposal(catalogue, item, details=None, *, source_root='inbox', preserve_filename=False):
     details = details or {}
-    source = catalogue.path('inbox', item['path'])
+    source = catalogue.path(source_root, item['path'])
     raw = item.get('image_date', '')
     provenance = item.get('date_source', 'unknown')
     dates = []
@@ -162,14 +162,14 @@ def proposal(catalogue, item, details=None):
     types, subjects = routes(catalogue.data)
     folder = types.get(type_name) or subjects.get(primary) or (primary.title() if primary and primary != 'other' else 'Other')
     folder = safe_component(folder)
-    filename = archive_filename(dict(item,details=details),day,source.suffix)
+    filename = source.name if preserve_filename else archive_filename(dict(item,details=details),day,source.suffix)
     base, ext = Path(filename).stem, Path(filename).suffix
     relative = f'{folder}/{day.year}/{filename}'
-    if len(str(catalogue.roots['archive'] / relative)) > 240:
+    if not preserve_filename and len(str(catalogue.roots['archive'] / relative)) > 240:
         base = day.isoformat() + '-' + slug(base[11:])[:40]
         relative = f'{folder}/{day.year}/{base}{ext}'
     if len(str(catalogue.roots['archive'] / relative)) > 240:
         raise ValueError('Archive path is too long.')
-    validate_filename(Path(relative).name)
+    if not preserve_filename: validate_filename(Path(relative).name)
     return {'relative': relative, 'filename': Path(relative).name, 'date': day.isoformat(),
             'date_source': provenance, 'asset_type': type_name, 'primary_category': primary}

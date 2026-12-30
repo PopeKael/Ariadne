@@ -110,7 +110,7 @@ if(view==='inbox'){
  panel.querySelector('h2').textContent='Selected images for filing';
  $('batch-group-label').hidden=true;$('batch-details').open=false;$('batch-review').hidden=true;
 }
-const names={browse:'Browse archive',inbox:'Inbox',review:'Assisted review',batches:'Batch results',jobs:'Bulk jobs',discover:'VRL discovery'};
+const names={browse:'Browse archive',historical:'Historical Archive',inbox:'Inbox',review:'Assisted review',batches:'Batch results',jobs:'Bulk jobs',discover:'VRL discovery'};
 for(const [key,label] of Object.entries(names)){
  const a=el('a',label); a.href=key==='discover'?'/visual-reference-library/discover':base+'?view='+key;
  a.addEventListener('click',()=>{
@@ -124,6 +124,7 @@ for(const id of ['category','review-category','allowed-category']){
  for(const c of categories) $(id).append(new Option(c,c));
 }
 const headings={browse:['Image Reference Library','Discover the archive and review incoming images.'],
+ historical:['Historical Archive','Classify and file images remaining directly in the archive root.'],
  inbox:['Image Inbox','Inspect incoming files before filing.'],review:['Assisted review','Review suggested metadata and accept changes.'],
  batches:['Batch results','Review saved analysis and file approved images together.'],
  jobs:['Processing jobs','Manage durable background jobs and resource admission.'],
@@ -1132,8 +1133,105 @@ $('batch-file').onclick=safe(async event=>{
   }
  }catch(e){$('batch-status').textContent='Submission or status could not be confirmed. Check Bulk jobs before retrying. '+e.message;}
 });
+async function initHistorical(){
+ let page=0, data=null, busy=false, timer=null;
+ const chosen=new Set();
+ const size=40;
+ const fmt=s=>{s=Math.max(0,Math.round(s||0));return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m '+s%60+'s';};
+ const controls=()=>{
+  const j=data?.job, active=j&&['queued','running','stopping','paused'].includes(j.state);
+  $('historical-sample').disabled=busy||!info.historical||!!active||!data?.counts?.remaining;
+  $('historical-full').disabled=busy||!info.historical||!!active||!data?.accepted||!data?.counts?.remaining;
+  $('historical-stop').disabled=busy||!j||!['queued','running'].includes(j.state);
+  $('historical-resume').disabled=busy||!info.historical||j?.state!=='paused';
+  $('historical-accept').disabled=busy||j?.state!=='completed'||j?.full||!j?.filed||data?.accepted;
+  $('historical-prev').disabled=page===0;
+  $('historical-next').disabled=(page+1)*size>=(data?.total||0);
+ };
+ async function load(refresh=false){
+  if(busy)return;
+  busy=true;controls();
+  try{
+   const d=await request('historical?offset='+page*size+'&limit='+size+(refresh?'&refresh=1':''));
+   if(d.scanning){$('historical-progress').textContent='Reading archive root…';return;}
+   if(d.error)throw Error(d.error);
+   data=d;
+   const c=d.counts,j=d.job;
+   $('historical-counts').textContent='Remaining '+c.remaining+' · Processed '+c.processed+
+    ' · Filed '+c.filed+' · Exceptions '+c.exceptions+' · Failures '+c.failures;
+   const done=j?(j.counts.done||0)+(j.counts.error||0):0;
+   const rate=j?.elapsed_seconds?done/j.elapsed_seconds:0;
+   $('historical-progress').textContent=j?
+    j.state+' · '+done+' / '+j.total+' · Elapsed '+fmt(j.elapsed_seconds)+
+    ' · '+(rate*60).toFixed(2)+' images/min · ETA '+(rate?fmt((j.total-done)/rate):'unknown')+
+    (j.current?' · '+j.current:'')+(j.operation?' · '+j.operation:'')+(j.error?' · '+j.error:''):
+    'No historical job has been started.';
+   if(!info.historical)$('historical-progress').textContent+=' · Archive writes and local inference are required to start.';
+   const bar=$('historical-bar');bar.hidden=!j;if(j){bar.max=j.total||1;bar.value=done;}
+   $('historical-results').hidden=!j?.results?.length;
+   const results=$('historical-result-list');results.replaceChildren();
+   for(const r of j?.results||[]){
+    const row=el('p',r.source+' · '+r.state+(r.destination?' · '+r.destination:'')+(r.error?' · '+r.error:''));
+    if(r.asset_id)row.append(' ',link('Inspect catalogue',base+'?view=review&asset='+r.asset_id));
+    results.append(row);
+   }
+   const list=$('historical-items');list.replaceChildren();
+   for(const item of d.items){
+    const row=el('p',item.name+' · '+item.state+(item.saved_analysis?' · Saved analysis':'')+
+     (item.error?' · '+item.error:''));
+    if(item.state==='pending'){
+     const label=el('label',' Select for subset '), box=el('input');box.type='checkbox';box.checked=chosen.has(item.name);
+     box.onchange=()=>{
+      if(box.checked&&chosen.size>=10){box.checked=false;notice('Select up to 10 images.');return;}
+      if(box.checked)chosen.add(item.name);else chosen.delete(item.name);
+     };
+     label.prepend(box);row.prepend(label);
+    }
+    if(item.id&&['exception','failure'].includes(item.state))
+     row.append(' ',link('Inspect catalogue',base+'?view=review&asset='+item.id));
+    if(['exception','failure'].includes(item.state)){
+     const b=el('button','Return to queue');b.onclick=safe(async()=>{
+      if(confirm('Return this image to the historical queue for a later run?')){
+       await request('historical/retry',{name:item.name,confirmed:true});await load();
+      }
+     });row.append(' ',b);
+    }
+    list.append(row);
+   }
+   $('historical-page').textContent=d.total?((page*size+1)+'–'+Math.min((page+1)*size,d.total)+' of '+d.total):'No root images';
+  }finally{busy=false;controls();}
+ }
+ async function send(path,body){await request('historical/'+path,Object.assign({confirmed:true},body));await load();}
+ $('historical-sample').onclick=safe(async()=>{
+  const selection=[...chosen];
+  if(confirm('Authorise classification and verified moves for '+(selection.length||'up to 10')+' root images?')){
+   await send('start',selection.length?{names:selection}:{limit:10});chosen.clear();
+  }
+ });
+ $('historical-full').onclick=safe(async()=>{
+  if(confirm('Authorise continuous processing of all remaining historical root images?'))await send('start',{full:true});
+ });
+ for(const action of ['stop','resume','accept']){
+  $('historical-'+action).onclick=safe(async()=>{
+   const message={stop:'Stop after the current image?',resume:'Authorise resuming this historical job?',
+    accept:'Accept the completed controlled subset and enable full-archive start?'}[action];
+   if(data?.job&&confirm(message))await send(data.job.id+'/'+action,{});
+  });
+ }
+ $('historical-refresh').onclick=safe(async()=>{page=0;await load(true);});
+ $('historical-prev').onclick=safe(async()=>{page=Math.max(0,page-1);await load();});
+ $('historical-next').onclick=safe(async()=>{page++;await load();});
+ await load();
+ timer=setInterval(()=>{if(!document.hidden)load().catch(e=>notice(e.message));},5000);
+}
+
 safe(async()=>{
- const browsing=!['jobs','batches'].includes(view)&&!focusedReview;
+ if(view==='historical'){
+  $('browser').hidden=true;$('historical').hidden=false;
+  try{info=await request('info');}catch(e){notice(e.message);}
+  await initHistorical();return;
+ }
+ const browsing=!['jobs','batches','historical'].includes(view)&&!focusedReview;
  let firstPage;
  if(browsing){
   restoreBrowse();

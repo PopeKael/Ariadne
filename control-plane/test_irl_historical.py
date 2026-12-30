@@ -1,0 +1,197 @@
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+from irl.catalogue import Catalogue, digest
+from irl.jobs import Jobs
+from irl import historical as h
+
+
+def result(confidence=.99):
+    return dict(short_name='Mountain lake at sunrise', description='A mountain lake reflecting the sunrise.',
+                category='nature', subcategory='lake', tags=['lake','mountains'],
+                asset_type='photograph', origin='unknown', confidence=confidence, uncertainty='')
+
+
+class HistoricalTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.root = self.base / 'archive'; self.root.mkdir()
+        self.cat = Catalogue(self.base / 'data', {'archive':self.root, 'inbox':self.base/'inbox'})
+        self.jobs = None
+        h.invalidate(self.cat)
+
+    def tearDown(self):
+        if self.jobs: self.jobs.close()
+        self.tmp.cleanup()
+
+    def image(self, name, color='red'):
+        p = self.root/name; p.parent.mkdir(parents=True,exist_ok=True)
+        Image.new('RGB',(32,24),color).save(p)
+        return p
+
+    def worker(self, classifier=lambda p:(result(),'test-model')):
+        self.jobs = Jobs(self.cat,classifier,allow_writes=True)
+        return self.jobs
+
+    def scan(self):
+        for _ in range(200):
+            d = h.inventory(self.cat)
+            if not d.get('scanning'): return d
+            time.sleep(.01)
+        self.fail('Discovery timed out')
+
+    def wait_state(self, job, states=('completed',)):
+        for _ in range(500):
+            with self.cat.connect() as db:
+                state = db.execute('SELECT state FROM jobs WHERE id=?',(job,)).fetchone()[0]
+            if state in states: return state
+            time.sleep(.01)
+        self.fail('Job timed out')
+
+    def test_scope_authorisation_and_verified_filing(self):
+        p = self.image('IMG_001.jpg'); sha = digest(p)
+        nested = self.image('old/leave.jpg')
+        ident = self.cat.index('archive',p.name)
+        self.assertEqual(self.scan()['counts']['remaining'],1)
+        j = self.worker()
+        with self.assertRaises(ValueError): h.start(j)
+        with self.assertRaises(ValueError): h.start(j,confirmed=True,full=True)
+        job = h.start(j,confirmed=True,limit=1)['job']
+        self.wait_state(job)
+        item = self.cat.get(ident)
+        self.assertFalse(p.exists()); self.assertTrue(nested.exists())
+        dest = self.cat.path('archive',item['path'])
+        self.assertEqual(dest.name,p.name); self.assertEqual(digest(dest),sha)
+        self.assertEqual(item['category'],'nature/lake')
+        self.assertEqual(item['details']['field_provenance']['category']['authority'],'historical_policy')
+        self.assertEqual(self.scan()['counts']['filed'],1)
+        h.accept(self.cat,job,confirmed=True)
+        with self.assertRaises(ValueError): j.submit('classify',root='archive',mode='autonomous_file')
+
+    def test_conflict_and_low_confidence_continue(self):
+        self.image('a.jpg'); self.image('b.jpg'); self.image('c.jpg')
+        conflict = self.image('Photographs/2026/a.jpg','blue')
+        # Route uses the source date, so force a deterministic date in the catalogue.
+        for name in ('a.jpg','b.jpg','c.jpg'):
+            ident = self.cat.index('archive',name)
+            with self.cat.connect() as db:
+                db.execute("UPDATE assets SET image_date='2026-01-01T00:00:00+00:00',date_source='filename',metadata='{}' WHERE id=?",(ident,))
+        original = digest(conflict)
+        def classify(p):
+            if p.name=='b.jpg': return result(.4),'test'
+            if p.name=='c.jpg': raise OSError('Unreadable image')
+            return result(),'test'
+        self.scan(); j=self.worker(classify)
+        job=h.start(j,confirmed=True,limit=3)['job']; self.wait_state(job)
+        c=self.scan()['counts']
+        self.assertEqual((c['exceptions'],c['failures'],c['filed']),(2,1,0))
+        self.assertEqual(digest(conflict),original)
+        self.assertTrue((self.root/'a.jpg').exists())
+
+    def test_stop_resume_and_restart(self):
+        self.image('a.jpg'); self.image('b.jpg')
+        entered, release = threading.Event(), threading.Event()
+        def classify(p):
+            if p.name=='a.jpg':
+                entered.set(); release.wait(5)
+            return result(),'test'
+        self.scan(); j=self.worker(classify)
+        job=h.start(j,confirmed=True,limit=2)['job']
+        self.assertTrue(entered.wait(5))
+        h.action(j,job,'stop',confirmed=True); release.set()
+        self.wait_state(job,('paused',))
+        self.assertFalse((self.root/'a.jpg').exists()); self.assertTrue((self.root/'b.jpg').exists())
+        j.close(); self.jobs=None
+        # Simulate a crash after claiming the next item.
+        with self.cat.connect() as db:
+            db.execute("UPDATE jobs SET state='running' WHERE id=?",(job,))
+            db.execute("UPDATE job_items SET state='running' WHERE job_id=? AND item='b.jpg'",(job,))
+            db.execute("UPDATE historical_items SET state='processing' WHERE source='b.jpg'")
+        j=self.worker()
+        self.wait_state(job,('paused',))
+        h.action(j,job,'resume',confirmed=True); self.wait_state(job)
+        self.assertEqual(self.scan()['counts']['filed'],2)
+
+    def test_recovery_after_publication_and_catalogue_update(self):
+        p=self.image('old.jpg'); sha=digest(p); ident=self.cat.index('archive',p.name)
+        self.scan(); j=self.worker()
+        with patch('irl.historical.remove_verified',side_effect=OSError('interrupted')):
+            job=h.start(j,confirmed=True,limit=1)['job']; self.wait_state(job)
+        self.assertTrue(p.exists())
+        self.assertEqual(self.scan()['counts']['failures'],1)
+        h.retry(self.cat,p.name,confirmed=True)
+        job=h.start(j,confirmed=True,limit=1)['job']; self.wait_state(job)
+        self.assertFalse(p.exists())
+        self.assertEqual(digest(self.cat.path('archive',self.cat.get(ident)['path'])),sha)
+        self.assertEqual(self.scan()['counts']['filed'],1)
+
+    def test_saved_analysis_reused_and_failure_does_not_block(self):
+        p=self.image('a.jpg'); self.image('b.jpg')
+        ident=self.cat.index('archive',p.name)
+        from irl.catalogue import dump, stamp
+        with self.cat.connect() as db:
+            db.execute('INSERT INTO suggestions VALUES(?,?,?,?)',(ident,dump(result()),'old',stamp()))
+        calls=[]
+        def classify(p):
+            calls.append(p.name)
+            return result(),'new'
+        self.scan(); j=self.worker(classify)
+        job=h.start(j,confirmed=True,limit=2)['job']; self.wait_state(job)
+        self.assertEqual(calls,['b.jpg'])
+        self.assertEqual(self.scan()['counts']['filed'],2)
+
+    def test_selected_subset_and_resource_pause(self):
+        self.image('a.jpg'); self.image('b.jpg'); self.image('c.jpg')
+        self.scan()
+        def denied(path):
+            raise RuntimeError('GPU work is paused while another workload owns the GPU.')
+        j=self.worker(denied)
+        with self.assertRaises(ValueError): h.start(j,confirmed=True,names=['../a.jpg'])
+        job=h.start(j,confirmed=True,names=['b.jpg'])['job']
+        self.wait_state(job,('paused',))
+        self.assertTrue((self.root/'b.jpg').exists())
+        j.classifier=lambda p:(result(),'test')
+        h.action(j,job,'resume',confirmed=True); self.wait_state(job)
+        self.assertTrue((self.root/'a.jpg').exists())
+        self.assertFalse((self.root/'b.jpg').exists())
+        h.accept(self.cat,job,confirmed=True)
+        self.assertTrue(self.scan()['accepted'])
+
+    def test_reviewed_metadata_reused_and_reappeared_source_protected(self):
+        p=self.image('a.jpg'); original=p.read_bytes()
+        ident=self.cat.index('archive',p.name)
+        self.cat.review(ident,{'title':'Mountain lake','description':'A mountain lake at sunrise.',
+                               'category':'nature','tags':['lake'],'status':'reviewed'})
+        def unexpected(path):
+            raise AssertionError('Reviewed metadata must be reused')
+        self.scan(); j=self.worker(unexpected)
+        job=h.start(j,confirmed=True,limit=1)['job']; self.wait_state(job)
+        p.write_bytes(original)
+        h.invalidate(self.cat)
+        data=self.scan()
+        self.assertEqual(data['items'][0]['state'],'reappeared')
+        with self.assertRaises(ValueError): h.start(j,confirmed=True,limit=1)
+        self.assertEqual(p.read_bytes(),original)
+
+    def test_shutdown_pauses_with_pending_items(self):
+        self.image('a.jpg'); self.image('b.jpg')
+        entered, release = threading.Event(), threading.Event()
+        def classify(path):
+            entered.set(); release.wait(5)
+            return result(),'test'
+        self.scan(); j=self.worker(classify)
+        job=h.start(j,confirmed=True,limit=2)['job']
+        self.assertTrue(entered.wait(5))
+        j.stop.set(); release.set()
+        self.wait_state(job,('paused',))
+        self.assertTrue((self.root/'b.jpg').exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

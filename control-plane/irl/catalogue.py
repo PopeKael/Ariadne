@@ -213,6 +213,24 @@ _schema_objects = set(re.findall(r'CREATE (?:VIRTUAL )?(?:TABLE|INDEX|TRIGGER|VI
 _schema_objects.update(('assets_browse_date', 'assets_browse_created', 'assets_browse_title'))
 
 
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS historical_items(
+ path_key TEXT PRIMARY KEY, source TEXT NOT NULL, asset_id TEXT,
+ state TEXT NOT NULL, destination TEXT, error TEXT NOT NULL DEFAULT '',
+ job_id TEXT, updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS historical_moves(
+ id TEXT PRIMARY KEY, path_key TEXT UNIQUE NOT NULL, asset_id TEXT NOT NULL,
+ destination TEXT NOT NULL, stage TEXT NOT NULL, sha256 TEXT NOT NULL,
+ state TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS historical_acceptance(
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), job_id TEXT NOT NULL,
+ accepted TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS historical_sessions(
+ id TEXT PRIMARY KEY, job_id TEXT NOT NULL, started REAL NOT NULL, ended REAL);
+"""
+_schema_objects.update(('historical_items','historical_moves','historical_acceptance','historical_sessions'))
+
+
 class Catalogue:
     def __init__(self, data, roots):
         started = time.perf_counter()
@@ -411,8 +429,11 @@ class Catalogue:
         ident = item['id']
         if item.get('unchanged'): return ident
         if item['existing']:
+            old = db.execute('SELECT metadata FROM assets WHERE id=?', (ident,)).fetchone()
+            # Preserve earlier source evidence and provenance during verification.
+            metadata = dict(item['metadata'], **json.loads(old['metadata'])) if old else item['metadata']
             db.execute("UPDATE assets SET sha256=?,size=?,mtime_ns=?,width=?,height=?,format=?,metadata=?,status=CASE WHEN ? AND status='unverified' THEN 'indexed' WHEN ? THEN status ELSE 'needs_review' END WHERE id=?",
-                       (item['sha'], item['size'], item['mtime'], item['width'], item['height'], item['fmt'], dump(item['metadata']), item['provisional'], item['provisional'], ident))
+                       (item['sha'], item['size'], item['mtime'], item['width'], item['height'], item['fmt'], dump(metadata), item['provisional'], item['provisional'], ident))
             if not item['provisional']: db.execute('DELETE FROM suggestions WHERE asset_id=?', (ident,))
         else:
             db.execute('INSERT INTO assets(id,root,path,path_key,sha256,size,mtime_ns,width,height,format,title,metadata,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
