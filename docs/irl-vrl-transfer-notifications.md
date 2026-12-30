@@ -32,3 +32,24 @@ no schema migration or data restoration is required.
   [regression triage](REGRESSION-TRIAGE-2026-12-29.md)
   records 12 unresolved baseline or environment-dependent modules. Live browser
   activation requires the normal control-plane restart.
+
+## Return navigation and dismissal reliability · 30 December 2026
+
+IRL includes its current page in the VRL return parameter. VRL accepts only
+same-origin IRL or Create pages, carries the parameter through character
+navigation, and displays **Back to Ariadne** in the library and review dialogs.
+Direct Ariadne VRL visits return to Create. Standalone VRL continues without
+the return control. The link opens in the top-level window when embedded.
+
+The existing API already returned `Cache-Control: no-store`, and a read-only
+catalogue inspection found the reported transfer acknowledgement persisted.
+The UI previously waited for a second GET after a successful dismissal. A
+failed or superseded refresh could leave the card visible. It now removes the
+card on successful POST, rejects stale results and explicitly bypasses browser
+cache for receipt reads. Failed writes remain visible for retry. The exact
+cause of the three live attempts could not be established from the stored data.
+
+An isolated browser run opened a transfer, visited Characters and a profile,
+returned to the originating inbox, dismissed once and confirmed absence after
+reload. It used temporary catalogues and the Ariadne VRL proxy. No production
+assets or acknowledgements were changed during testing.

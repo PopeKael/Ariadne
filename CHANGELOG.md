@@ -4,6 +4,8 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ## [Unreleased]
 
+- Added return navigation from hosted VRL and made successful transfer dismissals immediately visible.
+
 - Added persistent dismissal and refresh of completed IRL-to-VRL transfer notifications.
 
 ### 29 December 2026 — Regression investigation

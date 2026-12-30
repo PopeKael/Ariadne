@@ -85,6 +85,7 @@ const pageSize=40;
 function notice(s=''){ $('notice').textContent=s; }
 async function request(path, body, timeout=body===undefined?15000:30000){
  const options={signal:AbortSignal.timeout(timeout)};
+ if(path==='transfers')options.cache='no-store';
  if(body!==undefined)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
  const r=await fetch(api+path,options);
  if(!r.headers.get('content-type')?.toLowerCase().includes('application/json'))
@@ -376,7 +377,12 @@ async function monitorAnalysis(id){
   monitorTimer=setTimeout(()=>monitorAnalysis(id),4000);
  }
 }
-let transferRunning=false,transferRefresh=0;
+let transferRunning=false,transferRefresh=0,transferRows=[];
+const dismissedTransfers=new Set(),dismissingTransfers=new Set();
+function transferReturnUrl(id){
+ const params=new URLSearchParams({asset:id,returnTo:location.pathname+location.search});
+ return '/vrl/?'+params.toString();
+}
 async function importImages(ids){
  if(!ids.length||ids.length>100)throw Error('Select between 1 and 100 images.');
  if(!confirm('Copy '+ids.length+' original image(s) to VRL for review?'))return;
@@ -397,16 +403,32 @@ async function loadTransferReceipts(){
  const serial=++transferRefresh;
  const rows=await request('transfers');
  if(serial!==transferRefresh||transferRunning)return;
- $('transfer-receipts').hidden=!rows.length;
+ transferRows=rows.filter(r=>!dismissedTransfers.has(r.receipt_id));
+ renderTransferReceipts();
+}
+function renderTransferReceipts(){
+ const visible=transferRows;
+ $('transfer-receipts').hidden=!visible.length;
  const box=$('transfer-list');box.replaceChildren();
- for(const r of rows){const row=el('p',r.title+' · '+(r.duplicate?'Already in VRL; existing metadata retained':'Transferred')+' · '+r.created+' ');
+ for(const r of visible){const row=el('p',r.title+' · '+(r.duplicate?'Already in VRL; existing metadata retained':'Transferred')+' · '+r.created+' ');
   const dismiss=el('button','Dismiss');dismiss.type='button';
+  dismiss.disabled=dismissingTransfers.has(r.receipt_id);
   dismiss.onclick=safe(async()=>{
-   dismiss.disabled=true;
-   try{await request('transfers/'+r.receipt_id+'/dismiss',{});await loadTransferReceipts();}
-   finally{dismiss.disabled=false;}
+   if(dismissingTransfers.has(r.receipt_id))return;
+   dismissingTransfers.add(r.receipt_id);dismiss.disabled=true;
+   try{
+    await request('transfers/'+r.receipt_id+'/dismiss',{});
+    dismissedTransfers.add(r.receipt_id);++transferRefresh;
+    transferRows=transferRows.filter(item=>item.receipt_id!==r.receipt_id);
+    renderTransferReceipts();
+    // The write is durable. A refresh may update other receipts independently.
+    void loadTransferReceipts().catch(()=>{});
+   }finally{
+    dismissingTransfers.delete(r.receipt_id);dismiss.disabled=false;
+    if(!dismissedTransfers.has(r.receipt_id))renderTransferReceipts();
+   }
   });
-  row.append(link('Open in VRL','/vrl/?asset='+encodeURIComponent(r.vrl_id)),' ',dismiss);box.append(row);}
+  row.append(link('Open in VRL',transferReturnUrl(r.vrl_id)),' ',dismiss);box.append(row);}
 }
 $('import-selected').onclick=safe(()=>importImages([...selected]));
 async function appendNextFilingTask(target,continueAction=false){
