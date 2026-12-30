@@ -76,8 +76,11 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <button id="historical-full" class="primary" disabled>Start Processing</button>
 <button id="historical-stop" disabled>Stop after current image</button>
 <button id="historical-resume" disabled>Resume</button>
+<button id="historical-recover" disabled>Recover selected exceptions</button>
+<button id="historical-accept" disabled>Accept controlled sample</button>
 <button id="historical-refresh">Rescan archive root</button>
 </div>
+<label>Historical status <select id="historical-filter"><option value="">All</option><option value="pending">Pending</option><option value="exception">Exceptions</option><option value="failure">Failures</option></select></label>
 <p>Start Processing authorises continuous verified filing of eligible historical root images only. Inbox filing remains separately authorised.</p>
 <p id="historical-progress" role="status" aria-live="polite"></p>
 <progress id="historical-bar" hidden></progress>
@@ -85,7 +88,7 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <details><summary>Validation tools</summary>
 <p>Select up to 10 images in the gallery below for a controlled subset. With no selection, the first 10 eligible images are used.</p>
 <button id="historical-sample" disabled>Start controlled subset</button>
-<button id="historical-accept" disabled>Record subset acceptance</button></details>
+</details>
 </section>
 <section id="transfer-receipts" class="panel" hidden><h2>VRL transfers</h2><div id="transfer-list" role="status" aria-live="polite"></div></section>
 <section id="batch-results" class="panel" hidden><h2>Selected filing workflow</h2>

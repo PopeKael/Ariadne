@@ -595,7 +595,7 @@ class Catalogue:
         return {'state':'extracted','technical':technical,'source':facts}
 
     def search(self, q='', root='', status='', category='', offset=0, limit=40, sort='newest', compact=False,
-               asset_type='', origin='', historical_names=None, historical=False):
+               asset_type='', origin='', historical_names=None, historical=False, historical_state=''):
         orders = {
             'newest': 'a.image_date DESC,a.id DESC',
             'oldest': 'a.image_date ASC,a.id ASC',
@@ -613,6 +613,14 @@ class Catalogue:
         if historical_names is not None:
             where.append('a.path_key IN (SELECT value FROM json_each(?))')
             args.append(dump([name.casefold() for name in historical_names]))
+        if historical_state:
+            if not historical or historical_state not in ('pending','exception','failure'):
+                raise ValueError('Invalid historical state.')
+            if historical_state == 'pending':
+                where.append("a.path_key NOT IN (SELECT path_key FROM historical_items WHERE state<>'pending')")
+            else:
+                where.append('a.path_key IN (SELECT path_key FROM historical_items WHERE state=?)')
+                args.append(historical_state)
         if root == 'inbox' and not status:
             where.append("EXISTS(SELECT 1 FROM asset_lifecycle w WHERE w.id=a.id AND w.state<>'filed')")
         for col, val in [('root', root), ('status', status)]:

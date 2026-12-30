@@ -35,26 +35,38 @@ historical controls require their own explicit authorisation and do not change
    verified in the background. Selection and processing wait for verification.
 2. Select **Start Processing** to authorise continuous historical filing.
    Optional validation tools can run a controlled subset for development checks.
-   Production processing requires no subset acceptance.
+   Normal production starts require no recurring subset acceptance. A full job
+   paused by the incident recovery safeguard requires acceptance of a completed
+   recovery sample before it can be resumed.
 3. Stop after the current image when needed. Resume explicitly after a stop
    or host restart. Installation never starts a full job.
-4. Review held images through the catalogue link. Return a resolved exception
-   or failure to the queue for a later authorised run. A reappeared source
-   requires manual inspection and is never automatically removed.
+4. Review held images through the catalogue link. Select up to ten exceptions
+   or failures in the gallery and use **Recover selected exceptions** to retry
+   using saved analysis. A reappeared source requires manual inspection and is
+   never automatically removed.
 
 The displayed rate uses active session time, excluding pauses. ETA applies to
 the current job and includes held items in the processed count. Discovery
-refreshes periodically and after explicit refresh. The remaining counter
+refreshes automatically. The remaining counter
 excludes held exceptions and failures, which are counted separately.
 
 ## Safety and recovery
 
 The policy reuses complete reviewed metadata and saved suggestions or
 enrichments before requesting local vision. New inference uses the existing
-GPU admission and model lease. Automatic approval requires an enabled,
-non-Other category and passing the existing configured semantic checks.
+GPU admission and model lease. Historical approval uses the Inbox hard quality
+checks. Origin uncertainty is retained in the metadata and audit record.
+Where concerns exist, the proposed subject must be supported by both the
+description and tags, with higher confidence than competing categories.
+An Other suggestion can be mapped to Nature/Animals only with this evidence.
 Confidence is a model heuristic. Ambiguity and processing failures are
-persisted and processing continues. Resource denial pauses the job.
+persisted and processing continues. Resource denial pauses the job. An
+unfinished filing journal pauses processing for recovery.
+
+Stop is persisted and checked under the same database write lock used to claim
+the next item. The interface immediately displays Stopping. The current
+transaction finishes before the worker records the paused boundary. Resume
+requires an explicit action. See [the production recovery report](HISTORICAL-RECOVERY-2026-12-30.md).
 
 The existing filing policy selects the category/year destination. The
 historical path preserves the physical filename, including legacy names.
@@ -77,11 +89,8 @@ revision. A pre-move catalogue backup alone does not reverse file moves.
 
 Focused tests cover scope, authorization, saved metadata, conflict protection,
 failure continuation, resource pause, stop/resume, restart recovery, interrupted
-publication and catalogue integrity. The internal-browser preview used synthetic
-images. Three temporary copies of reviewed real records filed with matching
-hashes and SQLite integrity. Three separate temporary copies were analysed
-through the admitted Ariadne adapter and all were held for review. No live
-archive files or production catalogue rows were changed during these checks.
+publication and catalogue integrity. The production recovery report records
+the controlled live sample and its hash and catalogue checks.
 
 ```powershell
 python -B -m unittest discover -s tests -p test_irl_historical.py -v

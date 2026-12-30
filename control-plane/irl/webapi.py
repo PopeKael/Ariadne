@@ -95,10 +95,11 @@ def dispatch(method, url, body=None, importer=None):
     started = time.perf_counter()
     path = urlsplit(url).path
     kind = ('thumbnail' if path.endswith('/thumbnail') else
+            'historical-stop' if method == 'POST' and re.fullmatch(rf'/irl/api/v1/historical/{ID}/stop', path) else
             'filing-plan' if path.endswith('/filing-plan') else
             'assets' if path == '/irl/api/v1/assets' else
             'page' if path == '/image-reference-library' else 'other')
-    traced = kind in ('assets', 'filing-plan', 'page')
+    traced = kind in ('assets', 'filing-plan', 'page', 'historical-stop')
     if traced: diagnostic('request-start', kind=kind, method=method)
     try:
         result = _dispatch(method, url, body, importer)
@@ -138,7 +139,7 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'POST' and path == '/irl/api/v1/historical/start':
         from .historical import start
         result = start(jobs,confirmed=body.get('confirmed') is True,full=body.get('full') is True,
-                       limit=body.get('limit',10),names=body.get('names'))
+                       limit=body.get('limit',10),names=body.get('names'),recover=body.get('recover') is True)
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/historical/({ID})/(stop|resume|accept)',path)):
         from .historical import action, accept
         result = (accept(cat,m[1],body.get('confirmed') is True) if m[2]=='accept' else
@@ -162,7 +163,7 @@ def _dispatch(method, url, body=None, importer=None):
                 scanning = True
             else:
                 names = scan['names']
-        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1', get('asset_type'), get('origin'), names, historical)
+        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1', get('asset_type'), get('origin'), names, historical, get('historical_state'))
         if scanning: result['scanning'] = True
     elif method == 'GET' and path == '/irl/api/v1/taxonomy':
         result = cat.taxonomy()

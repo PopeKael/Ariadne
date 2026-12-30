@@ -249,14 +249,16 @@ class Jobs:
                 try:
                     self.catalogue.ensure_historical_schema()
                     with stage('jobs.restart_recovery', 250), self.catalogue.connect() as db:
+                        db.execute("""UPDATE job_items SET state='pending' WHERE state='running'
+                          AND job_id IN (SELECT id FROM jobs WHERE state IN ('running','stopping'))""")
+                        db.execute("""UPDATE historical_items SET state='pending' WHERE state='processing'
+                          AND job_id IN (SELECT id FROM jobs WHERE state IN ('running','stopping'))""")
                         db.execute("""UPDATE historical_sessions SET ended=max(started,coalesce(
                           (SELECT cast(strftime('%s',updated) AS REAL) FROM jobs WHERE id=job_id),started))
                           WHERE ended IS NULL""")
                         db.execute("""UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.'
                           WHERE kind='historical' AND state IN ('queued','running','stopping')""")
                         db.execute("UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.' WHERE state='running'")
-                        db.execute("UPDATE job_items SET state='pending' WHERE state='running'")
-                        db.execute("UPDATE historical_items SET state='pending' WHERE state='processing'")
                     break
                 except sqlite3.OperationalError as exc:
                     if not any(word in str(exc).lower() for word in ('locked', 'busy')): raise
@@ -309,6 +311,8 @@ class Jobs:
                         with self.catalogue.connect() as db:
                             for old in db.execute("SELECT id FROM jobs WHERE kind='classify' AND state='paused'"):
                                 if superseded(db,old['id'],'classify'): registry.forget('irl:'+old['id'])
+                elif final == 'paused' and job['kind']=='historical':
+                    self.publish(job['id'], job['kind'], root, 'warning', 'Paused at transaction boundary')
             except Exception as exc:
                 with self.catalogue.connect() as db:
                     changed = db.execute("UPDATE jobs SET state='paused',error=?,updated=? WHERE id=? AND state='running'",

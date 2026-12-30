@@ -52,6 +52,15 @@ def quality(item, data):
     return issues
 
 
+def quality_findings(item, data):
+    """Separate the same review concerns from hard blockers used by Inbox."""
+    concerns, blocking = [], []
+    for issue in quality(item, data):
+        (concerns if issue in ('Unresolved uncertainty requires review',
+                               'Classification uncertainty requires review') else blocking).append(issue)
+    return blocking, concerns
+
+
 def snapshot(item):
     d = item.get('details') or {}
     category, _, sub = str(item.get('category','')).partition('/')

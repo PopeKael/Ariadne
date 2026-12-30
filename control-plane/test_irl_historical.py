@@ -132,14 +132,56 @@ class HistoricalTests(unittest.TestCase):
         p=self.image('old.jpg'); sha=digest(p); ident=self.cat.index('archive',p.name)
         self.scan(); j=self.worker()
         with patch('irl.historical.remove_verified',side_effect=OSError('interrupted')):
-            job=h.start(j,confirmed=True,limit=1)['job']; self.wait_state(job)
+            job=h.start(j,confirmed=True,limit=1)['job']; self.wait_state(job,('paused',))
         self.assertTrue(p.exists())
-        self.assertEqual(self.scan()['counts']['failures'],1)
-        h.retry(self.cat,p.name,confirmed=True)
-        job=h.start(j,confirmed=True,limit=1)['job']; self.wait_state(job)
+        with self.cat.connect() as db:
+            self.assertNotEqual(db.execute('SELECT state FROM historical_moves').fetchone()[0],'cleaned')
+        h.action(j,job,'resume',confirmed=True); self.wait_state(job)
         self.assertFalse(p.exists())
         self.assertEqual(digest(self.cat.path('archive',self.cat.get(ident)['path'])),sha)
         self.assertEqual(self.scan()['counts']['filed'],1)
+
+    def test_subject_evidence_and_saved_exception_recovery(self):
+        p=self.image('puppy.jpg'); ident=self.cat.index('archive',p.name)
+        saved=dict(short_name='Puppy on couch', description='A puppy rests on a couch.',
+                   category='other',subcategory='pet',tags=['puppy','couch'],confidence=.7,
+                   uncertainty='The origin cannot be confirmed.',
+                   alternatives=[{'category':'food','confidence':.2}])
+        from irl.catalogue import dump,stamp
+        with self.cat.connect() as db:
+            db.execute('INSERT INTO suggestions VALUES(?,?,?,?)',(ident,dump(saved),'saved',stamp()))
+            db.execute("INSERT INTO historical_items(path_key,source,asset_id,state,error,updated) VALUES(?,?,?,'exception','old',?)",
+                       (p.name,p.name,ident,stamp()))
+        self.scan()
+        j=self.worker(lambda p: (_ for _ in ()).throw(AssertionError('Unexpected inference')))
+        job=h.start(j,confirmed=True,recover=True,names=[p.name])['job']; self.wait_state(job)
+        self.assertFalse(p.exists())
+        self.assertEqual(self.cat.get(ident)['category'],'nature/animals')
+        self.assertEqual(self.cat.get(ident)['suggestion'],saved)
+        bad=dict(saved,category='people',alternatives=[{'category':'places','confidence':.8}])
+        with self.assertRaises(h.ReviewRequired):
+            h.historical_decision(dict(title='Person',description='A person stands outside.',
+                category='people',tags=['person']),bad,self.cat.data,('people','nature'))
+
+    def test_stop_is_idempotent_and_full_resume_requires_new_sample(self):
+        self.image('a.jpg'); self.image('b.jpg'); self.scan()
+        entered, release=threading.Event(),threading.Event()
+        def classify(p):
+            entered.set(); release.wait(5); return result(),'test'
+        j=self.worker(classify)
+        job=h.start(j,confirmed=True,full=True)['job']
+        self.assertTrue(entered.wait(5))
+        self.assertEqual(h.action(j,job,'stop',confirmed=True)['state'],'stopping')
+        self.assertEqual(h.action(j,job,'stop',confirmed=True)['state'],'stopping')
+        release.set(); self.wait_state(job,('paused',))
+        self.assertEqual(h.action(j,job,'stop',confirmed=True)['state'],'paused')
+        # A pre-fix full job has no recovery acceptance marker.
+        from irl.catalogue import dump
+        with self.cat.connect() as db:
+            db.execute('UPDATE jobs SET request=? WHERE id=?',(dump({'root':'archive','full':True}),job))
+        with self.assertRaises(ValueError): h.action(j,job,'resume',confirmed=True)
+        with self.cat.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM job_items WHERE job_id=? AND state='running'",(job,)).fetchone()[0],0)
 
     def test_saved_analysis_reused_and_failure_does_not_block(self):
         p=self.image('a.jpg'); self.image('b.jpg')

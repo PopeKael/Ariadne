@@ -1,6 +1,7 @@
 """Operator-authorised, root-only archive processing using the IRL filing journal."""
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 import threading
@@ -19,6 +20,62 @@ _cache = {}
 
 class ReviewRequired(ValueError):
     pass
+
+
+_SUBJECT_TERMS = {
+    'people': r'person|people|woman|man|girl|boy|child|children|portrait|family',
+    'places': r'park|city|town|street|beach|building|landmark|garden|backyard|landscape|village|castle|monorail|roller coaster',
+    'nature': r'dog|dogs|puppy|puppies|cat|cats|kitten|bird|birds|animal|wildlife|tree|trees|flower|flowers|forest|mountain',
+    'food': r'food|meal|dish|fruit|vegetable|bread|cake|rice|coffee',
+    'documents': r'document|letter|page|form|certificate|book|text',
+    'receipts': r'receipt|invoice|payment',
+    'screenshots': r'screenshot|interface|dashboard|screen',
+    'technology': r'computer|device|technology|phone|circuit|machine|software',
+    'vehicles': r'car|vehicle|truck|motorcycle|bicycle|train|boat',
+}
+_ANIMALS = r'dog|dogs|puppy|puppies|cat|cats|kitten|bird|birds|animal|wildlife'
+
+
+def subject_supported(category, result):
+    """Require the proposed subject in both the factual description and tags."""
+    terms = _SUBJECT_TERMS.get(category)
+    if not terms: return False
+    pattern = re.compile(r'\b(?:' + terms + r')\b', re.I)
+    tags = result.get('tags') or []
+    return (isinstance(tags, list) and any(pattern.search(str(t)) for t in tags)
+            and bool(pattern.search(str(result.get('description') or ''))))
+
+
+def historical_decision(fields, result, data, subjects):
+    """Apply Inbox hard checks and distinguish subject evidence from origin doubts."""
+    from .semantic import quality_findings
+    fields = dict(fields)
+    category = fields.get('category', '').split('/')[0]
+    proposed_category = result.get('category')
+    mapped = False
+    if category == 'other' or proposed_category == 'other':
+        tags = ' '.join(str(t) for t in result.get('tags', []))
+        animal = re.compile(r'\b(?:' + _ANIMALS + r')\b', re.I)
+        if not (animal.search(tags) and animal.search(str(result.get('description') or ''))):
+            raise ReviewRequired('Classification requires operator review.')
+        category = 'nature'
+        fields['category'] = 'nature/animals'
+        mapped = True
+    if category not in subjects or category == 'other' or (not mapped and category != proposed_category):
+        raise ReviewRequired('Classification requires operator review.')
+    confidence = result.get('confidence')
+    if not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+        raise ReviewRequired('Classification confidence is invalid.')
+    blocking, concerns = quality_findings(dict(fields, status='needs_review', suggestion=result), data)
+    if blocking: raise ReviewRequired('Semantic review required: ' + '; '.join(blocking))
+    if concerns or mapped:
+        alternatives = result.get('alternatives') or []
+        scores = [a.get('confidence') for a in alternatives if isinstance(a, dict)
+                  and isinstance(a.get('confidence'), (int, float))
+                  and a.get('category') not in (category, proposed_category)]
+        if not subject_supported(category, result) or not scores or confidence <= max(scores):
+            raise ReviewRequired('Subject classification remains ambiguous.')
+    return fields, {'concerns':concerns, 'subject_mapped':mapped, 'confidence':confidence}
 
 
 def root_name(name):
@@ -56,10 +113,10 @@ def _scan(cat):
             with cat.connect() as db:
                 existing = {r[0] for r in db.execute(
                     "SELECT path_key FROM assets WHERE root='archive' AND instr(path,'/')=0 AND instr(path,char(92))=0")}
-            for start in range(0, len(entries_found), 250):
+            missing = [(n,s) for n,s in entries_found if n.casefold() not in existing]
+            for start in range(0, len(missing), 250):
                 with cat.connect() as db:
-                    cat.inventory_batch(db, 'archive', [(n, s) for n, s in entries_found[start:start+250]
-                                                       if n.casefold() not in existing])
+                    cat.inventory_batch(db, 'archive', missing[start:start+250])
         names = [name for name, _ in entries_found]
         with _cache_lock:
             _cache[key] = {'names': sorted(names, key=str.casefold), 'at': time.monotonic()}
@@ -121,9 +178,20 @@ def inventory(cat, offset=0, limit=40, refresh=False):
                           'category': a['category'] if a else '',
                           'saved_analysis': bool(a and (a['suggested'] or a['enriched'])),
                           'error': (h or {}).get('error', '')})
+        candidate = db.execute("""SELECT j.id FROM jobs j WHERE j.kind='historical' AND j.state='completed'
+          AND coalesce(json_extract(j.request,'$.full'),0)=0 AND EXISTS
+          (SELECT 1 FROM historical_items h WHERE h.job_id=j.id AND h.state='filed')
+          AND j.created > coalesce((SELECT max(updated) FROM jobs WHERE kind='historical' AND state='paused'
+            AND json_extract(request,'$.full')=1 AND coalesce(json_extract(request,'$.recovery_accepted'),0)=0),'')
+          ORDER BY j.updated DESC LIMIT 1""").fetchone()
+        acceptance = db.execute("""SELECT a.job_id,a.accepted,j.updated FROM historical_acceptance a
+          JOIN jobs j ON j.id=a.job_id WHERE a.singleton=1 AND j.state='completed'""").fetchone()
         job = dict(current) if current else None
         if job:
-            job['full'] = bool(json.loads(job.pop('request')).get('full'))
+            request = json.loads(job.pop('request'))
+            job['full'] = bool(request.get('full'))
+            job['resume_ready'] = (not job['full'] or bool(request.get('recovery_accepted'))
+                or bool(acceptance and acceptance['accepted'] > job['updated'] and acceptance['updated'] > job['updated']))
             job['filed'] = db.execute("SELECT count(*) FROM historical_items WHERE job_id=? AND state='filed'",
                                      (job['id'],)).fetchone()[0]
             job['counts'] = dict(db.execute('SELECT state,count(*) FROM job_items WHERE job_id=? GROUP BY state', (job['id'],)))
@@ -140,10 +208,12 @@ def inventory(cat, offset=0, limit=40, refresh=False):
                 job['results'] = [dict(r) for r in db.execute("""SELECT source,asset_id,state,destination,error
                   FROM historical_items WHERE job_id=? ORDER BY source LIMIT ?""", (job['id'],SAMPLE_LIMIT))]
         return {'counts': counts, 'items': items[max(0, offset):max(0, offset)+min(100, max(1, limit))],
-                'total': len(items), 'accepted': bool(accepted), 'job': job, 'sample_limit': SAMPLE_LIMIT}
+                'total': len(items), 'accepted': bool(accepted), 'job': job, 'sample_limit': SAMPLE_LIMIT,
+                'acceptance_candidate': candidate['id'] if candidate else None,
+                'accepted_candidate': acceptance['job_id'] if acceptance else None}
 
 
-def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None):
+def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None, recover=False):
     cat = jobs.catalogue
     if not confirmed or not jobs.allow_writes:
         raise ValueError('Explicit historical archive authorisation and archive writes are required.')
@@ -158,9 +228,13 @@ def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None):
     ident = str(uuid.uuid4())
     with cat.connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        if db.execute("SELECT 1 FROM jobs WHERE kind='historical' AND state IN ('queued','running','stopping','paused') LIMIT 1").fetchone():
+        active = db.execute("SELECT state FROM jobs WHERE kind='historical' AND state IN ('queued','running','stopping','paused')").fetchall()
+        if active and not (recover and not full and names and all(r['state']=='paused' for r in active)):
             raise ValueError('Resume or finish the existing historical job first.')
-        blocked = {r[0] for r in db.execute("SELECT path_key FROM historical_items WHERE state IN ('filed','exception','failure')")}
+        if recover and (full or not isinstance(names,list) or not 1 <= len(names) <= SAMPLE_LIMIT):
+            raise ValueError('Recovery requires up to ten explicitly selected exceptions.')
+        blocked = {r[0] for r in db.execute("SELECT path_key FROM historical_items WHERE state IN ('filed','exception','failure')"
+                    if not recover else "SELECT path_key FROM historical_items WHERE state NOT IN ('exception','failure')")}
         eligible = [n for n in scan['names'] if n.casefold() not in blocked]
         if names is not None:
             if full or not isinstance(names,list) or not 1 <= len(names) <= SAMPLE_LIMIT or any(not root_name(n) for n in names):
@@ -170,8 +244,15 @@ def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None):
             if len(eligible)!=len(selected): raise ValueError('The selected images are no longer eligible.')
         elif not full: eligible = eligible[:limit]
         if not eligible: raise ValueError('No eligible root images remain.')
+        if recover:
+            for name in eligible:
+                previous = db.execute("SELECT state,error,job_id FROM historical_items WHERE path_key=?", (name.casefold(),)).fetchone()
+                if not previous or previous['state'] not in ('exception','failure'):
+                    raise ValueError('Recovery requires a persisted exception or failure.')
+                cat.event(db, 'historical_recovery_requested', None, {'source':name,'previous':dict(previous)})
         db.execute('INSERT INTO jobs(id,kind,state,request,created,updated) VALUES(?,?,?,?,?,?)',
-                   (ident, 'historical', 'queued', dump({'root':'archive','full':bool(full)}), stamp(), stamp()))
+                   (ident, 'historical', 'queued', dump({'root':'archive','full':bool(full),
+                                                       'recovery_accepted':bool(full)}), stamp(), stamp()))
         db.executemany('INSERT INTO job_items(job_id,item) VALUES(?,?)', ((ident,n) for n in eligible))
         db.executemany("""INSERT INTO historical_items(path_key,source,state,job_id,updated)
           VALUES(?,?,'pending',?,?) ON CONFLICT(path_key) DO UPDATE SET
@@ -189,15 +270,28 @@ def action(jobs, ident, action, confirmed=False):
         db.execute('BEGIN IMMEDIATE')
         row = db.execute("SELECT * FROM jobs WHERE id=? AND kind='historical'", (ident,)).fetchone()
         if not row: raise ValueError('Historical job not found.')
+        if action == 'stop' and row['state'] in ('stopping','paused'):
+            return {'state':row['state']}
         if action == 'stop' and row['state'] in ('queued','running'):
             state = 'stopping' if row['state']=='running' else 'paused'
         elif action == 'resume' and row['state']=='paused':
             if not jobs.allow_writes or jobs.classifier is None:
                 raise ValueError('Historical processing is unavailable.')
+            if db.execute("SELECT 1 FROM jobs WHERE kind='historical' AND id<>? AND state IN ('queued','running','stopping')", (ident,)).fetchone():
+                raise ValueError('Another historical job is active.')
+            request = json.loads(row['request'])
+            if request.get('full') and not request.get('recovery_accepted'):
+                acceptance = db.execute("""SELECT a.accepted,j.updated FROM historical_acceptance a
+                    JOIN jobs j ON j.id=a.job_id WHERE a.singleton=1 AND j.state='completed'""").fetchone()
+                if not acceptance or acceptance['accepted'] <= row['updated'] or acceptance['updated'] <= row['updated']:
+                    raise ValueError('Accept a completed controlled recovery sample before resuming the full archive.')
+                request['recovery_accepted'] = True
+                db.execute('UPDATE jobs SET request=? WHERE id=?', (dump(request),ident))
             state = 'queued'
         else: raise ValueError('Historical job cannot be changed in this state.')
         db.execute('UPDATE jobs SET state=?,updated=?,error=? WHERE id=?',
                    (state, stamp(), 'Stopped by operator.' if state=='paused' else '', ident))
+        cat.event(db, 'historical_' + action + '_requested', None, {'job':ident,'state':state})
     jobs.wake.set()
     return {'state':state}
 
@@ -206,10 +300,14 @@ def accept(cat, ident, confirmed=False):
     if not confirmed: raise ValueError('Explicit operator acceptance is required.')
     with cat.connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        job = db.execute("SELECT state,request FROM jobs WHERE id=? AND kind='historical'", (ident,)).fetchone()
+        job = db.execute("SELECT state,request,created FROM jobs WHERE id=? AND kind='historical'", (ident,)).fetchone()
         filed = db.execute("SELECT count(*) FROM historical_items WHERE job_id=? AND state='filed'", (ident,)).fetchone()[0]
         if not job or job['state']!='completed' or json.loads(job['request']).get('full') or not filed:
             raise ValueError('Accept a completed controlled subset with at least one verified filing.')
+        for held in db.execute("SELECT request,updated FROM jobs WHERE kind='historical' AND state='paused'"):
+            request = json.loads(held['request'])
+            if request.get('full') and not request.get('recovery_accepted') and job['created'] <= held['updated']:
+                raise ValueError('Accept a controlled sample run after the full job was paused.')
         db.execute('INSERT OR REPLACE INTO historical_acceptance VALUES(1,?,?)', (ident,stamp()))
     return {'accepted': True}
 
@@ -325,15 +423,7 @@ def process_item(jobs, name):
                 cat.event(db,'historical_suggested',ident,{'model':model})
         if not isinstance(result,dict): raise ReviewRequired('No usable saved analysis.')
         fields = candidate(dict(item, status='needs_review'), result)
-        proposed = dict(item, **fields, status='needs_review', suggestion=result)
-        category = fields['category'].split('/')[0]
-        confidence = result.get('confidence')
-        if category not in cat.taxonomy()['subjects'] or category=='other' or category != result.get('category'):
-            raise ReviewRequired('Classification requires operator review.')
-        if not isinstance(confidence,(int,float)) or not 0 <= confidence <= 1:
-            raise ReviewRequired('Classification confidence is invalid.')
-        issues = quality(proposed,cat.data)
-        if issues: raise ReviewRequired('Semantic review required: ' + '; '.join(issues))
+        fields, decision = historical_decision(fields, result, cat.data, cat.taxonomy()['subjects'])
         # Keep existing field provenance and label only changed fields as policy approval.
         details = dict(fields['details'])
         provenance = dict(item.get('details',{}).get('field_provenance',{}))
@@ -357,7 +447,7 @@ def process_item(jobs, name):
                        (fields['title'],fields['description'],fields['category'],dump(fields['tags']),ident))
             store_details(db,ident,details)
             cat.event(db,'historical_approved',ident,{'before':{k:item[k] for k in ('title','description','category','tags')},
-                      'policy_version':1,'confidence':confidence,'after':fields})
+                      'policy_version':2,'decision':decision,'after':fields})
         item = cat.get(ident)
     # Preserve the original physical filename, including legacy names.
     plan = filing_proposal(cat,item,item.get('details'),source_root='archive',preserve_filename=True)
@@ -378,8 +468,12 @@ def process(jobs, ident):
 
 def _process(jobs, ident):
     cat = jobs.catalogue
+    with cat.connect() as db:
+        done,total = db.execute("SELECT coalesce(sum(state IN ('done','error')),0),count(*) FROM job_items WHERE job_id=?", (ident,)).fetchone()
     while not jobs.stop.is_set():
         with cat.connect() as db:
+            # Serialize state checking and claiming with the stop transaction.
+            db.execute('BEGIN IMMEDIATE')
             state = db.execute('SELECT state FROM jobs WHERE id=?', (ident,)).fetchone()[0]
             if state != 'running': break
             row = db.execute("SELECT item FROM job_items WHERE job_id=? AND state='pending' ORDER BY item LIMIT 1", (ident,)).fetchone()
@@ -387,32 +481,53 @@ def _process(jobs, ident):
             name = row[0]
             db.execute("UPDATE job_items SET state='running' WHERE job_id=? AND item=?", (ident,name))
             db.execute("UPDATE historical_items SET state='processing',updated=? WHERE path_key=?", (stamp(),name.casefold()))
-            done,total = db.execute("SELECT coalesce(sum(state IN ('done','error')),0),count(*) FROM job_items WHERE job_id=?", (ident,)).fetchone()
+        with cat.connect() as db:
+            state = db.execute('SELECT state FROM jobs WHERE id=?', (ident,)).fetchone()[0]
+        if state != 'running' or jobs.stop.is_set():
+            with cat.connect() as db:
+                db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND item=?", (ident,name))
+                db.execute("UPDATE historical_items SET state='pending',updated=? WHERE path_key=? AND state='processing'",
+                           (stamp(),name.casefold()))
+            break
         jobs.publish(ident,'historical','archive','working','Processing ' + name,done,total)
         try:
             from operation_state import reporting
             with reporting(lambda state, stage, message: jobs.publish(ident,'historical','archive',state,stage,done,total,message)):
                 process_item(jobs,name)
             status, error = 'done', ''
-        except ReviewRequired as exc:
-            status, error = 'error', str(exc)
-            _problem(cat,name,'exception',error)
         except Exception as exc:
             error = str(exc)[:1000]
-            if any(term in error.lower() for term in ('gpu admission','gpu work is paused','rust host','residency',
+            with cat.connect() as db:
+                incomplete = db.execute("SELECT state FROM historical_moves WHERE path_key=? AND state<>'cleaned'",
+                                        (name.casefold(),)).fetchone()
+                if incomplete:
+                    db.execute("UPDATE job_items SET state='pending',error=? WHERE job_id=? AND item=?", (error,ident,name))
+                    db.execute("UPDATE historical_items SET state='pending',error=?,updated=? WHERE path_key=?",
+                               (error,stamp(),name.casefold()))
+                    db.execute("UPDATE jobs SET state='paused',error=?,updated=? WHERE id=?",
+                               ('Filing recovery required: '+error,stamp(),ident))
+                    cat.event(db, 'historical_recovery_paused', None, {'job':ident,'stage':incomplete['state']})
+                    return
+            if isinstance(exc, ReviewRequired):
+                status = 'error'
+                _problem(cat,name,'exception',error)
+            elif any(term in error.lower() for term in ('gpu admission','gpu work is paused','rust host','residency',
                     'calibrat','resource admission','resource unavailable','lease denied')):
                 with cat.connect() as db:
                     db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND item=?", (ident,name))
                     db.execute("UPDATE historical_items SET state='pending',updated=? WHERE path_key=?", (stamp(),name.casefold()))
                     db.execute("UPDATE jobs SET state='paused',error=?,updated=? WHERE id=?", (error,stamp(),ident))
                 return
-            status = 'error'
-            _problem(cat,name,'failure',error)
+            else:
+                status = 'error'
+                _problem(cat,name,'failure',error)
         with cat.connect() as db:
             db.execute('UPDATE job_items SET state=?,error=? WHERE job_id=? AND item=?', (status,error,ident,name))
             db.execute('UPDATE jobs SET updated=? WHERE id=?', (stamp(),ident))
+        done += 1
     with cat.connect() as db:
-        db.execute("UPDATE jobs SET state='paused',error='Stopped by operator.',updated=? WHERE id=? AND state='stopping'", (stamp(),ident))
+        stopped = db.execute("UPDATE jobs SET state='paused',error='Stopped by operator.',updated=? WHERE id=? AND state='stopping'", (stamp(),ident)).rowcount
+        if stopped: cat.event(db, 'historical_stop_boundary', None, {'job':ident})
         if jobs.stop.is_set():
             db.execute("""UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.',updated=?
               WHERE id=? AND state='running'""", (stamp(),ident))
