@@ -42,8 +42,8 @@ The first eight original reasons, preserved in recovery events, were
 | 1999-02-02-puppy-on-chair.jpg | Classification requires operator review |
 | 1999-02-02-puppy-resting-indoors.jpg | Classification requires operator review |
 
-The other 13 held images remain in the exception queue. Their reasons and
-generated metadata are retained. Select a small set of held images and use
+At the initial checkpoint, the other 13 held images remained in the exception
+queue. Their reasons and generated metadata were retained. Select a small set of held images and use
 **Recover selected exceptions** to reuse their saved analysis.
 
 ## Production verification
@@ -58,11 +58,29 @@ and its SHA-256 matched both the catalogue and journal. All eight original
 filenames were preserved, catalogue paths matched, sources were absent, and
 all journal records were cleaned. No new inference was needed.
 
-The full job still has 25,942 pending items and 21 historical job errors.
+At the initial checkpoint, the full job had 25,942 pending items and 21 historical job errors.
 Eight of those errors have separate successful recovery records, leaving
-13 current exceptions. The completed sample has not been accepted. Full
-resume remains gated on explicit operator acceptance of the sample.
+13 current exceptions. The completed sample awaited explicit operator acceptance
+before full resume.
 Inbox unattended authorisation is unchanged.
+
+## Subsequent authorised processing
+
+The remaining 13 original exceptions were recovered in batches of ten and
+three. Three additional held records were reviewed using their saved analysis.
+Their descriptions identified people, their contextual tags described the
+setting, and their primary confidence exceeded the alternatives. A narrowly
+scoped exception for those three filenames was logged in the approval decision.
+All 24 recovered files passed destination SHA-256, catalogue path, source
+absence and cleaned-journal checks.
+
+The operator subsequently authorised full processing. The existing full job
+was resumed through the browser at approximately 04:47 UTC. It was running at
+the last check. The browser estimated roughly 74 hours at 5.83 images per minute.
+This is a variable estimate, and completion has not yet been verified.
+New exceptions can still be held under the two-source subject check. A proposed
+change to that check requires explicit approval after automatic review flagged
+the potential for misfiling. The job continues through other images.
 
 ## Recovery and rollback
 

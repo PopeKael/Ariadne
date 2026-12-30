@@ -162,6 +162,19 @@ class HistoricalTests(unittest.TestCase):
         with self.assertRaises(h.ReviewRequired):
             h.historical_decision(dict(title='Person',description='A person stands outside.',
                 category='people',tags=['person']),bad,self.cat.data,('people','nature'))
+        people=dict(short_name='People with trophy',
+                    description='Two individuals are smiling and holding a trophy.',
+                    category='people',tags=['trophy','smiling','indoors'],confidence=.7,
+                    uncertainty='The exact event is not identifiable.',
+                    alternatives=[{'category':'screenshots','confidence':.3}])
+        fields=dict(title='People with trophy',description=people['description'],
+                    category='people',tags=people['tags'])
+        with self.assertRaises(h.ReviewRequired):
+            h.historical_decision(fields,people,self.cat.data,('people','screenshots'))
+        approved,decision=h.historical_decision(fields,people,self.cat.data,
+            ('people','screenshots'),'1999-02-18-award-winners.jpg')
+        self.assertEqual(approved['category'],'people')
+        self.assertTrue(decision['subject_evidence_exception'])
 
     def test_stop_is_idempotent_and_full_resume_requires_new_sample(self):
         self.image('a.jpg'); self.image('b.jpg'); self.scan()

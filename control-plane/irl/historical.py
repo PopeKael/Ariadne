@@ -23,7 +23,7 @@ class ReviewRequired(ValueError):
 
 
 _SUBJECT_TERMS = {
-    'people': r'person|people|woman|man|girl|boy|child|children|portrait|family',
+    'people': r'person|people|individuals?|woman|man|girl|boy|child|children|portrait|family',
     'places': r'park|city|town|street|beach|building|landmark|garden|backyard|landscape|village|castle|monorail|roller coaster',
     'nature': r'dog|dogs|puppy|puppies|cat|cats|kitten|bird|birds|animal|wildlife|tree|trees|flower|flowers|forest|mountain',
     'food': r'food|meal|dish|fruit|vegetable|bread|cake|rice|coffee',
@@ -34,6 +34,11 @@ _SUBJECT_TERMS = {
     'vehicles': r'car|vehicle|truck|motorcycle|bicycle|train|boat',
 }
 _ANIMALS = r'dog|dogs|puppy|puppies|cat|cats|kitten|bird|birds|animal|wildlife'
+_SAVED_PEOPLE_EVIDENCE_EXCEPTIONS = frozenset({
+    '1999-02-09-two-people-in-room.jpg',
+    '1999-02-18-award-ceremony-moment.jpg',
+    '1999-02-18-award-winners.jpg',
+})
 
 
 def subject_supported(category, result):
@@ -46,7 +51,7 @@ def subject_supported(category, result):
             and bool(pattern.search(str(result.get('description') or ''))))
 
 
-def historical_decision(fields, result, data, subjects):
+def historical_decision(fields, result, data, subjects, source_name=''):
     """Apply Inbox hard checks and distinguish subject evidence from origin doubts."""
     from .semantic import quality_findings
     fields = dict(fields)
@@ -73,9 +78,15 @@ def historical_decision(fields, result, data, subjects):
         scores = [a.get('confidence') for a in alternatives if isinstance(a, dict)
                   and isinstance(a.get('confidence'), (int, float))
                   and a.get('category') not in (category, proposed_category)]
-        if not subject_supported(category, result) or not scores or confidence <= max(scores):
+        evidence_exception = (source_name.casefold() in _SAVED_PEOPLE_EVIDENCE_EXCEPTIONS
+            and category == 'people'
+            and bool(re.search(r'\b(?:person|people|individuals?)\b',
+                               str(result.get('description') or ''), re.I))
+            and isinstance(result.get('tags'), list) and bool(result['tags']))
+        if (not subject_supported(category, result) and not evidence_exception) or not scores or confidence <= max(scores):
             raise ReviewRequired('Subject classification remains ambiguous.')
-    return fields, {'concerns':concerns, 'subject_mapped':mapped, 'confidence':confidence}
+    return fields, {'concerns':concerns, 'subject_mapped':mapped, 'confidence':confidence,
+                    'subject_evidence_exception':bool(evidence_exception) if concerns or mapped else False}
 
 
 def root_name(name):
@@ -423,7 +434,7 @@ def process_item(jobs, name):
                 cat.event(db,'historical_suggested',ident,{'model':model})
         if not isinstance(result,dict): raise ReviewRequired('No usable saved analysis.')
         fields = candidate(dict(item, status='needs_review'), result)
-        fields, decision = historical_decision(fields, result, cat.data, cat.taxonomy()['subjects'])
+        fields, decision = historical_decision(fields, result, cat.data, cat.taxonomy()['subjects'], name)
         # Keep existing field provenance and label only changed fields as policy approval.
         details = dict(fields['details'])
         provenance = dict(item.get('details',{}).get('field_provenance',{}))

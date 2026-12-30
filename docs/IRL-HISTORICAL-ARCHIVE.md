@@ -58,6 +58,8 @@ GPU admission and model lease. Historical approval uses the Inbox hard quality
 checks. Origin uncertainty is retained in the metadata and audit record.
 Where concerns exist, the proposed subject must be supported by both the
 description and tags, with higher confidence than competing categories.
+Three explicitly identified historical records have a logged exception for
+people described in the text with contextual tags. All other checks still apply.
 An Other suggestion can be mapped to Nature/Animals only with this evidence.
 Confidence is a model heuristic. Ambiguity and processing failures are
 persisted and processing continues. Resource denial pauses the job. An
