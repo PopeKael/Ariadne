@@ -2,7 +2,7 @@
 
 The Historical Archive view processes image files directly inside the configured
 archive root. It never walks subdirectories and never enables Inbox automation.
-Browse to **Image Reference Library → Historical Archive**.
+Browse to **Photo Vault → Historical Archive**.
 
 ## Read-only baseline
 
@@ -13,8 +13,8 @@ Of these, 25,945 were indexed and 18 reviewed. Seventeen reviewed records met
 the current semantic quality checks and have usable categories. One reviewed
 record requires further attention. There were no saved classification suggestions.
 Two reviewed records had saved enrichments with confidence 0.7 and 0.8. Their
-reviewed metadata takes precedence when complete. Unreviewed suggestions below
-the historical threshold are held for review.
+reviewed metadata takes precedence when complete. Unreviewed suggestions that
+fail the configured semantic quality rules are held for review.
 
 The read-only audit can be repeated without decoding or changing files.
 
@@ -31,13 +31,13 @@ Archive writes and the existing local classifier must be available. The
 historical controls require their own explicit authorisation and do not change
 `allow_unattended` or Inbox cleanup settings.
 
-1. Inspect discovery and select up to ten root images. With no selection,
-   the first ten eligible images are used. Start the controlled subset.
-2. Inspect the results, destinations and catalogue records. Stop after the
-   current image when needed. Resume explicitly after a stop or host restart.
-3. Accept the completed subset only after verifying its results. At least one
-   verified filing is required. Starting the full archive remains a separate
-   explicit action. No full job is started by installation or acceptance.
+1. Open Historical Archive. Catalogue thumbnails appear while the root is
+   verified in the background. Selection and processing wait for verification.
+2. Select **Start Processing** to authorise continuous historical filing.
+   Optional validation tools can run a controlled subset for development checks.
+   Production processing requires no subset acceptance.
+3. Stop after the current image when needed. Resume explicitly after a stop
+   or host restart. Installation never starts a full job.
 4. Review held images through the catalogue link. Return a resolved exception
    or failure to the queue for a later authorised run. A reappeared source
    requires manual inspection and is never automatically removed.
@@ -52,7 +52,7 @@ excludes held exceptions and failures, which are counted separately.
 The policy reuses complete reviewed metadata and saved suggestions or
 enrichments before requesting local vision. New inference uses the existing
 GPU admission and model lease. Automatic approval requires an enabled,
-non-Other category, confidence of at least 0.95 and passing semantic checks.
+non-Other category and passing the existing configured semantic checks.
 Confidence is a model heuristic. Ambiguity and processing failures are
 persisted and processing continues. Resource denial pauses the job.
 
@@ -90,5 +90,5 @@ python -B scripts/verify_irl_historical.py --root '\\KStore\home\Photos\PhotoLib
 
 The verification script uses temporary copies. Its optional
 `--ariadne-control-plane D:/Downloads/Ariadne/control-plane` requests real
-admitted inference on up to three copies. Production subset acceptance and
-full processing remain operator actions after the normal control-plane restart.
+admitted inference on up to three copies. Start Processing remains an explicit
+operator action after the normal control-plane restart.

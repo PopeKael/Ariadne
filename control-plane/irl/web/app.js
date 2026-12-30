@@ -56,13 +56,13 @@ for(const id of ['category','review-category','allowed-category']){
  if(id==='review-category') $(id).append(new Option('Uncategorised',''));
  for(const c of categories) $(id).append(new Option(c,c));
 }
-const headings={browse:['Image Reference Library','Discover the archive and review incoming images.'],
+const headings={browse:['Photo Vault','Discover the archive and review incoming images.'],
  inbox:['Image Inbox','Inspect incoming files before filing.'],review:['Assisted review','Review suggested metadata and accept changes.'],
  jobs:['Processing jobs','Manage durable background jobs and resource admission.'],
- discover:['Discover from IRL','Select an archive image for a managed VRL copy.']};
+ discover:['Discover from Photo Vault','Select an archive image for a managed VRL copy.']};
 if(!headings[view]) location.replace(base);
 $('heading').textContent=headings[view][0]; $('subtitle').textContent=headings[view][1];
-if(view==='discover') $('kicker').textContent='VRL / DISCOVER FROM IRL';
+if(view==='discover') $('kicker').textContent='VRL / DISCOVER FROM PHOTO VAULT';
 async function browse(preserve=false){
  const serial=++browseRequest, q=filters();q.set('offset',offset);q.set('limit',pageSize);q.set('sort',$('sort').value);q.set('compact','1');
  if(controller)controller.abort();controller=new AbortController();

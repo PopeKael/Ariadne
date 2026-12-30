@@ -14,7 +14,7 @@ from operation_state import registry
 from .catalogue import Catalogue, measure, performance_metrics
 from .jobs import Jobs
 from .filing import plan_asset
-from .diagnostics import event as diagnostic
+from .diagnostics import event as diagnostic, stage
 
 WEB = Path(__file__).with_name('web')
 _instance = None
@@ -42,24 +42,36 @@ def configure(data, roots, classifier=None, allow_writes=False, allow_cleanup=Fa
 
 def instance():
     global _instance
+    waiting = time.perf_counter()
     with _lock:
         if _instance is None:
-            config_path = os.environ.get('ARIADNE_IRL_CONFIG')
-            default_data = Path('D:/AriadneData/irl') if os.name == 'nt' and Path('D:/').exists() else Path.home() / 'AriadneData' / 'irl'
-            if not config_path:
-                candidate = Path(os.environ.get('ARIADNE_IRL_DATA') or default_data) / 'config.json'
-                config_path = str(candidate) if candidate.is_file() else None
-            config = json.loads(Path(config_path).read_text(encoding='utf-8')) if config_path else {}
-            data = config.get('data') or os.environ.get('ARIADNE_IRL_DATA') or str(default_data)
-            roots = config.get('roots', {})
-            classifier = None
-            if _host_classifier:
-                classifier = _host_classifier
-            cat = Catalogue(data, roots)
-            _instance = cat, Jobs(cat, classifier, config.get('allow_archive_writes') is True,
+            diagnostic('stage', stage='instance.lock_wait', elapsed_ms=round((time.perf_counter()-waiting)*1000,2))
+            with stage('instance.initialize'):
+                return _create_instance()
+        elif (time.perf_counter()-waiting) > .25:
+            diagnostic('stage', stage='instance.lock_wait', elapsed_ms=round((time.perf_counter()-waiting)*1000,2))
+        return _instance
+
+
+def _create_instance():
+    global _instance
+    with stage('instance.configuration'):
+        config_path = os.environ.get('ARIADNE_IRL_CONFIG')
+        default_data = Path('D:/AriadneData/irl') if os.name == 'nt' and Path('D:/').exists() else Path.home() / 'AriadneData' / 'irl'
+        if not config_path:
+            candidate = Path(os.environ.get('ARIADNE_IRL_DATA') or default_data) / 'config.json'
+            config_path = str(candidate) if candidate.is_file() else None
+        config = json.loads(Path(config_path).read_text(encoding='utf-8')) if config_path else {}
+        data = config.get('data') or os.environ.get('ARIADNE_IRL_DATA') or str(default_data)
+        roots = config.get('roots', {})
+        classifier = _host_classifier
+    with stage('instance.catalogue'):
+        cat = Catalogue(data, roots)
+    with stage('instance.jobs'):
+        _instance = cat, Jobs(cat, classifier, config.get('allow_archive_writes') is True,
                                   config.get('allow_inbox_cleanup') is True,
                                   allow_unattended=config.get('allow_unattended') is True)
-        return _instance
+    return _instance
 
 
 def handles(path):
@@ -121,7 +133,8 @@ def _dispatch(method, url, body=None, importer=None):
                   'historical': bool(jobs.allow_writes and jobs.classifier and 'archive' in cat.roots)}
     elif method == 'GET' and path == '/irl/api/v1/historical':
         from .historical import inventory
-        result = inventory(cat,int(get('offset','0')),int(get('limit','40')),get('refresh')=='1')
+        result = (inventory(cat,int(get('offset','0')),int(get('limit','40')),get('refresh')=='1')
+                  if jobs.ready.is_set() else {'scanning':True,'stage':'Preparing historical queue'})
     elif method == 'POST' and path == '/irl/api/v1/historical/start':
         from .historical import start
         result = start(jobs,confirmed=body.get('confirmed') is True,full=body.get('full') is True,
@@ -136,7 +149,21 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'GET' and path == '/irl/api/v1/metrics':
         result = performance_metrics()
     elif method == 'GET' and path == '/irl/api/v1/assets':
-        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1', get('asset_type'), get('origin'))
+        names = None
+        historical = get('historical') == '1'
+        scanning = False
+        if historical:
+            from .historical import discovery
+            scan = discovery(cat) if jobs.ready.is_set() else {'scanning':True}
+            if scan.get('error'): raise ValueError(scan['error'])
+            if scan.get('scanning'):
+                if not jobs.ready.is_set():
+                    return 200, 'application/json', {'items':[],'total':0,'scanning':True}
+                scanning = True
+            else:
+                names = scan['names']
+        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1', get('asset_type'), get('origin'), names, historical)
+        if scanning: result['scanning'] = True
     elif method == 'GET' and path == '/irl/api/v1/taxonomy':
         result = cat.taxonomy()
     elif method == 'POST' and path == '/irl/api/v1/taxonomy':

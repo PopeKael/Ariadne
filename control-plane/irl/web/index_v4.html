@@ -1,5 +1,5 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Image Reference Library · Ariadne</title>
+<title>Photo Vault · Ariadne</title>
 <script>
 // Navigation-to-gallery measurements, available with ?perf=1.
 (() => {
@@ -49,8 +49,8 @@
 if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
  const p=new URLSearchParams(location.search);
  const view=p.get('view')||'browse';
- if(['browse','inbox'].includes(view)&&[...p.keys()].every(k=>['view','perf'].includes(k))){
-  const key='q=&category=&root='+(view==='inbox'?'inbox':'archive')+'&offset=0&limit=40&sort=newest&compact=1';
+ if(['browse','inbox','historical'].includes(view)&&[...p.keys()].every(k=>['view','perf'].includes(k))){
+  const key='q=&category=&root='+(view==='inbox'?'inbox':'archive')+(view==='historical'?'&historical=1':'')+'&offset=0&limit=40&sort=newest&compact=1';
   const controller=new AbortController();
   window.irlInitialPage={key,controller,promise:fetch('/irl/api/v1/assets?'+key,
    {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(12000)])}).catch(error=>({error}))};
@@ -59,7 +59,7 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 </script>
 <link rel="stylesheet" href="/page-shell.css"><link rel="stylesheet" href="/irl-ui.css"><link rel="stylesheet" href="/reference-viewer.css"></head>
 <body class="ariadne-page"><main class="shell"><a class="back" href="/create">← Back to Create</a>
-<div class="library-heading"><header><span class="kicker" id="kicker">CREATE / IMAGE REFERENCE LIBRARY</span><h1 id="heading">Image Reference Library</h1><p id="subtitle">Discover the archive and review incoming images.</p></header>
+<div class="library-heading"><header><span class="kicker" id="kicker">CREATE / PHOTO VAULT</span><h1 id="heading">Photo Vault</h1><p id="subtitle">Discover the archive and review incoming images.</p></header>
 <details class="activity-drawer" id="activity-drawer"><summary><span id="activity-caption">Library activity</span></summary><div class="activity-content">
 <section id="operation-panel" class="panel" aria-label="Library operations" hidden>
 <h2>Library activity</h2><div id="operation-list" role="status" aria-live="polite"></div></section>
@@ -73,20 +73,19 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <p>Only images directly in the archive root are eligible. Subdirectories and Inbox automation are excluded.</p>
 <p id="historical-counts" role="status"></p>
 <div class="actions">
-<button id="historical-sample" class="primary" disabled>Start controlled subset</button>
-<button id="historical-full" disabled>Start full archive</button>
+<button id="historical-full" class="primary" disabled>Start Processing</button>
 <button id="historical-stop" disabled>Stop after current image</button>
 <button id="historical-resume" disabled>Resume</button>
-<button id="historical-accept" disabled>Accept controlled subset</button>
-<button id="historical-refresh">Refresh discovery</button>
+<button id="historical-refresh">Rescan archive root</button>
 </div>
+<p>Start Processing authorises continuous verified filing of eligible historical root images only. Inbox filing remains separately authorised.</p>
 <p id="historical-progress" role="status" aria-live="polite"></p>
 <progress id="historical-bar" hidden></progress>
 <details id="historical-results" hidden><summary>Controlled subset results</summary><div id="historical-result-list"></div></details>
-<h3>Root images requiring processing</h3>
-<p>Select up to 10 images for a controlled subset. With no selection, the first 10 eligible images are used.</p>
-<div id="historical-items"></div>
-<div class="actions"><button id="historical-prev">Previous</button><span id="historical-page"></span><button id="historical-next">Next</button></div>
+<details><summary>Validation tools</summary>
+<p>Select up to 10 images in the gallery below for a controlled subset. With no selection, the first 10 eligible images are used.</p>
+<button id="historical-sample" disabled>Start controlled subset</button>
+<button id="historical-accept" disabled>Record subset acceptance</button></details>
 </section>
 <section id="transfer-receipts" class="panel" hidden><h2>VRL transfers</h2><div id="transfer-list" role="status" aria-live="polite"></div></section>
 <section id="batch-results" class="panel" hidden><h2>Selected filing workflow</h2>

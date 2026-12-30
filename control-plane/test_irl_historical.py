@@ -61,7 +61,7 @@ class HistoricalTests(unittest.TestCase):
         self.assertEqual(self.scan()['counts']['remaining'],1)
         j = self.worker()
         with self.assertRaises(ValueError): h.start(j)
-        with self.assertRaises(ValueError): h.start(j,confirmed=True,full=True)
+        with self.assertRaises(ValueError): h.start(j,confirmed=False,full=True)
         job = h.start(j,confirmed=True,limit=1)['job']
         self.wait_state(job)
         item = self.cat.get(ident)
@@ -73,6 +73,16 @@ class HistoricalTests(unittest.TestCase):
         self.assertEqual(self.scan()['counts']['filed'],1)
         h.accept(self.cat,job,confirmed=True)
         with self.assertRaises(ValueError): j.submit('classify',root='archive',mode='autonomous_file')
+
+    def test_full_start_requires_authorisation_without_subset_acceptance(self):
+        self.image('a.jpg')
+        self.scan()
+        j = self.worker()
+        j.maintenance = True
+        job = h.start(j, confirmed=True, full=True)['job']
+        h.action(j, job, 'stop', confirmed=True)
+        self.wait_state(job, ('paused',))
+        self.assertTrue((self.root/'a.jpg').exists())
 
     def test_conflict_and_low_confidence_continue(self):
         self.image('a.jpg'); self.image('b.jpg'); self.image('c.jpg')

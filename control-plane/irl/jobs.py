@@ -1,6 +1,7 @@
 """Durable, single-worker queue. Jobs pause on restart and on inference denial."""
 import json
 import os
+import sqlite3
 import threading
 import time
 import uuid
@@ -11,6 +12,7 @@ from operation_state import registry, reporting
 from .catalogue import dump, stamp
 from .filing import file_asset, cleanup_inbox
 from .job_state import describe, superseded
+from .diagnostics import stage
 
 
 class WorkerLock:
@@ -243,15 +245,23 @@ class Jobs:
                 except OSError:
                     self.stop.wait(1)
             if owner is None: return
-            with self.catalogue.connect() as db:
-                db.execute("""UPDATE historical_sessions SET ended=max(started,coalesce(
-                  (SELECT cast(strftime('%s',updated) AS REAL) FROM jobs WHERE id=job_id),started))
-                  WHERE ended IS NULL""")
-                db.execute("""UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.'
-                  WHERE kind='historical' AND state IN ('queued','running','stopping')""")
-                db.execute("UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.' WHERE state='running'")
-                db.execute("UPDATE job_items SET state='pending' WHERE state='running'")
-                db.execute("UPDATE historical_items SET state='pending' WHERE state='processing'")
+            while not self.stop.is_set():
+                try:
+                    self.catalogue.ensure_historical_schema()
+                    with stage('jobs.restart_recovery', 250), self.catalogue.connect() as db:
+                        db.execute("""UPDATE historical_sessions SET ended=max(started,coalesce(
+                          (SELECT cast(strftime('%s',updated) AS REAL) FROM jobs WHERE id=job_id),started))
+                          WHERE ended IS NULL""")
+                        db.execute("""UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.'
+                          WHERE kind='historical' AND state IN ('queued','running','stopping')""")
+                        db.execute("UPDATE jobs SET state='paused',error='Interrupted; resume explicitly.' WHERE state='running'")
+                        db.execute("UPDATE job_items SET state='pending' WHERE state='running'")
+                        db.execute("UPDATE historical_items SET state='pending' WHERE state='processing'")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if not any(word in str(exc).lower() for word in ('locked', 'busy')): raise
+                    self.stop.wait(1)
+            if self.stop.is_set(): return
             # Restore durable queue state after a host restart without resuming work implicitly.
             with self.catalogue.connect() as db:
                 rows = db.execute("SELECT id,kind,state,request,error FROM jobs WHERE state IN ('queued','paused')").fetchall()

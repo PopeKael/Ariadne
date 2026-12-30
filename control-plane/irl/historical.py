@@ -1,6 +1,7 @@
 """Operator-authorised, root-only archive processing using the IRL filing journal."""
 import json
 import os
+import sqlite3
 from pathlib import Path
 import threading
 import time
@@ -9,9 +10,9 @@ import uuid
 from .catalogue import EXTENSIONS, digest, dump, stamp, store_details
 from .filing import filing_lock, publish_verified, remove_verified
 from .filing_policy import proposal as filing_proposal
+from .diagnostics import stage
 
 SAMPLE_LIMIT = 10
-MIN_CONFIDENCE = .95
 _cache_lock = threading.Lock()
 _cache = {}
 
@@ -42,16 +43,27 @@ def forget_source(cat, name):
 def _scan(cat):
     key = str(cat.roots['archive'])
     try:
-        names = []
-        with os.scandir(key) as entries:
+        entries_found = []
+        with stage('historical.root_discovery', 250), os.scandir(key) as entries:
             for entry in entries:
                 if (root_name(entry.name) and not entry.is_symlink()
                         and entry.is_file(follow_symlinks=False)
                         and not getattr(entry.stat(follow_symlinks=False), 'st_file_attributes', 0) & 0x400):
-                    names.append(entry.name)
+                    entries_found.append((entry.name, entry.stat(follow_symlinks=False)))
+        # Add directory facts for previously uncatalogued files only. Existing
+        # metadata and provenance are left untouched during discovery.
+        with stage('historical.catalogue_directory_facts', 250):
+            with cat.connect() as db:
+                existing = {r[0] for r in db.execute(
+                    "SELECT path_key FROM assets WHERE root='archive' AND instr(path,'/')=0 AND instr(path,char(92))=0")}
+            for start in range(0, len(entries_found), 250):
+                with cat.connect() as db:
+                    cat.inventory_batch(db, 'archive', [(n, s) for n, s in entries_found[start:start+250]
+                                                       if n.casefold() not in existing])
+        names = [name for name, _ in entries_found]
         with _cache_lock:
             _cache[key] = {'names': sorted(names, key=str.casefold), 'at': time.monotonic()}
-    except OSError as exc:
+    except (OSError, sqlite3.Error) as exc:
         with _cache_lock:
             _cache[key] = {'error': str(exc), 'at': time.monotonic()}
 
@@ -148,8 +160,6 @@ def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None):
         db.execute('BEGIN IMMEDIATE')
         if db.execute("SELECT 1 FROM jobs WHERE kind='historical' AND state IN ('queued','running','stopping','paused') LIMIT 1").fetchone():
             raise ValueError('Resume or finish the existing historical job first.')
-        if full and not db.execute('SELECT 1 FROM historical_acceptance WHERE singleton=1').fetchone():
-            raise ValueError('Operator acceptance of a controlled subset is required.')
         blocked = {r[0] for r in db.execute("SELECT path_key FROM historical_items WHERE state IN ('filed','exception','failure')")}
         eligible = [n for n in scan['names'] if n.casefold() not in blocked]
         if names is not None:
@@ -320,8 +330,8 @@ def process_item(jobs, name):
         confidence = result.get('confidence')
         if category not in cat.taxonomy()['subjects'] or category=='other' or category != result.get('category'):
             raise ReviewRequired('Classification requires operator review.')
-        if not isinstance(confidence,(int,float)) or not MIN_CONFIDENCE <= confidence <= 1:
-            raise ReviewRequired('Classification confidence is below the historical policy threshold.')
+        if not isinstance(confidence,(int,float)) or not 0 <= confidence <= 1:
+            raise ReviewRequired('Classification confidence is invalid.')
         issues = quality(proposed,cat.data)
         if issues: raise ReviewRequired('Semantic review required: ' + '; '.join(issues))
         # Keep existing field provenance and label only changed fields as policy approval.

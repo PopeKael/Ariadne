@@ -15,6 +15,7 @@ import uuid
 
 from PIL import Image, ImageOps
 from operation_state import BatchActivity
+from .diagnostics import stage
 
 EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.tif', '.tiff', '.bmp', '.gif', '.avif'}
 _decode_slots = threading.BoundedSemaphore(2)
@@ -213,7 +214,7 @@ _schema_objects = set(re.findall(r'CREATE (?:VIRTUAL )?(?:TABLE|INDEX|TRIGGER|VI
 _schema_objects.update(('assets_browse_date', 'assets_browse_created', 'assets_browse_title'))
 
 
-SCHEMA += """
+HISTORICAL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS historical_items(
  path_key TEXT PRIMARY KEY, source TEXT NOT NULL, asset_id TEXT,
  state TEXT NOT NULL, destination TEXT, error TEXT NOT NULL DEFAULT '',
@@ -228,7 +229,7 @@ CREATE TABLE IF NOT EXISTS historical_acceptance(
 CREATE TABLE IF NOT EXISTS historical_sessions(
  id TEXT PRIMARY KEY, job_id TEXT NOT NULL, started REAL NOT NULL, ended REAL);
 """
-_schema_objects.update(('historical_items','historical_moves','historical_acceptance','historical_sessions'))
+SCHEMA += HISTORICAL_SCHEMA
 
 
 class Catalogue:
@@ -239,7 +240,8 @@ class Catalogue:
         self.roots = {k: Path(v).absolute() for k, v in roots.items()}
         self.db = self.data / 'catalogue.sqlite3'
         try:
-            self.initialize()
+            with stage('catalogue.initialize'):
+                self.initialize()
         finally:
             measure('catalogue_initialization', started)
 
@@ -259,12 +261,18 @@ class Catalogue:
 
     def initialize(self):
         with self.connect() as db:
-            version = db.execute('PRAGMA user_version').fetchone()[0]
+            with stage('sqlite.enable_wal', 250):
+                if db.execute('PRAGMA journal_mode').fetchone()[0].lower() != 'wal':
+                    db.execute('PRAGMA journal_mode=WAL')
+            with stage('catalogue.schema_check'):
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+                ready = version == 2 and self.schema_ready(db)
             if version not in (0, 1, 2):
                 raise ValueError('Unsupported IRL database version.')
-            if version == 2 and self.schema_ready(db):
+            if ready:
                 return
-            db.executescript(SCHEMA)
+            with stage('catalogue.schema_install'):
+                db.executescript(SCHEMA)
             if version < 2:
                 # Build the ordering keys once using catalogue facts only.
                 # Avoid rebuilding FTS entries for the backfill.
@@ -290,12 +298,18 @@ class Catalogue:
             if not db.execute('SELECT 1 FROM detail_search LIMIT 1').fetchone():
                 db.execute('INSERT INTO detail_search(rowid,id,terms) SELECT rowid,asset_id,details FROM asset_details')
 
+    def ensure_historical_schema(self):
+        with stage('catalogue.historical_schema', 250), self.connect() as db:
+            present = {r[0] for r in db.execute('SELECT name FROM sqlite_master')}
+            if not {'historical_items','historical_moves','historical_acceptance','historical_sessions'} <= present:
+                db.executescript(HISTORICAL_SCHEMA)
+
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.db, timeout=15)
+        with stage('sqlite.connect', 250):
+            db = sqlite3.connect(self.db, timeout=15)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
-        db.execute('PRAGMA journal_mode=WAL')
         try:
             with db:
                 yield db
@@ -581,7 +595,7 @@ class Catalogue:
         return {'state':'extracted','technical':technical,'source':facts}
 
     def search(self, q='', root='', status='', category='', offset=0, limit=40, sort='newest', compact=False,
-               asset_type='', origin=''):
+               asset_type='', origin='', historical_names=None, historical=False):
         orders = {
             'newest': 'a.image_date DESC,a.id DESC',
             'oldest': 'a.image_date ASC,a.id ASC',
@@ -592,6 +606,13 @@ class Catalogue:
         if sort not in orders:
             raise ValueError('Unknown sort order.')
         where, args = [], []
+        if historical or historical_names is not None:
+            if root != 'archive':
+                raise ValueError('Historical browsing requires the archive root.')
+            where.append("instr(a.path,'/')=0 AND instr(a.path,char(92))=0")
+        if historical_names is not None:
+            where.append('a.path_key IN (SELECT value FROM json_each(?))')
+            args.append(dump([name.casefold() for name in historical_names]))
         if root == 'inbox' and not status:
             where.append("EXISTS(SELECT 1 FROM asset_lifecycle w WHERE w.id=a.id AND w.state<>'filed')")
         for col, val in [('root', root), ('status', status)]:
@@ -628,19 +649,31 @@ class Catalogue:
         with self.connect() as db:
             started = time.perf_counter()
             count_started = time.perf_counter()
-            total = db.execute('SELECT count(*)' + source + clause, [*search_args,*args]).fetchone()[0]
+            with stage('browse.count', 250):
+                total = db.execute('SELECT count(*)' + source + clause, [*search_args,*args]).fetchone()[0]
             measure('browse_sql_count', count_started)
             fields = ("a.id,a.root,a.path,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created,"
                       "(SELECT state FROM asset_lifecycle w WHERE w.id=a.id) lifecycle,"
                       "(SELECT target_id FROM asset_links l WHERE l.source_id=a.id AND l.relation='filed_as' LIMIT 1) AS linked_asset") if compact else 'a.*'
+            if historical or historical_names is not None:
+                fields += """,(SELECT state FROM historical_items h WHERE h.path_key=a.path_key) historical_state,
+                  (SELECT error FROM historical_items h WHERE h.path_key=a.path_key) historical_error"""
             page_started = time.perf_counter()
-            rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
-                              [*search_args,*args, min(100, max(1, limit)), max(0, offset)]).fetchall()
+            with stage('browse.page', 250):
+                rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
+                                  [*search_args,*args, min(100, max(1, limit)), max(0, offset)]).fetchall()
             measure('browse_sql_page', page_started)
             measure('browse_sql', started)
         items = [dict(r) if compact else self.unpack(r) for r in rows]
         if compact:
             for item in items: item['filename'] = Path(item.pop('path')).name
+        if historical or historical_names is not None:
+            for item in items:
+                if item.get('historical_state') == 'filed':
+                    item['historical_state'] = 'reappeared'
+                    item['historical_error'] = 'A file reappeared at a previously filed path. Inspect manually.'
+                elif not item.get('historical_state'):
+                    item['historical_state'] = 'pending'
         return {'items': items, 'total': total}
 
     def review(self, ident, fields):
