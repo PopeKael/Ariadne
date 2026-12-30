@@ -74,6 +74,16 @@ class HistoricalTests(unittest.TestCase):
         h.accept(self.cat,job,confirmed=True)
         with self.assertRaises(ValueError): j.submit('classify',root='archive',mode='autonomous_file')
 
+    def test_refresh_keeps_last_discovery_available(self):
+        self.image('a.jpg'); self.scan()
+        with patch('irl.historical.threading.Thread') as thread:
+            refreshed=h.discovery(self.cat,refresh=True)
+            self.assertEqual(refreshed['names'],['a.jpg'])
+            self.assertTrue(refreshed['refreshing'])
+            h.forget_source(self.cat,'a.jpg')
+            self.assertEqual(h.discovery(self.cat)['names'],[])
+            self.assertEqual(thread.call_count,1)
+
     def test_full_start_requires_authorisation_without_subset_acceptance(self):
         self.image('a.jpg')
         self.scan()
@@ -100,7 +110,7 @@ class HistoricalTests(unittest.TestCase):
         self.scan(); j=self.worker(classify)
         job=h.start(j,confirmed=True,limit=3)['job']; self.wait_state(job)
         c=self.scan()['counts']
-        self.assertEqual((c['exceptions'],c['failures'],c['filed']),(2,1,0))
+        self.assertEqual((c['exceptions'],c['failures'],c['filed']),(1,1,1))
         self.assertEqual(digest(conflict),original)
         self.assertTrue((self.root/'a.jpg').exists())
 
@@ -156,27 +166,20 @@ class HistoricalTests(unittest.TestCase):
         j=self.worker(lambda p: (_ for _ in ()).throw(AssertionError('Unexpected inference')))
         job=h.start(j,confirmed=True,recover=True,names=[p.name])['job']; self.wait_state(job)
         self.assertFalse(p.exists())
-        self.assertEqual(self.cat.get(ident)['category'],'nature/animals')
+        self.assertEqual(self.cat.get(ident)['category'],'other/pet')
         self.assertEqual(self.cat.get(ident)['suggestion'],saved)
-        bad=dict(saved,category='people',alternatives=[{'category':'places','confidence':.8}])
-        with self.assertRaises(h.ReviewRequired):
-            h.historical_decision(dict(title='Person',description='A person stands outside.',
-                category='people',tags=['person']),bad,self.cat.data,('people','nature'))
-        people=dict(short_name='People with trophy',
-                    description='Two individuals are smiling and holding a trophy.',
-                    category='people',tags=['trophy','smiling','indoors'],confidence=.7,
-                    uncertainty='The exact event is not identifiable.',
-                    alternatives=[{'category':'screenshots','confidence':.3}])
-        fields=dict(title='People with trophy',description=people['description'],
-                    category='people',tags=people['tags'])
-        with self.assertRaises(h.ReviewRequired):
-            h.historical_decision(fields,people,self.cat.data,('people','screenshots'))
-        approved,decision=h.historical_decision(fields,people,self.cat.data,
-            ('people','screenshots'),'1999-02-18-award-winners.jpg')
-        self.assertEqual(approved['category'],'people')
-        self.assertTrue(decision['subject_evidence_exception'])
+        from irl.batches import assess_classification
+        item=dict(self.cat.get(ident), status='needs_review')
+        people=dict(short_name='People with trophy', description='Two individuals hold a trophy.',
+                    category='people',tags=['trophy','smiling'],confidence=.7,
+                    uncertainty='The exact event is not identifiable.')
+        item.update(title='IMG_001',description='',category='',tags=[],details={})
+        fields,blocking,concerns=assess_classification(item,people,self.cat.data,('people',))
+        self.assertEqual(fields['category'],'people')
+        self.assertFalse(blocking)
+        self.assertTrue(concerns)
 
-    def test_stop_is_idempotent_and_full_resume_requires_new_sample(self):
+    def test_stop_is_idempotent_and_full_resume_uses_checkpoint(self):
         self.image('a.jpg'); self.image('b.jpg'); self.scan()
         entered, release=threading.Event(),threading.Event()
         def classify(p):
@@ -192,9 +195,10 @@ class HistoricalTests(unittest.TestCase):
         from irl.catalogue import dump
         with self.cat.connect() as db:
             db.execute('UPDATE jobs SET request=? WHERE id=?',(dump({'root':'archive','full':True}),job))
-        with self.assertRaises(ValueError): h.action(j,job,'resume',confirmed=True)
         with self.cat.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM job_items WHERE job_id=? AND state='running'",(job,)).fetchone()[0],0)
+        h.action(j,job,'resume',confirmed=True)
+        self.wait_state(job)
 
     def test_saved_analysis_reused_and_failure_does_not_block(self):
         p=self.image('a.jpg'); self.image('b.jpg')
@@ -210,6 +214,42 @@ class HistoricalTests(unittest.TestCase):
         job=h.start(j,confirmed=True,limit=2)['job']; self.wait_state(job)
         self.assertEqual(calls,['b.jpg'])
         self.assertEqual(self.scan()['counts']['filed'],2)
+
+    def test_bulk_recovery_repairs_only_missing_description(self):
+        from irl.catalogue import dump,stamp
+        for name in ('a.jpg','b.jpg'):
+            self.image(name)
+            ident=self.cat.index('archive',name)
+            saved=dict(result(), description='') if name=='b.jpg' else result(.7)
+            with self.cat.connect() as db:
+                db.execute('INSERT INTO suggestions VALUES(?,?,?,?)',(ident,dump(saved),'saved',stamp()))
+                db.execute("""INSERT INTO historical_items(path_key,source,asset_id,state,error,updated)
+                  VALUES(?,?,?,'exception','old reason',?)""",(name,name,ident,stamp()))
+        self.scan(); calls=[]
+        def classify(path):
+            calls.append(path.name)
+            return result(),'repair'
+        j=self.worker(classify)
+        job=h.start(j,confirmed=True,recover=True,recover_all=True)['job']
+        self.wait_state(job)
+        self.assertEqual(calls,['b.jpg'])
+        self.assertEqual(self.scan()['counts']['filed'],2)
+
+    def test_recovery_keeps_unresolved_exception_visible_until_filed(self):
+        from irl.catalogue import dump,stamp
+        p=self.image('a.jpg'); ident=self.cat.index('archive',p.name)
+        with self.cat.connect() as db:
+            db.execute('INSERT INTO suggestions VALUES(?,?,?,?)',(ident,dump(result()),'saved',stamp()))
+            db.execute("INSERT INTO historical_items(path_key,source,asset_id,state,error,updated) VALUES(?,?,?,'exception','old reason',?)",
+                       (p.name,p.name,ident,stamp()))
+        self.scan(); j=self.worker(); j.maintenance=True
+        job=h.start(j,confirmed=True,recover=True,recover_all=True)['job']
+        with self.cat.connect() as db:
+            self.assertEqual(tuple(db.execute('SELECT state,error FROM historical_items WHERE path_key=?',(p.name,)).fetchone()),
+                             ('exception','old reason'))
+        h.action(j,job,'stop',confirmed=True); self.wait_state(job,('paused',))
+        j.maintenance=False; j.wake.set(); h.action(j,job,'resume',confirmed=True); self.wait_state(job)
+        self.assertEqual(self.scan()['counts']['filed'],1)
 
     def test_selected_subset_and_resource_pause(self):
         self.image('a.jpg'); self.image('b.jpg'); self.image('c.jpg')

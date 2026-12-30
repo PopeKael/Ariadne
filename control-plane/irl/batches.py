@@ -77,6 +77,28 @@ def candidate(item, result):
             'tags':item['tags'] or p.get('tags',[]), 'details':d}
 
 
+def assess_classification(item, result, data, subjects):
+    """Shared Inbox and historical semantic review. Concerns require acknowledgement."""
+    from .semantic import quality_findings
+    fields = candidate(item, result) if result or item['status']=='reviewed' else None
+    blocking, concerns = [], []
+    if fields:
+        if fields['category'].split('/')[0] not in subjects:
+            blocking.append('Choose an enabled classification.')
+        hard, warnings = quality_findings(dict(item, **fields, suggestion=result), data)
+        if ('Description needs review' in hard and item['status']=='reviewed'
+                and bool(fields.get('description','').strip())
+                and fields.get('details',{}).get('field_provenance',{}).get('description',{}).get('authority')=='operator_approved'):
+            hard.remove('Description needs review')
+            concerns.append('Approved description is shorter than the recommended minimum. Edit it or acknowledge it when filing.')
+        blocking.extend(hard)
+        concerns.extend(warnings)
+    else:
+        blocking.append('No saved analysis or approved metadata.')
+    return fields, blocking, concerns
+
+
+
 def continuation_info(cat, ident):
     """Discover a previously indexed filing without approving or changing it."""
     with cat.connect() as db:
@@ -131,23 +153,12 @@ def describe(cat, ident, filing_job=None):
         item = dict(item,status='needs_review')
     continuation = continuation_info(cat,ident)
     filed = (bool(item.get('filing_links')) or item['status'] == 'source_removed') and not continuation
-    fields = candidate(item, result) if result or item['status']=='reviewed' else None
-    hard, concerns = [], []
+    fields, hard, concerns = assess_classification(item, result, cat.data, cat.taxonomy()['subjects'])
     if not fields or item['root'] != 'inbox' or item['status'] not in ('needs_review','analysed','reviewed'):
         hard.append('No pending Inbox analysis or approved metadata.')
-    if fields and not continuation:
-        allowed = cat.taxonomy()['subjects']
-        if fields['category'].split('/')[0] not in allowed:
-            hard.append('Choose an enabled classification.')
-        for issue in quality(dict(item, **fields), cat.data):
-            approved_description = (item['status']=='reviewed' and bool(fields.get('description','').strip())
-                and fields.get('details',{}).get('field_provenance',{}).get('description',{}).get('authority')=='operator_approved')
-            if issue=='Description needs review' and approved_description:
-                concerns.append('Approved description is shorter than the recommended minimum. Edit it or acknowledge it when filing.')
-            elif issue in ('Unresolved uncertainty requires review','Classification uncertainty requires review'):
-                concerns.append(issue)
-            else:
-                hard.append(issue)
+    if continuation:
+        hard.clear()
+        concerns.clear()
     if filed: hard.append('Already filed or linked to an archive copy.')
     if not continuation and item['lifecycle'] in ('filing','cleanup_pending','exception'):
         hard.append('Lifecycle requires attention: '+item['lifecycle']+'.')

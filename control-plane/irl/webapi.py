@@ -139,7 +139,8 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'POST' and path == '/irl/api/v1/historical/start':
         from .historical import start
         result = start(jobs,confirmed=body.get('confirmed') is True,full=body.get('full') is True,
-                       limit=body.get('limit',10),names=body.get('names'),recover=body.get('recover') is True)
+                       limit=body.get('limit',10),names=body.get('names'),recover=body.get('recover') is True,
+                       recover_all=body.get('recover_all') is True)
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/historical/({ID})/(stop|resume|accept)',path)):
         from .historical import action, accept
         result = (accept(cat,m[1],body.get('confirmed') is True) if m[2]=='accept' else
@@ -150,21 +151,10 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'GET' and path == '/irl/api/v1/metrics':
         result = performance_metrics()
     elif method == 'GET' and path == '/irl/api/v1/assets':
-        names = None
         historical = get('historical') == '1'
-        scanning = False
-        if historical:
-            from .historical import discovery
-            scan = discovery(cat) if jobs.ready.is_set() else {'scanning':True}
-            if scan.get('error'): raise ValueError(scan['error'])
-            if scan.get('scanning'):
-                if not jobs.ready.is_set():
-                    return 200, 'application/json', {'items':[],'total':0,'scanning':True}
-                scanning = True
-            else:
-                names = scan['names']
-        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1', get('asset_type'), get('origin'), names, historical, get('historical_state'))
-        if scanning: result['scanning'] = True
+        # Browsing uses the local catalogue. Root discovery runs independently
+        # through the historical status endpoint and is never a SQL name list.
+        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1', get('asset_type'), get('origin'), None, historical, get('historical_state'))
     elif method == 'GET' and path == '/irl/api/v1/taxonomy':
         result = cat.taxonomy()
     elif method == 'POST' and path == '/irl/api/v1/taxonomy':

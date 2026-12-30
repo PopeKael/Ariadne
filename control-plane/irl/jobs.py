@@ -249,10 +249,11 @@ class Jobs:
                 try:
                     self.catalogue.ensure_historical_schema()
                     with stage('jobs.restart_recovery', 250), self.catalogue.connect() as db:
-                        db.execute("""UPDATE job_items SET state='pending' WHERE state='running'
-                          AND job_id IN (SELECT id FROM jobs WHERE state IN ('running','stopping'))""")
-                        db.execute("""UPDATE historical_items SET state='pending' WHERE state='processing'
-                          AND job_id IN (SELECT id FROM jobs WHERE state IN ('running','stopping'))""")
+                        interrupted = [r[0] for r in db.execute(
+                            "SELECT id FROM jobs WHERE state IN ('running','stopping')")]
+                        for job_id in interrupted:
+                            db.execute("UPDATE job_items SET state='pending' WHERE job_id=? AND state='running'", (job_id,))
+                            db.execute("UPDATE historical_items SET state='pending' WHERE job_id=? AND state='processing'", (job_id,))
                         db.execute("""UPDATE historical_sessions SET ended=max(started,coalesce(
                           (SELECT cast(strftime('%s',updated) AS REAL) FROM jobs WHERE id=job_id),started))
                           WHERE ended IS NULL""")

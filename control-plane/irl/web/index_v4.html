@@ -53,7 +53,7 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
   const key='q=&category=&root='+(view==='inbox'?'inbox':'archive')+(view==='historical'?'&historical=1':'')+'&offset=0&limit=40&sort=newest&compact=1';
   const controller=new AbortController();
   window.irlInitialPage={key,controller,promise:fetch('/irl/api/v1/assets?'+key,
-   {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(12000)])}).catch(error=>({error}))};
+   {signal:controller.signal}).catch(error=>({error}))};
  }
 }
 </script>
@@ -77,7 +77,6 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <button id="historical-stop" disabled>Stop after current image</button>
 <button id="historical-resume" disabled>Resume</button>
 <button id="historical-recover" disabled>Recover selected exceptions</button>
-<button id="historical-accept" disabled>Accept controlled sample</button>
 <button id="historical-refresh">Rescan archive root</button>
 </div>
 <label>Historical status <select id="historical-filter"><option value="">All</option><option value="pending">Pending</option><option value="exception">Exceptions</option><option value="failure">Failures</option></select></label>

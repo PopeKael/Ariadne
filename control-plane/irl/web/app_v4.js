@@ -159,22 +159,12 @@ async function browse(preserve=false){
  window.irlMark?.('catalogue-request-start');
  let data;
  try{
-  for(let attempt=0;attempt<2;attempt++){
-   try{
-    const r=(attempt===0&&initial?.key===key?await initial.promise:null)||
-     await fetch(api+'assets?'+q,{signal:AbortSignal.any([signal,AbortSignal.timeout(12000)])});
+    const r=(initial?.key===key?await initial.promise:null)||
+     await fetch(api+'assets?'+q,{signal});
     if(r.error)throw r.error;
     window.irlMark?.('catalogue-headers');data=await r.json();window.irlMark?.('catalogue-parsed');
     if(!r.ok){if(r.status===503)throw new TypeError(data.error||'Catalogue unavailable.');
      throw Error(data.error||r.statusText);}
-    break;
-   }catch(e){
-    if(attempt||serial!==browseRequest||signal.aborted||!['TypeError','TimeoutError'].includes(e.name))throw e;
-    $('browse-state').textContent='Catalogue is starting. Retrying…';
-    window.irlMark?.('catalogue-retry');
-    await new Promise(resolve=>setTimeout(resolve,250));
-   }
-  }
  }catch(e){if(serial!==browseRequest)return;
   if(preserve&&$('gallery').childElementCount){
    $('gallery').setAttribute('aria-busy','false');pageReady=true;
@@ -1166,27 +1156,27 @@ $('batch-file').onclick=safe(async event=>{
  }catch(e){$('batch-status').textContent='Submission or status could not be confirmed. Check Bulk jobs before retrying. '+e.message;}
 });
 async function initHistorical(){
- let data=null, busy=false, lastJob='', stopPending=false;
+ let data=null, busy=false, lastJob='', stopPending=false, revision=0, mutating=false;
  const fmt=s=>{s=Math.max(0,Math.round(s||0));return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m '+s%60+'s';};
  const controls=()=>{
   const j=data?.job, active=j&&['queued','running','stopping','paused'].includes(j.state);
   const selection=[...selected].map(id=>selectionInfo.get(id));
   const pending=selection.every(i=>i?.historical_state==='pending');
   const held=selection.length>0&&selection.length<=10&&selection.every(i=>['exception','failure'].includes(i?.historical_state));
-  window.historicalCanStart=!busy&&!active&&!!data?.counts?.remaining;
+  window.historicalCanStart=!busy&&(!active||(j.state==='paused'&&j.full&&selected.size>0))&&!!data?.counts?.remaining;
   $('historical-sample').disabled=!info.historical||!window.historicalCanStart||selected.size>10||!pending;
   $('historical-recover').disabled=busy||!info.historical||!held||!!(active&&!(j.state==='paused'&&j.full));
   $('historical-full').disabled=busy||!info.historical||!!active||!data?.counts?.remaining;
   $('historical-stop').disabled=stopPending||!j||!['queued','running'].includes(j.state);
   $('historical-resume').disabled=busy||!info.historical||j?.state!=='paused'||!j?.resume_ready;
-  $('historical-accept').disabled=busy||!data?.acceptance_candidate||data?.accepted_candidate===data?.acceptance_candidate;
  };
  window.historicalControls=controls;
  async function load(refresh=false){
-  if(busy)return;
-  busy=true;controls();
+  if(busy||mutating)return;
+  const version=revision;busy=true;controls();
   try{
    const d=await request('historical?limit=1'+(refresh?'&refresh=1':''));
+   if(version!==revision)return;
    if(d.scanning){data=null;$('historical-progress').textContent='Reading archive root…';return;}
    if(d.error)throw Error(d.error);
    data=d;
@@ -1198,8 +1188,9 @@ async function initHistorical(){
    $('historical-progress').textContent=j?
     j.state+' · '+done+' / '+j.total+' · Elapsed '+fmt(j.elapsed_seconds)+
     ' · '+(rate*60).toFixed(2)+' images/min · ETA '+(rate?fmt((j.total-done)/rate):'unknown')+
-    (j.current?' · '+j.current:'')+(j.operation?' · '+j.operation:'')+(j.error?' · '+j.error:''):
+   (j.current?' · '+j.current:'')+(j.operation&&!(j.state==='running'&&j.operation.startsWith('Paused'))?' · '+j.operation:'')+(j.error?' · '+j.error:''):
     'No historical job has been started.';
+   if(d.discovery_warning)$('historical-progress').textContent+=' · Archive refresh failed: '+d.discovery_warning;
    if(!info.historical)$('historical-progress').textContent+=' · Archive writes and local inference are required to start.';
    if(j?.state==='paused'&&!j.resume_ready)$('historical-progress').textContent+=' · Full resume awaits controlled sample acceptance.';
    const bar=$('historical-bar');bar.hidden=!j;if(j){bar.max=j.total||1;bar.value=done;}
@@ -1214,7 +1205,12 @@ async function initHistorical(){
    if(signature!==lastJob){lastJob=signature;if(pageReady)await browse(true);}
   }finally{busy=false;controls();}
  }
- async function send(path,body){await request('historical/'+path,Object.assign({confirmed:true},body));await load();}
+ async function send(path,body){
+  mutating=true;revision++;
+  try{await request('historical/'+path,Object.assign({confirmed:true},body));}
+  finally{mutating=false;revision++;}
+  await load();
+ }
  $('historical-filter').onchange=safe(()=>{offset=0;return browse();});
  $('historical-recover').onclick=safe(async()=>{
   const names=[...selected].map(id=>selectionInfo.get(id)?.filename).filter(Boolean);
@@ -1237,7 +1233,7 @@ async function initHistorical(){
  });
  $('historical-stop').onclick=safe(async()=>{
   if(!data?.job||stopPending)return;
-  const id=data.job.id;stopPending=true;controls();
+  const id=data.job.id;stopPending=true;mutating=true;revision++;controls();
   $('historical-progress').textContent='Stopping · waiting for the current verified transaction…';
   try{
    const response=await request('historical/'+id+'/stop',{confirmed:true});
@@ -1248,12 +1244,8 @@ async function initHistorical(){
    stopPending=false;controls();
    $('historical-progress').textContent='Stop not confirmed. Retry Stop or check the job status. '+e.message;
    throw e;
-  }finally{stopPending=false;controls();}
+  }finally{stopPending=false;mutating=false;revision++;controls();}
   await load();
- });
- $('historical-accept').onclick=safe(async()=>{
-  if(data?.acceptance_candidate&&confirm('Accept the completed controlled sample?'))
-   await send(data.acceptance_candidate+'/accept',{});
  });
  for(const action of ['resume']){
   $('historical-'+action).onclick=safe(async()=>{

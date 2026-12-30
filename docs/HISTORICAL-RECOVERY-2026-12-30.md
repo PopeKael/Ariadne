@@ -1,5 +1,84 @@
 # Historical Archive production recovery — 30 December 2026
 
+> **Superseded live state.** Earlier incident notes below record the eight-image
+> stop/resume sample and an older unrestricted run. The authoritative current
+> stabilisation checkpoint is the final section of this file. The unrestricted
+> job is paused. Do not resume it without operator acceptance.
+
+## Mandatory stabilisation checkpoint
+
+The read-only production catalogue showed 1,635 processed, 778 filed, 857
+exceptions and 24,328 remaining. The exact old exception reasons were 792
+`Subject classification remains ambiguous.`, 35 `Semantic review required:
+Description needs review`, and 30 `Classification requires operator review.`
+The 30 included 29 `other` suggestions and one additional missing description.
+All 857 had saved suggestions from `qwen2.5vl:7b`, the same model used by Inbox.
+The prompt, context, resize, temperature and JSON response shape were shared.
+
+The divergence occurred after inference. Historical processing added a
+historical-only requirement for subject keywords in both description and tags,
+compared confidence against alternative categories, rejected `other`, and
+required an acceptance gate after a sample. Inbox instead called the shared
+semantic candidate and hard-quality assessment, retained uncertainty and
+warnings as operator-review concerns, and used the established enabled
+categories. The two-source subject requirement accounted for 792 exceptions.
+The other 65 were semantic hard-quality cases. The corrected code has one
+`assess_classification` path for Inbox and Historical Archive. It keeps
+destination, enabled-category, integrity, duplicate, provenance and conflict
+safeguards. It records concerns and automatically applies the operator's
+historical Start Processing authorisation under the established Inbox rules.
+
+One interrupted move was found in `verified_destination`, with the original source
+and destination journaled and the destination SHA-256 verified. It was
+recovered through the existing journaled move path. Original files are never
+overwritten. Recovery records preserve the previous exception state and reason
+until successful filing.
+
+The current 857-image recovery job is `4065bc5d-119c-4148-8b88-1d91032d822f`.
+It reuses saved analysis and performs a single recorded repair inference only
+for missing descriptions. The job is running and remains independently
+checkpointed. Its live counters and any new exceptions are in the catalogue.
+This record makes no recovery completion claim. The separate unrestricted job
+remains paused and has not been resumed.
+
+Three fresh production-core restarts were navigated immediately in the internal
+browser without an HTTP preflight, retry or manual refresh. Document TTFB was
+488, 39 and 34 ms. Usable controls appeared at 1,343, 903 and 616 ms, and the
+first thumbnail loaded at 1,398, 830 and 600 ms. The control-plane restart to
+new core socket took 16.83, 23.58 and 45.53 seconds. These were new production
+core processes under the existing resident Host. Windows itself and its file
+cache were not restarted, so this evidence is not a three-boot cold-OS test.
+The prior 30-second retry symptom did not recur in these three measured
+navigations. Historical root discovery is separate background work. Earlier
+telemetry measured it between 6.4 and 11.0 seconds, while local catalogue and
+worker construction took approximately 3–8 ms. A stale-while-revalidate fix
+keeps the last inventory available through refreshes.
+
+The production browser selected three new root images, started a bounded job,
+stopped after one verified image, and resumed the remaining two. The UI showed
+`Stopping`, then `Paused`, and resumed from one of three. All three filed
+automatically as `Screenshots/2026/2026-07-27-agency-dashboard.png`,
+`Photographs/2026/2026-07-27-man-riding-motorcycle.png`, and
+`Screenshots/2026/2026-07-27-production-dashboard.png`. The original physical
+filenames were retained. Destination files were read back and matched journal
+and catalogue SHA-256 values. Sources were absent, catalogue paths matched,
+and journal states were `cleaned`. The first sample attempt was safely paused
+by GPU admission because the exact vision-model residency profile had not yet
+been verified. The existing Rust Host calibration path verified the model's
+profile and released its lease before the sample resumed. No alternate
+inference or filing path was introduced.
+
+Photo Vault cold start now separates gallery browsing from archive discovery.
+The original logs show the catalogue count reaching 73.7 seconds and archive
+directory facts 55.5 seconds during concurrent startup activity. Later stage
+timings put root enumeration at 6.4–11.0 seconds and directory facts at 291 ms.
+Those measurements identify SMB discovery as the remaining variable stage,
+while the live page rendered the local catalogue independently. The exact
+30-second historical symptom was not reproduced during the three measured
+core restarts.
+
+## Earlier incident evidence
+
 ## Incident and safe stop
 
 The operator initially reported eight exceptions. By the time the live catalogue
