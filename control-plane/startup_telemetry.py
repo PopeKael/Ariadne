@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -67,6 +68,21 @@ class StartupTrace:
                     stream.flush()
             except OSError as exc:
                 self._write_error = type(exc).__name__
+
+    @contextmanager
+    def span(self, name):
+        """Trace repeatable lifecycle work with a monotonic duration."""
+        started = self._clock()
+        self.event(name + "_start", "started")
+        try:
+            yield
+        except BaseException as exc:
+            self.event(name + "_end", "error", error_type=type(exc).__name__,
+                       duration_ms=round((self._clock() - started) * 1000, 3))
+            raise
+        else:
+            self.event(name + "_end", "ready",
+                       duration_ms=round((self._clock() - started) * 1000, 3))
 
     def connection(self, service, event, **detail):
         self.mark(f"hera_{service}_{event}", "error" if event == "failed" else ("started" if event == "start" else "ready"), **detail)

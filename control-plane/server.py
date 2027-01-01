@@ -221,6 +221,18 @@ def _sync_following_shared_config(database_path: Path) -> dict[str, object]:
         return {"ok": False, "message": "Synology Following configuration sync is unavailable."}
 
 
+def _start_following_config_sync() -> None:
+    """Publish the independent shared configuration without delaying the listener."""
+    def sync():
+        with STARTUP_TRACE.span("following_config_sync"):
+            result = _sync_following_shared_config(ROOT / "runtime" / "news-service.sqlite3")
+            STARTUP_TRACE.event("following_config_sync_result", "ready" if result.get("ok") else "degraded")
+            if not result.get("ok"):
+                print("Ariadne could not synchronize the Following configuration to Synology; "
+                      "Following settings and the next startup will retry.", file=sys.stderr)
+    threading.Thread(target=sync, name="ariadne-following-config-sync", daemon=True).start()
+
+
 OLLAMA_CHAT_MODEL = os.environ.get("ARIADNE_CHAT_MODEL", "gpt-oss:20b")
 VAULT_RUNTIME = {**DEFAULT_VAULT_RUNTIME, **configuration_snapshot().get("vault_runtime", {})}
 VAULT_INGESTION_MODEL = "gpt-oss:20b"
@@ -5736,6 +5748,8 @@ def shutdown_all_workloads(*, stop_server: bool = True) -> None:
             return
         SHUTDOWN_REQUESTED = True
         _set_shutdown_status("requested", "Ariadne shutdown cleanup is in progress.")
+    shutdown_started = time.monotonic()
+    STARTUP_TRACE.event("shutdown_requested", stop_server=stop_server)
 
     # Close the TLS edge's admission gate before any cleanup runs. A queued
     # embedding request must not acquire a new Rust Host lease during exit.
@@ -5748,7 +5762,8 @@ def shutdown_all_workloads(*, stop_server: bool = True) -> None:
         # Tray Exit already presents this state before calling the supervisor;
         # keeping it here makes the existing shutdown endpoint identical for the
         # Gaming profile action without creating another lifecycle path.
-        _send_avatar_event_with_retry(lambda: emit_state("offline"))
+        with STARTUP_TRACE.span("shutdown_avatar"):
+            _send_avatar_event_with_retry(lambda: emit_state("offline"))
 
         with SESSION_LOCK:
             sessions = list(SESSIONS.values())
@@ -5759,29 +5774,30 @@ def shutdown_all_workloads(*, stop_server: bool = True) -> None:
             }
             jobs = [JOBS.get(job_id) for job_id in job_ids]
             SESSIONS.clear()
-        for session in sessions:
-            model_lease_id = str(session.get("host_model_lease_id") or "")
-            if model_lease_id:
-                try:
-                    host_release_model_lease(model_lease_id, OLLAMA_URL)
-                except Exception as exc:
-                    print(f"[shutdown] Rust-host model lease release failed: {exc}", flush=True)
-            gpu_lease_id = str(session.get("host_gpu_lease_id") or "")
-            if gpu_lease_id:
-                try:
-                    host_release_gpu_lease(gpu_lease_id, OLLAMA_URL)
-                except Exception as exc:
-                    print(f"[shutdown] Rust-host GPU lease release failed: {exc}", flush=True)
-        for job in jobs:
-            if not isinstance(job, dict):
-                continue
-            _terminate_process(job.get("process"))
-            presenter = job.get("activity_presenter")
-            with SESSION_LOCK:
-                job["state"] = "cancelled"
-                job["message"] = "Cancelled when Ariadne shut down."
-            if isinstance(presenter, CoreActivityPresenter):
-                presenter.cancelled("Ariadne shut down; active work was cancelled.")
+        with STARTUP_TRACE.span("shutdown_sessions"):
+            for session in sessions:
+                model_lease_id = str(session.get("host_model_lease_id") or "")
+                if model_lease_id:
+                    try:
+                        host_release_model_lease(model_lease_id, OLLAMA_URL)
+                    except Exception as exc:
+                        print(f"[shutdown] Rust-host model lease release failed: {exc}", flush=True)
+                gpu_lease_id = str(session.get("host_gpu_lease_id") or "")
+                if gpu_lease_id:
+                    try:
+                        host_release_gpu_lease(gpu_lease_id, OLLAMA_URL)
+                    except Exception as exc:
+                        print(f"[shutdown] Rust-host GPU lease release failed: {exc}", flush=True)
+            for job in jobs:
+                if not isinstance(job, dict):
+                    continue
+                _terminate_process(job.get("process"))
+                presenter = job.get("activity_presenter")
+                with SESSION_LOCK:
+                    job["state"] = "cancelled"
+                    job["message"] = "Cancelled when Ariadne shut down."
+                if isinstance(presenter, CoreActivityPresenter):
+                    presenter.cancelled("Ariadne shut down; active work was cancelled.")
 
         # Environment actions can create a long-lived WSL sleep process without a
         # browser job. Keep those handles in the existing map and stop only the
@@ -5789,25 +5805,31 @@ def shutdown_all_workloads(*, stop_server: bool = True) -> None:
         with PROFILE_LOCK:
             managed_wsl = list(WSL_SESSION_PROCESSES.items())
             WSL_SESSION_PROCESSES.clear()
-        for name, process in managed_wsl:
-            _terminate_process(process)
-            run_readonly(["wsl.exe", "--terminate", name], timeout=30.0)
+        with STARTUP_TRACE.span("shutdown_managed_wsl"):
+            for name, process in managed_wsl:
+                _terminate_process(process)
+                run_readonly(["wsl.exe", "--terminate", name], timeout=30.0)
 
-        gods_eye_report = _stop_gods_eye_view()
+        with STARTUP_TRACE.span("shutdown_gods_eye"):
+            gods_eye_report = _stop_gods_eye_view()
         print(
             f"[shutdown] God's Eye View cleanup: {gods_eye_report.get('message', 'no report')}",
             flush=True,
         )
-        oracle_report = stop_oracle()
+        with STARTUP_TRACE.span("shutdown_oracle"):
+            oracle_report = stop_oracle()
         print(f"[shutdown] Oracle cleanup: {oracle_report.get('message', 'no report')}", flush=True)
-        image_result = stop_image_engine(reason='shutdown')
+        with STARTUP_TRACE.span("shutdown_image"):
+            image_result = stop_image_engine(reason='shutdown')
         if not image_result.get("ok"):
             print(f"[shutdown] image lifecycle cleanup needs attention: {image_result.get('message', 'stop failed')}", flush=True)
-        try:
-            _unload_ollama_models()
-        finally:
-            stop_owned_ollama()
-        release_workloads(force=True)
+        with STARTUP_TRACE.span("shutdown_model_unload"):
+            try:
+                _unload_ollama_models()
+            finally:
+                stop_owned_ollama()
+        with STARTUP_TRACE.span("shutdown_workload_release"):
+            release_workloads(force=True)
         ACTIVE_PROFILE = "RUN"
         ACTIVE_DEPLOYMENT_MODE = "RUN"
         SIGNAL_SERVICE_CLIENT = SIGNAL_SERVICE_CLIENTS["RUN"]
@@ -5821,6 +5843,8 @@ def shutdown_all_workloads(*, stop_server: bool = True) -> None:
         print(f"[shutdown] cleanup failed: {exc}", flush=True)
         _set_shutdown_status("failed", f"Ariadne shutdown cleanup failed: {exc}")
     finally:
+        STARTUP_TRACE.event("shutdown_finished", duration_ms=round((time.monotonic() - shutdown_started) * 1000, 3),
+                            state=shutdown_status_payload().get("state"))
         if stop_server:
             _schedule_http_server_shutdown()
 
@@ -14470,15 +14494,17 @@ def main() -> None:
     # starting other work or accepting browser requests.
     STARTUP_TRACE.mark("ollama_start", "started")
     try:
-        ollama_startup = start_owned_ollama(
-            OLLAMA_URL,
-            tuple(dict.fromkeys((HOME_CHAT_MODEL, PLANNER_MODEL))),
-        )
+        with STARTUP_TRACE.span("startup_ollama_acquire"):
+            ollama_startup = start_owned_ollama(
+                OLLAMA_URL,
+                tuple(dict.fromkeys((HOME_CHAT_MODEL, PLANNER_MODEL))),
+            )
     except Exception as exc:
         STARTUP_TRACE.mark("ollama_end", "error", error_type=type(exc).__name__)
         raise
-    _apply_model_context_policy()
-    _, runtime_details = observe_ollama_runtime_identity(reason="startup")
+    with STARTUP_TRACE.span("startup_runtime_identity"):
+        _apply_model_context_policy()
+        _, runtime_details = observe_ollama_runtime_identity(reason="startup")
     STARTUP_TRACE.mark(
         "ollama_ready", pid=ollama_startup.get("pid"), state=ollama_startup.get("state"),
         runtime=runtime_details, meaning="owned listener and full model catalogue validated",
@@ -14487,12 +14513,13 @@ def main() -> None:
         "Ariadne Ollama ownership: "
         f"{ollama_startup.get('state')} · {ollama_startup.get('detail')}"
     )
-    runtime_catalog = ollama_catalog()
-    if not runtime_catalog.get("available"):
-        raise RuntimeError(str(runtime_catalog.get("detail") or "Ariadne Ollama catalogue failed its final startup check."))
-    chat_ready, chat_detail = ollama_chat_endpoint_status()
-    if not chat_ready:
-        raise RuntimeError(str(chat_detail or "Ariadne Ollama chat endpoint failed its final startup check."))
+    with STARTUP_TRACE.span("startup_runtime_verify"):
+        runtime_catalog = ollama_catalog()
+        if not runtime_catalog.get("available"):
+            raise RuntimeError(str(runtime_catalog.get("detail") or "Ariadne Ollama catalogue failed its final startup check."))
+        chat_ready, chat_detail = ollama_chat_endpoint_status()
+        if not chat_ready:
+            raise RuntimeError(str(chat_detail or "Ariadne Ollama chat endpoint failed its final startup check."))
     STARTUP_TRACE.mark(
         "runtime_ready", model=HOME_CHAT_MODEL,
         model_residency=HOME_MODEL_PRELOAD_STATUS.get("state"),
@@ -14501,15 +14528,15 @@ def main() -> None:
     STARTUP_TRACE.mark("background_jobs_start", "started")
     if not isolated_test_mode:
         STARTUP_TRACE.mark("background_news_start", "started")
-        following_sync = _sync_following_shared_config(ROOT / "runtime" / "news-service.sqlite3")
-        if not following_sync.get("ok"):
-            print("Ariadne could not synchronize the Following configuration to Synology; it will retry when Following settings are read or changed.", file=sys.stderr)
+        _start_following_config_sync()
         STARTUP_TRACE.mark("background_images_start", "started")
         NEWS_BRIEFING_CACHE.start_background_sync()
         start_news_image_sync()
         WATCHLIST.start()
-    expire_home_chats()
-    httpd = ThreadingHTTPServer((HOST, PORT), AriadneHandler)
+    with STARTUP_TRACE.span("startup_expire_chats"):
+        expire_home_chats()
+    with STARTUP_TRACE.span("startup_bind_listener"):
+        httpd = ThreadingHTTPServer((HOST, PORT), AriadneHandler)
     if tls is not None:
         try:
             httpd.socket = tls.wrap_socket(httpd.socket, server_side=True)

@@ -38,6 +38,19 @@ class StartupTelemetryTests(unittest.TestCase):
         self.assertEqual([row["status"] for row in rows], ["started", "error"])
         self.assertEqual(rows[1]["elapsed_ms"], 250)
 
+    def test_lifecycle_span_records_success_and_failure_duration(self):
+        with self.trace.span("shutdown_step"):
+            self.now += 2
+        with self.assertRaises(ValueError):
+            with self.trace.span("shutdown_step"):
+                self.now += 3
+                raise ValueError("private detail")
+        rows = self.rows()
+        self.assertEqual(rows[1]["detail"]["duration_ms"], 2000)
+        self.assertEqual(rows[3]["status"], "error")
+        self.assertEqual(rows[3]["detail"]["duration_ms"], 3000)
+        self.assertNotIn("private detail", json.dumps(rows))
+
     def test_concurrent_repeated_polling_writes_one_milestone(self):
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             list(pool.map(lambda _: self.trace.connection("signal", "start"), range(100)))

@@ -4,6 +4,9 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ## [Unreleased]
 
+- Added timed core shutdown and startup stages and a restart timing report.
+  Following configuration sync no longer blocks the web listener.
+
 - Individual historical recovery preserves filenames in dated subfolders
   when the intended destination is occupied. Existing files are protected.
 
