@@ -135,6 +135,9 @@ def _dispatch(method, url, body=None, importer=None):
     elif method == 'GET' and path == '/irl/api/v1/historical/next':
         from .historical import next_review
         result = {'next':next_review(cat, get('after')[:300])}
+    elif method == 'GET' and path == '/irl/api/v1/historical/status':
+        from .historical import job_status
+        result = {'job':job_status(cat)}
     elif method == 'GET' and path == '/irl/api/v1/historical':
         from .historical import inventory
         result = (inventory(cat,int(get('offset','0')),int(get('limit','40')),get('refresh')=='1')

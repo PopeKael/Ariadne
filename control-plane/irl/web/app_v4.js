@@ -86,7 +86,7 @@ const pageSize=40;
 function notice(s=''){ $('notice').textContent=s; }
 async function request(path, body, timeout=body===undefined?15000:30000){
  const options={signal:AbortSignal.timeout(timeout)};
- if(path==='transfers')options.cache='no-store';
+ if(path==='transfers'||path==='historical/status')options.cache='no-store';
  if(body!==undefined)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
  const r=await fetch(api+path,options);
  if(!r.headers.get('content-type')?.toLowerCase().includes('application/json'))
@@ -1264,20 +1264,89 @@ $('batch-file').onclick=safe(async event=>{
 });
 async function initHistorical(){
  let data=null, busy=false, lastJob='', stopPending=false, revision=0, mutating=false;
+ let job=null, statusBusy=false, statusKnown=false, legacyStatus=false, inventoryAt=0;
+ try{job=JSON.parse(sessionStorage.getItem('irl-historical-job')||'null');}catch(_){}
  const fmt=s=>{s=Math.max(0,Math.round(s||0));return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m '+s%60+'s';};
  const controls=()=>{
-  const j=data?.job, active=j&&['queued','running','stopping','paused'].includes(j.state);
+  const j=job, active=j&&['queued','running','stopping','paused'].includes(j.state);
   const selection=[...selected].map(id=>selectionInfo.get(id));
   const pending=selection.every(i=>i?.historical_state==='pending');
   const held=selection.length>0&&selection.length<=10&&selection.every(i=>['exception','failure'].includes(i?.historical_state));
-  window.historicalCanStart=!data?.inventory_pending&&!busy&&(!active||(j.state==='paused'&&j.full&&selected.size>0))&&!!data?.counts?.remaining;
+  window.historicalCanStart=statusKnown&&!data?.inventory_pending&&!busy&&(!active||(j.state==='paused'&&j.full&&selected.size>0))&&!!data?.counts?.remaining;
   $('historical-sample').disabled=!info.historical||!window.historicalCanStart||selected.size>10||!pending;
-  $('historical-recover').disabled=busy||!!data?.inventory_pending||!info.historical||!held||!!(active&&!(j.state==='paused'&&j.full));
-  $('historical-full').disabled=busy||!!data?.inventory_pending||!info.historical||!!active||!data?.counts?.remaining;
+  $('historical-recover').disabled=!statusKnown||busy||!!data?.inventory_pending||!info.historical||!held||!!(active&&!(j.state==='paused'&&j.full));
+  $('historical-full').disabled=!statusKnown||busy||!!data?.inventory_pending||!info.historical||!!active||!data?.counts?.remaining;
   $('historical-stop').disabled=stopPending||!j||!['queued','running'].includes(j.state);
-  $('historical-resume').disabled=busy||!!data?.inventory_pending||!info.historical||j?.state!=='paused'||!j?.resume_ready;
+  $('historical-resume').disabled=!statusKnown||busy||!!data?.inventory_pending||!info.historical||j?.state!=='paused'||!j?.resume_ready;
  };
  window.historicalControls=controls;
+ function renderJob(){
+  const j=job;
+  const done=j?(j.counts?.done||0)+(j.counts?.error||0):0;
+  const rate=j?.elapsed_seconds?done/j.elapsed_seconds:0;
+  $('historical-progress').textContent=j?
+   j.state+' · '+done+' / '+(j.total||0)+(j.elapsed_seconds!=null?
+   ' · Elapsed '+fmt(j.elapsed_seconds)+' · '+(rate*60).toFixed(2)+' images/min · ETA '+(rate?fmt((j.total-done)/rate):'unknown'):'')+
+   (j.current?' · '+j.current:'')+(j.operation&&!(j.state==='running'&&j.operation.startsWith('Paused'))?' · '+j.operation:'')+(j.error?' · '+j.error:''):
+   'No historical job has been started.';
+  if(j?.state==='paused'&&!j.resume_ready)$('historical-progress').textContent+=' · Full resume awaits controlled sample acceptance.';
+  const bar=$('historical-bar');bar.hidden=!j;if(j){bar.max=j.total||1;bar.value=done;}
+  $('historical-results').hidden=!j?.results?.length;
+  const results=$('historical-result-list');results.replaceChildren();
+  for(const r of j?.results||[]){
+   const row=el('p',r.source+' · '+r.state+(r.destination?' · '+r.destination:'')+(r.error?' · '+r.error:''));
+   if(r.asset_id)row.append(' ',link('Inspect catalogue',base+'?view=review&asset='+r.asset_id));
+   results.append(row);
+  }
+  controls();
+ }
+ async function loadStatus(){
+  if(statusBusy||mutating)return;
+  const version=revision;statusBusy=true;
+  try{
+   let d, useLegacy=legacyStatus;
+   if(!legacyStatus){
+    try{d=await request('historical/status',undefined,5000);}
+    catch(e){useLegacy=true;if(e.message==='Route not found.')legacyStatus=true;}
+   }
+   if(useLegacy){
+    // Older hosts can still reconnect to a running job without an archive scan.
+    const activity=await request('operations');
+    const op=activity.items.find(r=>r.title==='Historical archive processing'&&['working','waiting','queued'].includes(r.state));
+    if(op){
+     const id=op.id.slice(4);
+     if(version!==revision)return;
+     if(job?.id!==id){
+      job={id,state:op.state==='queued'?'queued':'running',counts:{done:op.done||0},total:op.total||0,operation:op.stage};
+      sessionStorage.setItem('irl-historical-job',JSON.stringify(job));
+      renderJob();
+     }
+     const detail=await request('jobs/'+id);
+     const j=detail.job;
+     const checkpoint=data?.job?.id===id?data.job:null;
+     d={job:{...checkpoint,...j,counts:{done:j.done-j.failed,error:j.failed},
+      elapsed_seconds:checkpoint?checkpoint.elapsed_seconds+Math.max(0,(Date.now()-inventoryAt)/1000):undefined,
+      operation:op.stage}};
+    }else{
+     // The full inventory supplies paused and completed job details on older hosts.
+     const known=job?.id||data?.job?.id;
+     if(known){
+      const detail=await request('jobs/'+known);
+      d={job:{...(data?.job?.id===known?data.job:job),...detail.job,
+       counts:{done:detail.job.done-detail.job.failed,error:detail.job.failed}}};
+     }else{if(!data)return;d={job:data.job};}
+    }
+   }
+   if(version!==revision)return;
+   job=d.job;statusKnown=true;
+   if(job)sessionStorage.setItem('irl-historical-job',JSON.stringify(job));
+   else sessionStorage.removeItem('irl-historical-job');
+   renderJob();
+  }catch(e){
+   if(version===revision)$('historical-progress').textContent='Job status temporarily unavailable. '+
+    (job&&['queued','running'].includes(job.state)?'Stop remains available for the last known job. ':'')+'Retrying automatically. '+e.message;
+  }finally{statusBusy=false;}
+ }
  async function load(refresh=false){
   if(busy||mutating)return;
   const version=revision;busy=true;controls();
@@ -1286,37 +1355,27 @@ async function initHistorical(){
    if(version!==revision)return;
    if(d.scanning){data=null;$('historical-progress').textContent='Reading archive root…';return;}
    if(d.error)throw Error(d.error);
-   data=d;
-   const c=d.counts,j=d.job;
+   data=d;inventoryAt=Date.now();
+   if(legacyStatus&&!statusKnown)loadStatus();
+   const c=d.counts;
    $('historical-counts').textContent='Remaining '+c.remaining+' · Processed '+c.processed+
     ' · Filed '+c.filed+' · Exceptions '+c.exceptions+' · Failures '+c.failures;
-   const done=j?(j.counts.done||0)+(j.counts.error||0):0;
-   const rate=j?.elapsed_seconds?done/j.elapsed_seconds:0;
-   $('historical-progress').textContent=j?
-    j.state+' · '+done+' / '+j.total+' · Elapsed '+fmt(j.elapsed_seconds)+
-    ' · '+(rate*60).toFixed(2)+' images/min · ETA '+(rate?fmt((j.total-done)/rate):'unknown')+
-   (j.current?' · '+j.current:'')+(j.operation&&!(j.state==='running'&&j.operation.startsWith('Paused'))?' · '+j.operation:'')+(j.error?' · '+j.error:''):
-    'No historical job has been started.';
-   if(d.discovery_warning)$('historical-progress').textContent+=' · Archive refresh failed: '+d.discovery_warning;
-   if(d.inventory_pending)$('historical-progress').textContent+=' · Indexing missing catalogue facts in the background; browsing remains available.';
-   if(!info.historical)$('historical-progress').textContent+=' · Archive writes and local inference are required to start.';
-   if(j?.state==='paused'&&!j.resume_ready)$('historical-progress').textContent+=' · Full resume awaits controlled sample acceptance.';
-   const bar=$('historical-bar');bar.hidden=!j;if(j){bar.max=j.total||1;bar.value=done;}
-   $('historical-results').hidden=!j?.results?.length;
-   const results=$('historical-result-list');results.replaceChildren();
-   for(const r of j?.results||[]){
-    const row=el('p',r.source+' · '+r.state+(r.destination?' · '+r.destination:'')+(r.error?' · '+r.error:''));
-    if(r.asset_id)row.append(' ',link('Inspect catalogue',base+'?view=review&asset='+r.asset_id));
-    results.append(row);
-   }
-   const signature=JSON.stringify([c,j?.id,j?.state,j?.counts]);
+   if(d.discovery_warning)$('historical-counts').textContent+=' · Archive refresh failed: '+d.discovery_warning;
+   if(d.inventory_pending)$('historical-counts').textContent+=' · Indexing missing catalogue facts in the background.';
+   const signature=JSON.stringify(c);
    if(signature!==lastJob){lastJob=signature;if(pageReady)await browse(true);}
   }finally{busy=false;controls();}
  }
  async function send(path,body){
   mutating=true;revision++;
-  try{await request('historical/'+path,Object.assign({confirmed:true},body));}
+  try{
+   const response=await request('historical/'+path,Object.assign({confirmed:true},body));
+   if(response.job)job={id:response.job,state:'queued',total:response.total,counts:{}};
+   else if(response.state&&job)job.state=response.state;
+   if(job)sessionStorage.setItem('irl-historical-job',JSON.stringify(job));
+  }
   finally{mutating=false;revision++;}
+  await loadStatus();
   await load();
  }
  $('historical-filter').onchange=safe(()=>{offset=0;return browse();});
@@ -1340,12 +1399,13 @@ async function initHistorical(){
   try{await send('start',{full:true});}finally{controls();}
  });
  $('historical-stop').onclick=safe(async()=>{
-  if(!data?.job||stopPending)return;
-  const id=data.job.id;stopPending=true;mutating=true;revision++;controls();
+  if(!job||stopPending)return;
+  const id=job.id;stopPending=true;mutating=true;revision++;controls();
   $('historical-progress').textContent='Stopping · waiting for the current verified transaction…';
   try{
    const response=await request('historical/'+id+'/stop',{confirmed:true});
-   if(data?.job?.id===id)data.job.state=response.state;
+   if(job?.id===id)job.state=response.state;
+   if(job)sessionStorage.setItem('irl-historical-job',JSON.stringify(job));
    $('historical-progress').textContent=response.state==='paused'?'Paused · processing stopped':
     'Stopping · completing the current verified transaction…';
   }catch(e){
@@ -1353,18 +1413,22 @@ async function initHistorical(){
    $('historical-progress').textContent='Stop not confirmed. Retry Stop or check the job status. '+e.message;
    throw e;
   }finally{stopPending=false;mutating=false;revision++;controls();}
-  await load();
+  await loadStatus();
  });
  for(const action of ['resume']){
   $('historical-'+action).onclick=safe(async()=>{
    const message={stop:'Stop after the current image?',resume:'Authorise resuming this historical job?',
     accept:'Accept the completed controlled subset and enable full-archive start?'}[action];
-   if(data?.job&&confirm(message))await send(data.job.id+'/'+action,{});
+   if(job&&confirm(message)){await send(job.id+'/'+action,{});await loadStatus();}
   });
  }
  $('historical-refresh').onclick=safe(async()=>{lastJob='';await load(true);});
+ controls();
+ setInterval(()=>{if(!document.hidden)loadStatus();},3000);
+ timer=setInterval(()=>{if(!document.hidden)load().catch(e=>notice(e.message));},30000);
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadStatus();load().catch(e=>notice(e.message));}});
+ loadStatus();
  await load();
- timer=setInterval(()=>{if(!document.hidden)load().catch(e=>notice(e.message));},5000);
 }
 
 safe(async()=>{

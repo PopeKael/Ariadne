@@ -194,6 +194,37 @@ def reappeared_names(cat):
             "SELECT path_key FROM historical_items WHERE state='filed'") if r[0] in names]
 
 
+def job_status(cat, db=None):
+    """Read the durable job checkpoint without enumerating the archive root."""
+    if db is None:
+        with cat.connect() as connection:
+            return job_status(cat, connection)
+    current = db.execute("""SELECT id,state,created,updated,error,request FROM jobs
+      WHERE kind='historical' ORDER BY CASE WHEN state IN ('running','stopping','queued','paused')
+      THEN 0 ELSE 1 END,created DESC LIMIT 1""").fetchone()
+    if not current:
+        return None
+    job = dict(current)
+    request = json.loads(job.pop('request'))
+    job['full'] = bool(request.get('full'))
+    job['resume_ready'] = True
+    job['filed'] = db.execute("SELECT count(*) FROM historical_items WHERE job_id=? AND state='filed'",
+                             (job['id'],)).fetchone()[0]
+    job['counts'] = dict(db.execute('SELECT state,count(*) FROM job_items WHERE job_id=? GROUP BY state', (job['id'],)))
+    job['total'] = sum(job['counts'].values())
+    job['elapsed_seconds'] = db.execute("""SELECT coalesce(sum(max(0,coalesce(ended,?)-started)),0)
+      FROM historical_sessions WHERE job_id=?""", (time.time(),job['id'])).fetchone()[0]
+    job['current'] = (db.execute("SELECT item FROM job_items WHERE job_id=? AND state='running' LIMIT 1",
+                                 (job['id'],)).fetchone() or [''])[0]
+    from operation_state import registry
+    operation = next((r for r in registry.snapshot('irl') if r['id']=='irl:'+job['id']), {})
+    job['operation'] = operation.get('stage', '')
+    if not job['full']:
+        job['results'] = [dict(r) for r in db.execute("""SELECT source,asset_id,state,destination,error
+          FROM historical_items WHERE job_id=? ORDER BY source LIMIT ?""", (job['id'],SAMPLE_LIMIT))]
+    return job
+
+
 def inventory(cat, offset=0, limit=40, refresh=False):
     scan = discovery(cat, refresh)
     if scan.get('scanning') or scan.get('error'):
@@ -206,9 +237,6 @@ def inventory(cat, offset=0, limit=40, refresh=False):
           FROM assets a WHERE a.root='archive' AND instr(a.path,'/')=0 AND instr(a.path,char(92))=0""")}
         history = {r['path_key']: dict(r) for r in db.execute('SELECT * FROM historical_items')}
         accepted = db.execute('SELECT job_id FROM historical_acceptance WHERE singleton=1').fetchone()
-        current = db.execute("""SELECT id,state,created,updated,error,request FROM jobs
-          WHERE kind='historical' ORDER BY CASE WHEN state IN ('running','stopping','queued','paused')
-          THEN 0 ELSE 1 END,created DESC LIMIT 1""").fetchone()
         counts = {'remaining': 0, 'processed': 0, 'filed': 0, 'exceptions': 0, 'failures': 0}
         for h in history.values():
             if h['state'] == 'filed': counts['filed'] += 1
@@ -232,26 +260,7 @@ def inventory(cat, offset=0, limit=40, refresh=False):
                           'category': a['category'] if a else '',
                           'saved_analysis': bool(a and (a['suggested'] or a['enriched'])),
                           'error': (h or {}).get('error', '')})
-        job = dict(current) if current else None
-        if job:
-            request = json.loads(job.pop('request'))
-            job['full'] = bool(request.get('full'))
-            job['resume_ready'] = True
-            job['filed'] = db.execute("SELECT count(*) FROM historical_items WHERE job_id=? AND state='filed'",
-                                     (job['id'],)).fetchone()[0]
-            job['counts'] = dict(db.execute('SELECT state,count(*) FROM job_items WHERE job_id=? GROUP BY state', (job['id'],)))
-            job['total'] = sum(job['counts'].values())
-            now = time.time()
-            job['elapsed_seconds'] = db.execute("""SELECT coalesce(sum(max(0,coalesce(ended,?)-started)),0)
-              FROM historical_sessions WHERE job_id=?""", (now,job['id'])).fetchone()[0]
-            job['current'] = (db.execute("SELECT item FROM job_items WHERE job_id=? AND state='running' LIMIT 1",
-                                        (job['id'],)).fetchone() or [''])[0]
-            from operation_state import registry
-            operation = next((r for r in registry.snapshot('irl') if r['id']=='irl:'+job['id']), {})
-            job['operation'] = operation.get('stage', '')
-            if not job['full']:
-                job['results'] = [dict(r) for r in db.execute("""SELECT source,asset_id,state,destination,error
-                  FROM historical_items WHERE job_id=? ORDER BY source LIMIT ?""", (job['id'],SAMPLE_LIMIT))]
+        job = job_status(cat, db)
         return {'counts': counts, 'items': items[max(0, offset):max(0, offset)+min(100, max(1, limit))],
                 'total': len(items), 'accepted': bool(accepted), 'job': job, 'sample_limit': SAMPLE_LIMIT,
                 'inventory_pending': bool(scan.get('inventory_pending')),
