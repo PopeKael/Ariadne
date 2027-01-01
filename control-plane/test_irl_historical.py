@@ -54,6 +54,51 @@ class HistoricalTests(unittest.TestCase):
             time.sleep(.01)
         self.fail('Job timed out')
 
+    def test_review_recovery_files_failures_and_exceptions_without_inference(self):
+        from irl.catalogue import dump, stamp
+        images = []
+        for name, state in [('failure.jpg','failure'), ('exception.jpg','exception')]:
+            path = self.image(name)
+            ident = self.cat.index('archive', name)
+            self.cat.review(ident, {'title':'Mountain lake','description':'A mountain lake at sunrise.',
+                                    'category':'nature','tags':['lake'],'status':'reviewed'})
+            images.append((path,ident,state,digest(path)))
+        full = '45a48c16-424a-485e-9955-bb7945708cec'
+        with self.cat.connect() as db:
+            db.execute('INSERT INTO jobs(id,kind,state,request,created,updated,error) VALUES(?,?,?,?,?,?,?)',
+                       (full,'historical','paused',dump({'full':True}),stamp(),stamp(),'Stopped'))
+            for path,ident,state,sha in images:
+                db.execute("INSERT INTO historical_items(path_key,source,state,error,job_id,updated) VALUES(?,?,?,?,?,?)",
+                           (path.name,path.name,state,'Original failure',full,stamp()))
+                db.execute("INSERT INTO job_items(job_id,item,state,error) VALUES(?,?,'error','Original failure')",
+                           (full,path.name))
+        self.scan()
+        def unexpected(path): raise AssertionError('Approved metadata should be reused')
+        worker = self.worker(unexpected)
+        for path,ident,state,sha in images:
+            from irl import webapi
+            with patch.object(webapi,'instance',return_value=(self.cat,worker)):
+                status,_,asset = webapi._dispatch('GET','/irl/api/v1/assets/'+ident)
+                self.assertEqual(status,200)
+                self.assertEqual(asset['historical_recovery']['state'],state)
+                route = '/irl/api/v1/assets/'+ident+'/historical-recover'
+                with self.assertRaises(ValueError): webapi._dispatch('POST',route,{})
+                status,_,response = webapi._dispatch('POST',route,{'confirmed':True})
+                self.assertEqual(status,200)
+                job = response['job']
+            self.wait_state(job)
+            self.assertFalse(path.exists())
+            with self.cat.connect() as db:
+                item = db.execute('SELECT state,destination FROM historical_items WHERE path_key=?',(path.name,)).fetchone()
+                self.assertEqual(item['state'],'filed')
+                self.assertEqual(digest(self.root/item['destination']),sha)
+                self.assertEqual(db.execute('SELECT state FROM job_items WHERE job_id=? AND item=?',
+                                            (full,path.name)).fetchone()[0],'done')
+                self.assertTrue(db.execute("SELECT 1 FROM events WHERE action='historical_checkpoint_reconciled' AND asset_id=?",(ident,)).fetchone())
+            self.assertIsNone(h.recovery_for_asset(worker,ident))
+        with self.cat.connect() as db:
+            self.assertEqual(db.execute('SELECT state FROM jobs WHERE id=?',(full,)).fetchone()[0],'paused')
+
     def test_scope_authorisation_and_verified_filing(self):
         p = self.image('IMG_001.jpg'); sha = digest(p)
         nested = self.image('old/leave.jpg')

@@ -76,7 +76,7 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <button id="historical-full" class="primary" disabled>Start Processing</button>
 <button id="historical-stop" disabled>Stop after current image</button>
 <button id="historical-resume" disabled>Resume</button>
-<button id="historical-recover" disabled>Recover selected exceptions</button>
+<button id="historical-recover" disabled>Recover selected images</button>
 <button id="historical-refresh">Rescan archive root</button>
 </div>
 <label>Historical status <select id="historical-filter"><option value="">All</option><option value="pending">Pending</option><option value="exception">Exceptions</option><option value="failure">Failures</option></select></label>
@@ -139,6 +139,8 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <button id="use-origin-suggestion" type="button" hidden>Use origin suggestion in review</button>
 <button id="inspect-metadata" type="button">Enrich source metadata only</button><p id="inspection-status" role="status" aria-live="polite"></p></div>
 <form id="review-form" class="panel"><span class="kicker">REVIEW</span><h2 id="classification-heading">Classification</h2><p id="suggestion"></p>
+<div id="historical-review-actions" hidden><p id="historical-review-status" role="status" aria-live="polite"></p>
+<button id="historical-review-recover" class="primary" type="button" disabled>Recover and file</button></div>
 <div id="approved-actions" hidden><p id="approved-info"></p><div id="file-preview" role="status" aria-live="polite"></div>
 <button id="file-image" class="primary" type="button" disabled>File image to archive</button><button id="preview-file" type="button" hidden>Retry destination check</button>
 <button id="edit-reviewed" type="button">Edit approved metadata</button><div id="next-filing-task" class="actions"></div></div>

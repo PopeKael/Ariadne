@@ -605,8 +605,16 @@ $('auto').onclick=safe(()=>{const threshold=Number($('threshold').value), catego
  if(threshold<.9||threshold>1||!category)throw Error('Choose valid rules.');
  if(confirm('Apply these rules to the selected images?'))return submitJob({kind:'classify',ids:[...selected],mode:'autonomous',rules:{enabled:true,version:1,threshold,categories:[category]}});
 });
+let historicalReviewRecovery=null, historicalReviewSubmitting=false;
 async function loadReview(id){
  const a=await request('assets/'+id);current=id;currentRoot=a.root;$('review').hidden=false;
+ historicalReviewRecovery=a.historical_recovery||null;
+ $('historical-review-actions').hidden=!historicalReviewRecovery;
+ $('historical-review-recover').disabled=!historicalReviewRecovery?.available||a.status!=='reviewed'||historicalReviewSubmitting;
+ $('historical-review-status').textContent=historicalReviewRecovery?
+  (a.status!=='reviewed'?'Approve and save the catalogue metadata before filing.':
+   !historicalReviewRecovery.available?'Historical recovery is unavailable while another job is active or filing is disabled.':
+   'Metadata approved. The historical image still needs verified filing.'):'';
  renderEnrichment(a);
  if(reviewViewer)reviewViewer.destroy();
  const originalId=a.status==='source_removed'?(a.filing_links||[]).find(l=>l.root==='archive'&&l.relation==='filed_as')?.id:id;
@@ -631,6 +639,7 @@ async function loadReview(id){
   $('save-next').hidden=reviewed||completed||ids.indexOf(id)<0||ids.indexOf(id)>=ids.length-1;
   $('save-next').textContent='Save and next selected';
  }
+ if(historicalReviewRecovery)$('save-next').hidden=true;
  $('undo-review').hidden=completed||!reviewed||filed;
  $('edit-reviewed').hidden=completed||filed;
  $('inspect-metadata').hidden=completed;
@@ -665,6 +674,30 @@ async function loadReview(id){
  for(const [id,key] of [['secondary','secondary_categories'],['collections','collections'],['entities','entities']])$(id).value=(d[key]||[]).join(', ');
  if(reviewed&&!filed&&a.lifecycle==='ready_to_file'&&a.root==='inbox')await prepareApprovedDestination(id);
 }
+$('historical-review-recover').onclick=async()=>{
+ const id=current, button=$('historical-review-recover'), status=$('historical-review-status');
+ if(button.disabled||!historicalReviewRecovery?.available||historicalReviewSubmitting)return;
+ if(!confirm('Recover and file this historical image using its approved metadata? The source is removed only after verified filing.'))return;
+ historicalReviewSubmitting=true;button.disabled=true;status.textContent='Submitting verified historical recovery…';
+ try{
+  const {job}=await request('assets/'+id+'/historical-recover',{confirmed:true});
+  if(!job)throw Error('Recovery job could not be identified.');
+  while(current===id){
+   const d=await request('jobs/'+job);
+   if(d.job.state==='completed'){
+    historicalReviewSubmitting=false;
+    await loadReview(id);
+    status.textContent=historicalReviewRecovery?'Recovery did not finish successfully. Check Bulk jobs for details.':'Historical filing verified.';
+    return;
+   }
+   if(['paused','cancelled','failed'].includes(d.job.state))throw Error(d.job.error||d.job.state);
+   status.textContent='Historical recovery · '+d.job.state+' · '+job;
+   await new Promise(resolve=>setTimeout(resolve,1200));
+  }
+ }catch(e){
+  if(current===id)status.textContent='Recovery could not be confirmed. Check Bulk jobs before retrying. '+e.message;
+ }finally{historicalReviewSubmitting=false;}
+};
 function renderEnrichment(a){
  const target=$('enrichment-results'), status=$('enrichment-status'), generate=$('generate-enrichment');
  target.replaceChildren();$('accept-recommended').hidden=true;
@@ -770,7 +803,8 @@ async function prepareApprovedDestination(id){
   $('preview-file').hidden=false;
  }
 }
-$('edit-reviewed').onclick=()=>{$('review-fields').hidden=false;$('save-review').hidden=false;$('save-next').hidden=false;$('edit-reviewed').hidden=true;$('file-image').hidden=true;$('preview-file').hidden=true;};
+$('edit-reviewed').onclick=()=>{$('review-fields').hidden=false;$('save-review').hidden=false;$('save-next').hidden=!!historicalReviewRecovery;$('edit-reviewed').hidden=true;$('file-image').hidden=true;$('preview-file').hidden=true;
+ if(historicalReviewRecovery){$('historical-review-recover').disabled=true;$('historical-review-status').textContent='Save the catalogue changes before filing.';}};
 $('preview-file').onclick=safe(()=>prepareApprovedDestination(current));
 async function singleJob(job){
  if(!job)throw Error('Job could not be identified. Check Bulk jobs.');
@@ -802,6 +836,7 @@ async function saveReview(){const sub=$('subcategory').value.trim().replaceAll('
   details:{asset_type:$('review-type').value,origin:$('review-origin').value,origin_basis:$('origin-basis').value,origin_evidence:$('origin-notes').value,
    secondary_categories:csv('secondary'),collections:csv('collections'),entities:csv('entities')}});}
 $('review-form').onsubmit=e=>{e.preventDefault();safe(async()=>{await saveReview();
+ if(historicalReviewRecovery){await loadReview(current);notice('Metadata saved. Use Recover and file to file this image.');return;}
  if(params.get('from')==='batch'){location.href=returnURL();return;}
  if(currentRoot==='inbox'){
   const u=new URL(location.href);u.searchParams.delete('selection');
@@ -1209,7 +1244,7 @@ async function initHistorical(){
  $('historical-recover').onclick=safe(async()=>{
   const names=[...selected].map(id=>selectionInfo.get(id)?.filename).filter(Boolean);
   if(!names.length||names.length>10)return;
-  if(confirm('Recover these '+names.length+' selected exceptions using their saved analysis?')){
+  if(confirm('Recover these '+names.length+' selected images using their saved analysis?')){
    $('historical-recover').disabled=true;
    try{await send('start',{recover:true,names});selected.clear();saveSelection();await browse(true);}
    finally{controls();}

@@ -21,6 +21,35 @@ class ReviewRequired(ValueError):
     pass
 
 
+def recovery_for_asset(jobs, ident):
+    """Find an outstanding root-image recovery, including older unlinked failures."""
+    cat = jobs.catalogue
+    with cat.connect() as db:
+        row = db.execute("""SELECT h.source,h.state,h.error FROM assets a
+          JOIN historical_items h ON h.path_key=a.path_key
+          WHERE a.id=? AND a.root='archive' AND (h.asset_id IS NULL OR h.asset_id=a.id)
+          AND h.state IN ('exception','failure')""", (ident,)).fetchone()
+        if not row or not root_name(row['source']): return None
+        active = db.execute("""SELECT state,request FROM jobs WHERE kind='historical'
+          AND state IN ('queued','running','stopping','paused')""").fetchall()
+    allowed = all(r['state']=='paused' and json.loads(r['request']).get('full') for r in active)
+    return dict(row, available=bool(allowed and jobs.allow_writes and jobs.classifier is not None))
+
+
+def recover_asset(jobs, ident, confirmed=False):
+    """Submit one approved historical image through the existing verified move workflow."""
+    if not confirmed: raise ValueError('Confirm historical recovery and filing.')
+    recovery = recovery_for_asset(jobs, ident)
+    if not recovery or not recovery['available']:
+        raise ValueError('This historical recovery is unavailable. Check the historical job state.')
+    item = jobs.catalogue.get(ident)
+    from .semantic import quality
+    if (item['status'] != 'reviewed' or quality(item, jobs.catalogue.data) or
+            item['category'].split('/')[0] not in jobs.catalogue.taxonomy()['subjects']):
+        raise ValueError('Approve and save valid catalogue metadata before filing.')
+    return start(jobs, confirmed=True, recover=True, names=[recovery['source']], reviewed_only=True)
+
+
 def root_name(name):
     return (isinstance(name, str) and name not in ('', '.', '..') and
             '/' not in name and '\\' not in name and ':' not in name and
@@ -189,7 +218,8 @@ def inventory(cat, offset=0, limit=40, refresh=False):
                 'acceptance_candidate': None, 'accepted_candidate': None}
 
 
-def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None, recover=False, recover_all=False):
+def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None, recover=False, recover_all=False,
+          reviewed_only=False):
     cat = jobs.catalogue
     if not confirmed or not jobs.allow_writes:
         raise ValueError('Explicit historical archive authorisation and archive writes are required.')
@@ -199,6 +229,8 @@ def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None, 
         raise ValueError('Local inference is unavailable.')
     if not isinstance(limit, int) or not 1 <= limit <= SAMPLE_LIMIT:
         raise ValueError('Controlled subsets must contain between 1 and 10 images.')
+    if reviewed_only and (not recover or full or not isinstance(names,list) or len(names)!=1 or recover_all):
+        raise ValueError('Reviewed recovery requires one selected historical image.')
     scan = discovery(cat)
     if 'names' not in scan: raise ValueError('Wait for the read-only archive discovery to finish.')
     if scan.get('inventory_pending'): raise ValueError('Catalogue directory facts are still indexing in the background.')
@@ -237,6 +269,7 @@ def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None, 
         db.execute('INSERT INTO jobs(id,kind,state,request,created,updated) VALUES(?,?,?,?,?,?)',
                    (ident, 'historical', 'queued', dump({'root':'archive','full':bool(full),
                                                        'recovery':bool(recover),
+                                                       'reviewed_only':bool(reviewed_only),
                                                        'recovery_accepted':bool(full)}), stamp(), stamp()))
         db.executemany('INSERT INTO job_items(job_id,item) VALUES(?,?)', ((ident,n) for n in eligible))
         db.executemany("""INSERT INTO historical_items(path_key,source,state,job_id,updated)
@@ -388,7 +421,7 @@ def _move(cat, ident, name, relative):
     return relative
 
 
-def process_item(jobs, name):
+def process_item(jobs, name, reviewed_only=False):
     cat = jobs.catalogue
     if not root_name(name): raise ReviewRequired('Only direct archive images may be processed.')
     key = name.casefold()
@@ -396,6 +429,12 @@ def process_item(jobs, name):
         move = db.execute('SELECT * FROM historical_moves WHERE path_key=?', (key,)).fetchone()
         row = db.execute("SELECT id FROM assets WHERE root='archive' AND path_key=?", (key,)).fetchone()
     if move:
+        if reviewed_only:
+            item = cat.get(move['asset_id'])
+            from .semantic import quality
+            if (item['status'] != 'reviewed' or quality(item,cat.data) or
+                    item['category'].split('/')[0] not in cat.taxonomy()['subjects']):
+                raise ReviewRequired('Catalogue approval changed. Review and save this image before filing.')
         _move(cat, move['asset_id'], name, move['destination'])
         return
     if not cat.path('archive', name).is_file(): raise ReviewRequired('Root source is missing.')
@@ -409,6 +448,8 @@ def process_item(jobs, name):
     fields = {k:item[k] for k in ('title','description','category','tags','details')}
     usable = (item['status']=='reviewed' and not quality(item,cat.data)
               and item['category'].split('/')[0] in cat.taxonomy()['subjects'])
+    if reviewed_only and not usable:
+        raise ReviewRequired('Catalogue approval changed. Review and save this image before filing.')
     if not usable:
         result = item.get('suggestion')
         if not result and item.get('enrichment'):
@@ -498,6 +539,7 @@ def _process(jobs, ident):
     cat = jobs.catalogue
     with cat.connect() as db:
         done,total = db.execute("SELECT coalesce(sum(state IN ('done','error')),0),count(*) FROM job_items WHERE job_id=?", (ident,)).fetchone()
+        request = json.loads(db.execute('SELECT request FROM jobs WHERE id=?',(ident,)).fetchone()[0])
     while not jobs.stop.is_set():
         with cat.connect() as db:
             # Serialize state checking and claiming with the stop transaction.
@@ -522,7 +564,7 @@ def _process(jobs, ident):
         try:
             from operation_state import reporting
             with reporting(lambda state, stage, message: jobs.publish(ident,'historical','archive',state,stage,done,total,message)):
-                process_item(jobs,name)
+                process_item(jobs,name,reviewed_only=bool(request.get('reviewed_only')))
             status, error = 'done', ''
         except Exception as exc:
             error = str(exc)[:1000]

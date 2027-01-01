@@ -251,6 +251,12 @@ def _dispatch(method, url, body=None, importer=None):
             p = cat.content(ident)
             return 200, mimetypes.guess_type(p.name)[0] or 'application/octet-stream', p.read_bytes()
         result = cat.get(ident)
+        if result['root']=='archive':
+            from .historical import recovery_for_asset
+            result['historical_recovery'] = recovery_for_asset(jobs, ident)
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/historical-recover', path)):
+        from .historical import recover_asset
+        result = recover_asset(jobs, m[1], confirmed=body.get('confirmed') is True)
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/review', path)):
         result = cat.review(m[1], body)
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/enrich', path)):
