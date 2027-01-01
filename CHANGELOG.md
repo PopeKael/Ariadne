@@ -4,6 +4,10 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ## [Unreleased]
 
+- Added **Recover and file** to Assisted Review for approved historical failures
+  and exceptions. Renamed the bulk action **Recover selected images**. The
+  confirmed action uses verified filing and leaves the full job paused.
+
 - Added return navigation from hosted VRL and made successful transfer dismissals immediately visible.
 
 - Added persistent dismissal and refresh of completed IRL-to-VRL transfer notifications.

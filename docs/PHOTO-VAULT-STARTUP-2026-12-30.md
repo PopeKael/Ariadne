@@ -42,6 +42,19 @@ verification continued in the background before selection became available.
 The browser check opened the shared original viewer and selected and cleared
 one image without starting processing.
 
+## Historical review recovery
+
+Open **Inspect catalogue** for a historical failure or exception, approve and
+save the metadata, then choose **Recover and file**. Confirm the individual
+verified filing. The full historical job remains paused. The worker rechecks
+approval before filing and holds changed records for review. **Recover selected
+images** remains available for up to ten held images. Check Bulk jobs if the
+result is uncertain.
+
+Focused tests cover the individual recovery route, failure and exception
+states, checkpoint reconciliation and preserved pause state using disposable
+files. Live browser acceptance of the new action remains outstanding.
+
 ## Recovery
 
 Jobs and the move journal remain durable. A restart pauses interrupted historical
