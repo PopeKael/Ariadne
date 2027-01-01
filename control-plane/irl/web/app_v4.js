@@ -710,11 +710,12 @@ async function loadReview(id){
  for(const [id,key] of [['secondary','secondary_categories'],['collections','collections'],['entities','entities']])$(id).value=(d[key]||[]).join(', ');
  renderHistoricalReview(a);
  if(reviewed&&!filed&&a.lifecycle==='ready_to_file'&&a.root==='inbox')await prepareApprovedDestination(id);
+ return a;
 }
 $('historical-review-recover').onclick=async()=>{
  const id=current, button=$('historical-review-recover'), status=$('historical-review-status');
  if(button.disabled||!historicalReviewRecovery?.available||historicalReviewSubmitting)return;
- if(!confirm('Recover and file this historical image using its approved metadata? The source is removed only after verified filing.'))return;
+ if(!confirm('Recover and file this historical image using its approved metadata? If the filename is occupied, a dated subfolder will be used. The source is removed only after verified filing.'))return;
  historicalReviewSubmitting=true;button.disabled=true;status.textContent='Submitting verified historical recovery…';
  try{
   const {job}=await request('assets/'+id+'/historical-recover',{confirmed:true});
@@ -724,11 +725,11 @@ $('historical-review-recover').onclick=async()=>{
    if(d.job.state==='completed'){
     const source=historicalReviewRecovery.source;
     historicalReviewSubmitting=false;
-    await loadReview(id);
+    const refreshed=await loadReview(id);
     if(historicalReviewRecovery)status.textContent='Recovery did not finish successfully. '+(historicalReviewRecovery.error||'Check Bulk jobs for details.');
     else{
      $('historical-review-actions').hidden=false;$('historical-review-recover').hidden=true;
-     status.textContent='Historical filing verified.';await showHistoricalNext(source,id);
+     status.textContent='Historical filing verified. Filed at '+refreshed.path+'.';await showHistoricalNext(source,id);
     }
     return;
    }

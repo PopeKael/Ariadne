@@ -153,6 +153,36 @@ class HistoricalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.cat.accept_enrichment(ident,eid,['description'])
 
+    def test_individual_recovery_routes_filename_collision_without_overwrite(self):
+        from irl.catalogue import stamp
+        name = '2011-11-05-flooded-residential-area-2.jpg'
+        source = self.image(name,'red')
+        existing = self.image('Photographs/2011/'+name,'blue')
+        dated = self.image('Photographs/2011/2011-11-05/'+name,'green')
+        original_hash, existing_hash, dated_hash = map(digest,(source,existing,dated))
+        ident = self.cat.index('archive',name)
+        self.cat.index('archive',existing.relative_to(self.root).as_posix())
+        self.cat.index('archive',dated.relative_to(self.root).as_posix())
+        self.cat.review(ident, {'title':'Flooded Residential Area',
+            'description':'Floodwater surrounds houses and metal gates.',
+            'category':'places/urban flooding','tags':['flood'],
+            'details':{'asset_type':'photograph'}})
+        with self.cat.connect() as db:
+            db.execute("INSERT INTO historical_items(path_key,source,asset_id,state,error,updated) VALUES(?,?,?,'exception','Destination filename conflict',?)",
+                       (name,name,ident,stamp()))
+        worker = self.worker(lambda p: self.fail('No inference is needed'))
+        job = h.recover_asset(worker,ident,confirmed=True)['job']
+        self.wait_state(job)
+        self.assertFalse(source.exists())
+        self.assertEqual(digest(existing),existing_hash)
+        self.assertEqual(digest(dated),dated_hash)
+        item = self.cat.get(ident)
+        self.assertEqual(item['path'],f'Photographs/2011/2011-11-05/{original_hash[:12]}/{name}')
+        self.assertEqual(digest(self.root/item['path']),original_hash)
+        with self.cat.connect() as db:
+            self.assertEqual(db.execute('SELECT state FROM historical_items WHERE path_key=?',(name,)).fetchone()[0],'filed')
+            self.assertTrue(db.execute("SELECT 1 FROM events WHERE asset_id=? AND action='historical_destination_disambiguated'",(ident,)).fetchone())
+
     def test_scope_authorisation_and_verified_filing(self):
         p = self.image('IMG_001.jpg'); sha = digest(p)
         nested = self.image('old/leave.jpg')

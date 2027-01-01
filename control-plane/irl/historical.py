@@ -398,7 +398,7 @@ def retry(cat, name, confirmed=False):
     return {'ok':True}
 
 
-def _move(cat, ident, name, relative):
+def _move(cat, ident, name, relative, *, route_conflicts=False):
     """Reuse verified publication and deletion, keeping the same catalogue identity."""
     key = name.casefold()
     source = cat.path('archive', name)
@@ -421,8 +421,30 @@ def _move(cat, ident, name, relative):
                     raise ReviewRequired('An unverified destination appeared. No file was overwritten.')
             else:
                 if asset['path_key'] != key: raise ReviewRequired('Source catalogue path changed.')
-                if dest.exists() or db.execute("SELECT 1 FROM assets WHERE root='archive' AND path_key=?",
-                                               (relative.casefold(),)).fetchone():
+                def occupied(path):
+                    return cat.path('archive',path).exists() or db.execute(
+                        "SELECT 1 FROM assets WHERE root='archive' AND path_key=?",
+                        (path.casefold(),)).fetchone() is not None
+                if occupied(relative) and route_conflicts:
+                    # Individual recovery preserves the original filename. Use a
+                    # dated subdirectory when a different archive item owns it.
+                    from datetime import date
+                    try:
+                        day = date.fromisoformat((asset['image_date'] or '')[:10]).isoformat()
+                    except ValueError:
+                        day = None
+                    parent, filename = relative.rsplit('/',1)
+                    original = relative
+                    prefix = f'{parent}/{day}' if day else parent
+                    candidates = ([f'{prefix}/{filename}'] if day else []) + [
+                        f'{prefix}/{sha[:12]}/{filename}', f'{prefix}/{sha}/{filename}']
+                    relative = next((p for p in candidates
+                                     if len(str(cat.roots['archive'] / p)) <= 240 and not occupied(p)), original)
+                    if relative != original:
+                        dest = cat.path('archive',relative)
+                        cat.event(db, 'historical_destination_disambiguated', ident,
+                                  {'requested':original,'destination':relative})
+                if occupied(relative):
                     raise ReviewRequired('Destination filename conflict. No file was overwritten.')
                 op = str(uuid.uuid4()); stage_rel = relative + '.' + op + '.partial'
                 stage = cat.path('archive', stage_rel)
@@ -571,7 +593,7 @@ def process_item(jobs, name, reviewed_only=False):
         item = cat.get(ident)
     # Preserve the original physical filename, including legacy names.
     plan = filing_proposal(cat,item,item.get('details'),source_root='archive',preserve_filename=True)
-    _move(cat, ident, name, plan['relative'])
+    _move(cat, ident, name, plan['relative'], route_conflicts=reviewed_only)
 
 
 def process(jobs, ident):

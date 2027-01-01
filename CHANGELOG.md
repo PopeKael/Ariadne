@@ -4,6 +4,9 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ## [Unreleased]
 
+- Individual historical recovery preserves filenames in dated subfolders
+  when the intended destination is occupied. Existing files are protected.
+
 - Historical Assisted Review highlights missing filing requirements, accepts saved
   recommendations after empty legacy reviews, and links to the next outstanding
   image after verified filing. The catalogue records destination timestamps.
