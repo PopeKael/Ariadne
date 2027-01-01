@@ -71,3 +71,9 @@ node --test tests/test_irl_selection.cjs
 ```
 
 In the Ariadne checkout the Python tests are under `control-plane`.
+
+## Historical review guidance · 2027-01-01
+
+Assisted Review highlights missing category and description requirements. Apply saved recommendations or edit and save the fields, then use **Recover and file**. After verification, **Next outstanding image** opens the next review. Approval alone does not move the file. The original failure remains in the audit history.
+
+An empty legacy review could materialize default values and make saved recommendations appear stale. Acceptance now handles those defaults while preserving protection against real edits. Filing records destination timestamps for subsequent previews. The isolated internal-browser workflow was verified with synthetic files. The full historical job remains paused.

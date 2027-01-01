@@ -68,6 +68,7 @@ function restoreBrowse(){
  offset=state.offset||0;restoreScroll=state.scroll||0;
 }
 function returnURL(){
+ if(params.get('from')==='historical')return base+'?view=historical';
  if(params.get('from')==='batch'&&params.get('batch'))return base+'?view=batches&batch='+encodeURIComponent(params.get('batch'));
  if(params.get('from')==='approved')return base+'?view=inbox&status=ready_to_file';
  if(params.get('from')!=='browse')return base+'?view=review';
@@ -605,16 +606,51 @@ $('auto').onclick=safe(()=>{const threshold=Number($('threshold').value), catego
  if(threshold<.9||threshold>1||!category)throw Error('Choose valid rules.');
  if(confirm('Apply these rules to the selected images?'))return submitJob({kind:'classify',ids:[...selected],mode:'autonomous',rules:{enabled:true,version:1,threshold,categories:[category]}});
 });
-let historicalReviewRecovery=null, historicalReviewSubmitting=false;
+let historicalReviewRecovery=null, historicalReviewSubmitting=false, historicalDraftDirty=false;
+function showHistoricalIssues(issues=[]){
+ const list=$('historical-review-issues');list.replaceChildren();
+ for(const issue of issues)list.append(el('li',issue.message));
+ for(const field of ['title','category','description']){
+  const input=$(field==='category'?'review-category':field), message=issues.filter(i=>i.field===field).map(i=>i.message).join(' ');
+  $(field+'-issue').textContent=message;input.setAttribute('aria-invalid',String(!!message));
+ }
+ $('historical-review-actions').classList.toggle('needs-attention',!!issues.length);
+}
+async function showHistoricalNext(source,id){
+ const next=$('historical-next');next.hidden=true;
+ try{
+  const {next:row}=await request('historical/next?after='+encodeURIComponent(source));
+  if(current!==id||!row||row.id===id)return;
+  next.href=base+'?view=review&asset='+encodeURIComponent(row.id)+'&from=historical';
+  next.onclick=event=>{
+   if(historicalDraftDirty&&!confirm('Leave this image with unsaved review changes?'))event.preventDefault();
+  };
+  next.hidden=false;
+ }catch(e){if(current===id)$('historical-review-status').textContent+=' Next image could not be loaded. Return to Historical Archive to continue.';}
+}
+function renderHistoricalReview(a){
+ const recovery=historicalReviewRecovery, issues=recovery?.issues||[];
+ $('historical-next').hidden=true;
+ showHistoricalIssues(issues);
+ if(!recovery)return;
+ $('historical-review-recover').disabled=!recovery.available||a.status!=='reviewed'||!!issues.length||historicalReviewSubmitting;
+ if(issues.length){
+  $('historical-review-status').textContent='Action needed before filing. Complete the highlighted fields, or accept the saved AI suggestions.';
+  $('classification-heading').textContent='Complete required metadata';
+  $('review-fields').hidden=false;$('save-review').hidden=false;$('save-next').hidden=true;
+  $('approved-actions').hidden=true;$('edit-reviewed').hidden=true;
+ }else{
+  $('historical-review-status').textContent=a.status!=='reviewed'?'Save the reviewed metadata before filing.':
+   !recovery.available?'Filing is unavailable while another historical job is active or filing is disabled.':
+   'Metadata approved. Verified filing remains outstanding.';
+ }
+ showHistoricalNext(recovery.source,a.id);
+}
 async function loadReview(id){
  const a=await request('assets/'+id);current=id;currentRoot=a.root;$('review').hidden=false;
+ historicalDraftDirty=false;
  historicalReviewRecovery=a.historical_recovery||null;
  $('historical-review-actions').hidden=!historicalReviewRecovery;
- $('historical-review-recover').disabled=!historicalReviewRecovery?.available||a.status!=='reviewed'||historicalReviewSubmitting;
- $('historical-review-status').textContent=historicalReviewRecovery?
-  (a.status!=='reviewed'?'Approve and save the catalogue metadata before filing.':
-   !historicalReviewRecovery.available?'Historical recovery is unavailable while another job is active or filing is disabled.':
-   'Metadata approved. The historical image still needs verified filing.'):'';
  renderEnrichment(a);
  if(reviewViewer)reviewViewer.destroy();
  const originalId=a.status==='source_removed'?(a.filing_links||[]).find(l=>l.root==='archive'&&l.relation==='filed_as')?.id:id;
@@ -672,6 +708,7 @@ async function loadReview(id){
  $('origin-basis').value=d.origin_basis||'unknown';
  $('origin-notes').value=d.origin_evidence||'';
  for(const [id,key] of [['secondary','secondary_categories'],['collections','collections'],['entities','entities']])$(id).value=(d[key]||[]).join(', ');
+ renderHistoricalReview(a);
  if(reviewed&&!filed&&a.lifecycle==='ready_to_file'&&a.root==='inbox')await prepareApprovedDestination(id);
 }
 $('historical-review-recover').onclick=async()=>{
@@ -685,9 +722,14 @@ $('historical-review-recover').onclick=async()=>{
   while(current===id){
    const d=await request('jobs/'+job);
    if(d.job.state==='completed'){
+    const source=historicalReviewRecovery.source;
     historicalReviewSubmitting=false;
     await loadReview(id);
-    status.textContent=historicalReviewRecovery?'Recovery did not finish successfully. Check Bulk jobs for details.':'Historical filing verified.';
+    if(historicalReviewRecovery)status.textContent='Recovery did not finish successfully. '+(historicalReviewRecovery.error||'Check Bulk jobs for details.');
+    else{
+     $('historical-review-actions').hidden=false;$('historical-review-recover').hidden=true;
+     status.textContent='Historical filing verified.';await showHistoricalNext(source,id);
+    }
     return;
    }
    if(['paused','cancelled','failed'].includes(d.job.state))throw Error(d.job.error||d.job.state);
@@ -700,7 +742,7 @@ $('historical-review-recover').onclick=async()=>{
 };
 function renderEnrichment(a){
  const target=$('enrichment-results'), status=$('enrichment-status'), generate=$('generate-enrichment');
- target.replaceChildren();$('accept-recommended').hidden=true;
+ target.replaceChildren();$('accept-recommended').hidden=true;$('historical-use-suggestions').hidden=true;
  const linked=(a.filing_links||[]).find(l=>l.root==='archive'&&l.relation==='filed_as');
  generate.disabled=!info.classification||a.status==='source_removed'||(a.root==='inbox'&&!!linked);
  status.textContent=generate.disabled?(linked?'Open the archive record to enrich it.': 'Local analysis is unavailable.'):'Suggestions are prepared for review. Approved metadata stays unchanged.';
@@ -720,8 +762,24 @@ function renderEnrichment(a){
  if(p.origin_evidence)target.append(el('p','Origin evidence: '+p.origin_evidence));
  if(p.uncertainty)target.append(el('p','Uncertainty: '+p.uncertainty));
  const accept=async fields=>{
-  const updated=await request('assets/'+a.id+'/enrichment/accept',{id:e.id,fields});
-  await loadReview(updated.id);notice('Selected suggestions approved.');
+  if(a.historical_recovery&&historicalDraftDirty&&!confirm('Replace unsaved review edits with the saved AI suggestions?'))return;
+  status.textContent='Saving selected suggestions…';
+  if(a.historical_recovery)$('historical-review-status').textContent='Saving selected suggestions…';
+  try{
+   const updated=await request('assets/'+a.id+'/enrichment/accept',{id:e.id,fields});
+   await loadReview(updated.id);
+   if(a.historical_recovery){
+    $('historical-review-status').textContent=historicalReviewRecovery?.issues?.length?
+     'Suggestions saved. Complete the remaining highlighted fields before filing.':
+     updated.status==='reviewed'?'Suggestions saved. The image is ready for verified filing.':
+     'Suggestions saved. Review the populated fields and save the metadata before filing.';
+   }
+   notice('Selected suggestions saved.');
+  }catch(error){
+   status.textContent='Suggestions were not saved. '+error.message;
+   if(a.historical_recovery)$('historical-review-status').textContent=status.textContent;
+   throw error;
+  }
  };
  for(const [key,value] of Object.entries(p.values)){
   const row=el('div');row.className='enrichment-row';
@@ -731,9 +789,11 @@ function renderEnrichment(a){
   const button=el('button','Accept '+(labels[key]||key));button.type='button';
   button.onclick=safe(()=>accept([key]));row.append(button);target.append(row);
  }
- const recommended=Object.keys(p.values).filter(k=>!p.conflicts.includes(k)&&JSON.stringify(live[k])!==JSON.stringify(p.values[k]));
- const all=$('accept-recommended');all.hidden=!recommended.length;
- all.onclick=safe(()=>accept(recommended));
+ const recommended=Object.keys(p.values).filter(k=>
+  (!p.conflicts.includes(k)||(k==='title'&&a.title_is_placeholder&&p.baseline.title===a.title))&&
+  JSON.stringify(live[k])!==JSON.stringify(p.values[k]));
+ const all=$(a.historical_recovery?'historical-use-suggestions':'accept-recommended');
+ all.hidden=!recommended.length;all.onclick=safe(()=>accept(recommended));
 }
 $('generate-enrichment').onclick=async()=>{
  const button=$('generate-enrichment'), id=current;button.disabled=true;
@@ -832,10 +892,28 @@ $('file-image').onclick=safe(async event=>{
 });
 const csv=id=>$(id).value.split(',').map(x=>x.trim()).filter(Boolean);
 async function saveReview(){const sub=$('subcategory').value.trim().replaceAll('/','-');const category=$('review-category').value;
- await request('assets/'+current+'/review',{title:$('title').value,category:category+(category&&sub?'/'+sub:''),description:$('description').value,tags:csv('tags'),
+ const payload={title:$('title').value,category:category+(category&&sub?'/'+sub:''),description:$('description').value,tags:csv('tags'),
   details:{asset_type:$('review-type').value,origin:$('review-origin').value,origin_basis:$('origin-basis').value,origin_evidence:$('origin-notes').value,
-   secondary_categories:csv('secondary'),collections:csv('collections'),entities:csv('entities')}});}
-$('review-form').onsubmit=e=>{e.preventDefault();safe(async()=>{await saveReview();
+   secondary_categories:csv('secondary'),collections:csv('collections'),entities:csv('entities')}};
+ if(historicalReviewRecovery){
+  const {issues}=await request('assets/'+current+'/historical-review-check',payload);
+  showHistoricalIssues(issues);
+  if(issues.length){
+   $('historical-review-status').textContent='Metadata was not saved. Complete the highlighted fields before filing.';
+   const field=issues[0].field;$('review-fields').hidden=false;
+   $(field==='category'?'review-category':field)?.focus();return false;
+  }
+ }
+ await request('assets/'+current+'/review',payload);return true;
+}
+$('review-form').addEventListener('input',()=>{
+ if(historicalReviewRecovery&&!$('review-fields').hidden){
+  historicalDraftDirty=true;
+  $('historical-review-recover').disabled=true;
+  $('historical-review-status').textContent='Changes are not saved. Save reviewed metadata before filing.';
+ }
+});
+$('review-form').onsubmit=e=>{e.preventDefault();safe(async()=>{if(!await saveReview())return;
  if(historicalReviewRecovery){await loadReview(current);notice('Metadata saved. Use Recover and file to file this image.');return;}
  if(params.get('from')==='batch'){location.href=returnURL();return;}
  if(currentRoot==='inbox'){
@@ -844,7 +922,7 @@ $('review-form').onsubmit=e=>{e.preventDefault();safe(async()=>{await saveReview
   location.href=u.pathname+u.search;return;
  }
  location.href=returnURL();})();};
-$('save-next').onclick=safe(async()=>{await saveReview();
+$('save-next').onclick=safe(async()=>{if(!await saveReview())return;
  if(params.get('selection')==='review'){
   let ids=[];try{ids=JSON.parse(sessionStorage.getItem('irl-review-selection')||'[]');}catch(_){}
   const next=ids[ids.indexOf(current)+1];

@@ -70,6 +70,15 @@ def snapshot(item):
                for k in ('asset_type','secondary_categories','collections','entities','origin')}}
 
 
+def placeholder_title(item):
+    """A filename-derived title can be replaced by a saved descriptive suggestion."""
+    from .filing_policy import machine_name
+    title = str(item.get('title') or '')
+    provenance = (item.get('details') or {}).get('field_provenance', {}).get('title', {})
+    return (title == Path(item.get('path') or '').stem and machine_name(title)
+            and provenance.get('authority') != 'operator_approved')
+
+
 def proposal(result, item):
     from .catalogue import ASSET_TYPES, ORIGINS, SUBJECTS, clean_text
     def string(v, n=300): return clean_text(v)[:n] if isinstance(v,str) else ''
@@ -90,6 +99,7 @@ def proposal(result, item):
     values = {k:v for k,v in values.items() if v}
     conflicts = [k for k,v in values.items() if current.get(k) and current[k] != v
                  and not (k=='title' and assess_title(current[k], current.get('asset_type')) != 'meaningful')
+                 and not (k=='title' and placeholder_title(item))
                  and not (k=='origin' and current[k]=='unknown')
                  and not (k=='asset_type' and current[k]=='image')]
     if assess_title(values.get('title')) != 'meaningful': values.pop('title', None)

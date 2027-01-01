@@ -140,7 +140,10 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <button id="inspect-metadata" type="button">Enrich source metadata only</button><p id="inspection-status" role="status" aria-live="polite"></p></div>
 <form id="review-form" class="panel"><span class="kicker">REVIEW</span><h2 id="classification-heading">Classification</h2><p id="suggestion"></p>
 <div id="historical-review-actions" hidden><p id="historical-review-status" role="status" aria-live="polite"></p>
-<button id="historical-review-recover" class="primary" type="button" disabled>Recover and file</button></div>
+<ul id="historical-review-issues" aria-label="Outstanding requirements"></ul>
+<button id="historical-use-suggestions" class="primary" type="button" hidden>Accept all recommended changes</button>
+<button id="historical-review-recover" class="primary" type="button" disabled>Recover and file</button>
+<a id="historical-next" class="button" hidden>Next outstanding image</a></div>
 <div id="approved-actions" hidden><p id="approved-info"></p><div id="file-preview" role="status" aria-live="polite"></div>
 <button id="file-image" class="primary" type="button" disabled>File image to archive</button><button id="preview-file" type="button" hidden>Retry destination check</button>
 <button id="edit-reviewed" type="button">Edit approved metadata</button><div id="next-filing-task" class="actions"></div></div>
@@ -150,8 +153,8 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <p id="enrichment-status" role="status" aria-live="polite"></p><div id="enrichment-results"></div>
 <button id="accept-recommended" type="button" hidden>Accept all recommended changes</button></section></details>
 <div id="review-fields"><h3>Catalogue decision</h3>
-<label>Title<input id="title" required></label><label>Category<select id="review-category"></select></label><label>Subcategory<input id="subcategory" placeholder="Optional"></label>
-<label>Description<textarea id="description" rows="4"></textarea></label><label>Tags, separated by commas<input id="tags"></label>
+<label>Title<input id="title" required aria-describedby="title-issue"><small id="title-issue" class="review-issue"></small></label><label>Category<select id="review-category" aria-describedby="category-issue"></select><small id="category-issue" class="review-issue"></small></label><label>Subcategory<input id="subcategory" placeholder="Optional"></label>
+<label>Description<textarea id="description" rows="4" aria-describedby="description-issue"></textarea><small id="description-issue" class="review-issue"></small></label><label>Tags, separated by commas<input id="tags"></label>
 <label>Asset type<select id="review-type"></select></label><label>Origin<select id="review-origin"></select></label>
 <label>Origin verification<select id="origin-basis"><option value="unknown">Unknown</option><option value="inferred">Inferred</option><option value="confirmed">Confirmed</option></select></label>
 <label>Origin evidence notes<input id="origin-notes" placeholder="Source or operator evidence"></label>

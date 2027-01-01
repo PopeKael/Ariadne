@@ -4,6 +4,10 @@ All notable repository-level changes are recorded here. Entries describe changes
 
 ## [Unreleased]
 
+- Historical Assisted Review highlights missing filing requirements, accepts saved
+  recommendations after empty legacy reviews, and links to the next outstanding
+  image after verified filing. The catalogue records destination timestamps.
+
 - Added **Recover and file** to Assisted Review for approved historical failures
   and exceptions. Renamed the bulk action **Recover selected images**. The
   confirmed action uses verified filing and leaves the full job paused.

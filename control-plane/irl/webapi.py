@@ -132,6 +132,9 @@ def _dispatch(method, url, body=None, importer=None):
         result = {'readiness_version':4, 'roots': list(cat.roots), 'classification': jobs.classifier is not None, 'filing': jobs.allow_writes,
                   'cleanup': jobs.allow_cleanup, 'unattended':jobs.allow_unattended,
                   'historical': bool(jobs.allow_writes and jobs.classifier and 'archive' in cat.roots)}
+    elif method == 'GET' and path == '/irl/api/v1/historical/next':
+        from .historical import next_review
+        result = {'next':next_review(cat, get('after')[:300])}
     elif method == 'GET' and path == '/irl/api/v1/historical':
         from .historical import inventory
         result = (inventory(cat,int(get('offset','0')),int(get('limit','40')),get('refresh')=='1')
@@ -252,12 +255,22 @@ def _dispatch(method, url, body=None, importer=None):
             return 200, mimetypes.guess_type(p.name)[0] or 'application/octet-stream', p.read_bytes()
         result = cat.get(ident)
         if result['root']=='archive':
-            from .historical import recovery_for_asset
+            from .historical import recovery_for_asset, review_issues
             result['historical_recovery'] = recovery_for_asset(jobs, ident)
+            if result['historical_recovery']:
+                result['historical_recovery']['issues'] = review_issues(cat, result)
+    elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/historical-review-check',path)):
+        from .historical import recovery_for_asset, review_draft_issues
+        if not recovery_for_asset(jobs,m[1]): raise ValueError('No outstanding historical review.')
+        result = {'issues':review_draft_issues(cat,m[1],body)}
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/historical-recover', path)):
         from .historical import recover_asset
         result = recover_asset(jobs, m[1], confirmed=body.get('confirmed') is True)
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/review', path)):
+        from .historical import recovery_for_asset, review_draft_issues
+        if body.get('status','reviewed')=='reviewed' and recovery_for_asset(jobs,m[1]):
+            issues = review_draft_issues(cat,m[1],body)
+            if issues: raise ValueError(' '.join(i['message'] for i in issues))
         result = cat.review(m[1], body)
     elif method == 'POST' and (m := re.fullmatch(rf'/irl/api/v1/assets/({ID})/enrich', path)):
         result = {'id':jobs.submit('enrich', ids=[m[1]])}

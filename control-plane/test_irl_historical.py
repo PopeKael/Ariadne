@@ -83,7 +83,8 @@ class HistoricalTests(unittest.TestCase):
                 self.assertEqual(asset['historical_recovery']['state'],state)
                 route = '/irl/api/v1/assets/'+ident+'/historical-recover'
                 with self.assertRaises(ValueError): webapi._dispatch('POST',route,{})
-                status,_,response = webapi._dispatch('POST',route,{'confirmed':True})
+                with patch('irl.historical.discovery', side_effect=AssertionError('Full discovery is unnecessary')):
+                    status,_,response = webapi._dispatch('POST',route,{'confirmed':True})
                 self.assertEqual(status,200)
                 job = response['job']
             self.wait_state(job)
@@ -92,12 +93,65 @@ class HistoricalTests(unittest.TestCase):
                 item = db.execute('SELECT state,destination FROM historical_items WHERE path_key=?',(path.name,)).fetchone()
                 self.assertEqual(item['state'],'filed')
                 self.assertEqual(digest(self.root/item['destination']),sha)
+                destination = self.root / item['destination']
+                recorded = self.cat.get(ident)
+                self.assertEqual(recorded['mtime_ns'],destination.stat().st_mtime_ns)
+                self.assertEqual(self.cat.original(ident)[1],destination.read_bytes())
                 self.assertEqual(db.execute('SELECT state FROM job_items WHERE job_id=? AND item=?',
                                             (full,path.name)).fetchone()[0],'done')
                 self.assertTrue(db.execute("SELECT 1 FROM events WHERE action='historical_checkpoint_reconciled' AND asset_id=?",(ident,)).fetchone())
             self.assertIsNone(h.recovery_for_asset(worker,ident))
         with self.cat.connect() as db:
             self.assertEqual(db.execute('SELECT state FROM jobs WHERE id=?',(full,)).fetchone()[0],'paused')
+
+    def test_historical_review_guides_missing_fields_and_accepts_saved_ai_after_empty_review(self):
+        from irl import webapi
+        from irl.catalogue import stamp
+        path = self.image('2011-01-26-cable-car-station-3.jpg')
+        ident = self.cat.index('archive',path.name)
+        other = self.image('2011-02-01-other-scene.jpg')
+        other_id = self.cat.index('archive',other.name)
+        with self.cat.connect() as db:
+            for p, a in [(path,ident),(other,other_id)]:
+                db.execute("INSERT INTO historical_items(path_key,source,asset_id,state,error,updated) VALUES(?,?,?,'failure','old failure',?)",
+                           (p.name,p.name,a,stamp()))
+            eid = self.cat.store_enrichment(db,ident,{
+                'short_name':'Cable Car Station','description':'A cable car station surrounded by trees.',
+                'category':'places','subcategory':'transportation hub','tags':['cable car'],
+                'asset_type':'image','origin':'photograph'},'test',self.cat.get(ident))
+        # Simulate a legacy empty approval that materialized form defaults.
+        self.cat.review(ident, {'title':path.stem,'category':'','description':'','tags':[],
+                                'details':{'asset_type':'image','origin':'unknown'}})
+        worker = self.worker()
+        with patch.object(webapi,'instance',return_value=(self.cat,worker)):
+            route = '/irl/api/v1/assets/'+ident
+            _,_,asset = webapi._dispatch('GET',route)
+            self.assertTrue(asset['title_is_placeholder'])
+            self.assertEqual({i['field'] for i in asset['historical_recovery']['issues']},
+                             {'category','description'})
+            with self.assertRaises(ValueError):
+                webapi._dispatch('POST',route+'/review',{'title':path.stem,'category':'','description':''})
+            _,_,check = webapi._dispatch('POST',route+'/historical-review-check',
+                                         {'title':path.stem,'category':'places','description':'A cable car station in a park.'})
+            self.assertEqual(check['issues'],[])
+            fields = list(asset['enrichment']['payload']['values'])
+            _,_,updated = webapi._dispatch('POST',route+'/enrichment/accept',{'id':eid,'fields':fields})
+            self.assertEqual(updated['title'],'Cable Car Station')
+            self.assertEqual(updated['category'],'places/transportation hub')
+            _,_,asset = webapi._dispatch('GET',route)
+            self.assertEqual(asset['historical_recovery']['issues'],[])
+            _,_,nxt = webapi._dispatch('GET','/irl/api/v1/historical/next?after='+path.name)
+            self.assertEqual(nxt['next']['id'],other_id)
+
+    def test_suggestion_acceptance_rejects_real_concurrent_edits(self):
+        from irl.catalogue import stamp
+        p = self.image('a.jpg'); ident = self.cat.index('archive',p.name)
+        with self.cat.connect() as db:
+            eid = self.cat.store_enrichment(db,ident,result(),'test',self.cat.get(ident))
+        self.cat.review(ident, {'title':'Operator title','description':'An operator written description.',
+                                 'category':'nature','tags':['operator']})
+        with self.assertRaises(ValueError):
+            self.cat.accept_enrichment(ident,eid,['description'])
 
     def test_scope_authorisation_and_verified_filing(self):
         p = self.image('IMG_001.jpg'); sha = digest(p)

@@ -476,9 +476,10 @@ class Catalogue:
             result['suggestion'] = json.loads(suggestion['payload']) if suggestion else None
             details = db.execute('SELECT details FROM asset_details WHERE asset_id=?', (ident,)).fetchone()
             result['details'] = json.loads(details[0]) if details else {}
-            from .semantic import assess_title
+            from .semantic import assess_title, placeholder_title
             kind = result['details'].get('asset_type','image')
             result['title_assessment'] = assess_title(result['title'], kind)
+            result['title_is_placeholder'] = placeholder_title(result)
             suggested = (result['suggestion'] or {}).get('short_name')
             result['suggested_title'] = (suggested if result['title_assessment'] != 'meaningful'
                 and assess_title(suggested, kind)=='meaningful' else result['title'])
@@ -534,7 +535,18 @@ class Catalogue:
             if not e or e['id'] != eid: raise ValueError('Suggestions changed. Refresh the review.')
             d = db.execute('SELECT details FROM asset_details WHERE asset_id=?', (ident,)).fetchone()
             item = self.unpack(row); item['details'] = json.loads(d[0]) if d else {}
-            p = json.loads(e['payload']); out = approved_fields(item,p,fields)
+            p = json.loads(e['payload'])
+            # Saving an otherwise empty review can materialize the form's default
+            # values. These do not represent a competing semantic decision.
+            current = snapshot(item)
+            defaults = {'asset_type':'image', 'origin':'unknown'}
+            for field in fields if isinstance(fields,list) else []:
+                if (field in p['values'] and
+                        (current.get(field) == p['values'][field] or
+                         (p['baseline'].get(field) in ('', None) and
+                          field in defaults and current.get(field) == defaults[field]))):
+                    p['baseline'][field] = current.get(field)
+            out = approved_fields(item,p,fields)
             after = {k:out.get(k,item[k]) for k in ('title','description','category','tags','status')}
             details = out.get('details',item['details'])
             provenance = dict(details.get('field_provenance',{}))

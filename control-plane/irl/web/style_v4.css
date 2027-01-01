@@ -100,6 +100,13 @@ button.primary:hover,button.primary:focus-visible{background:#8ce0dc;color:#0820
 @media(max-width:600px){.batch-card{grid-template-columns:72px minmax(0,1fr)}.batch-card img{width:72px;height:72px}}
 .card .actions input[type=checkbox]{position:absolute;top:17px;left:17px;z-index:1;width:24px;height:24px;
  margin:0;padding:0;cursor:pointer;accent-color:#69ceca;box-shadow:0 1px 5px #000b}
+#historical-review-actions{border:1px solid #47646d;border-radius:8px;padding:12px;margin:10px 0}
+#historical-review-actions.needs-attention{border-left:4px solid #d2a358;background:#30291d;color:#f4dfb8}
+#historical-review-issues{padding-left:22px;margin:8px 0}
+#historical-review-issues:empty,.review-issue:empty{display:none}
+.review-issue{display:block;color:#efbc79}
+#review-form [aria-invalid=true]{border-color:#d2a358;outline:1px solid #d2a358}
+#historical-review-actions .button,#historical-review-actions button{margin:4px 5px 4px 0}
 @media(max-width:720px){
  .library-heading{align-items:flex-start;gap:6px}
  .activity-drawer{max-width:42%}

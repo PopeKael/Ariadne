@@ -21,6 +21,47 @@ class ReviewRequired(ValueError):
     pass
 
 
+def review_issues(cat, item):
+    """Return the same requirements used by historical filing as field-level guidance."""
+    from .semantic import quality
+    approved = dict(item, status='reviewed')
+    messages = {
+        'Descriptive title required': ('title', 'Enter a descriptive title.'),
+        'Description needs review': ('description', 'Add a description that meets the configured minimum.'),
+        'Classification required': ('category', 'Choose a primary category.'),
+    }
+    issues = [dict(field=messages.get(issue, ('metadata', issue))[0],
+                   message=messages.get(issue, ('metadata', issue))[1])
+              for issue in quality(approved, cat.data)]
+    primary = str(approved.get('category') or '').split('/')[0]
+    if primary not in cat.taxonomy()['subjects']:
+        issues = [i for i in issues if i['field'] != 'category']
+        issues.append({'field':'category', 'message':'Choose an enabled primary category.'})
+    return issues
+
+
+def review_draft_issues(cat, ident, fields):
+    item = cat.get(ident)
+    draft = dict(item, **{k:fields[k] for k in ('title','description','category') if k in fields})
+    draft['details'] = dict(item.get('details') or {}, **(fields.get('details') or {}))
+    return review_issues(cat, draft)
+
+
+def next_review(cat, after=''):
+    """Find the next outstanding root image, wrapping at the end of the list."""
+    with cat.connect() as db:
+        base = """SELECT a.id,a.title,h.source FROM historical_items h JOIN assets a
+          ON a.path_key=h.path_key AND a.root='archive'
+          WHERE h.state IN ('exception','failure') AND (h.asset_id IS NULL OR h.asset_id=a.id)
+          AND instr(h.source,'/')=0 AND instr(h.source,char(92))=0"""
+        row = db.execute(base + " AND h.path_key>? ORDER BY h.path_key LIMIT 1",
+                         (after.casefold(),)).fetchone()
+        if not row and after:
+            row = db.execute(base + " AND h.path_key<>? ORDER BY h.path_key LIMIT 1",
+                             (after.casefold(),)).fetchone()
+    return dict(row) if row else None
+
+
 def recovery_for_asset(jobs, ident):
     """Find an outstanding root-image recovery, including older unlinked failures."""
     cat = jobs.catalogue
@@ -43,10 +84,10 @@ def recover_asset(jobs, ident, confirmed=False):
     if not recovery or not recovery['available']:
         raise ValueError('This historical recovery is unavailable. Check the historical job state.')
     item = jobs.catalogue.get(ident)
-    from .semantic import quality
-    if (item['status'] != 'reviewed' or quality(item, jobs.catalogue.data) or
-            item['category'].split('/')[0] not in jobs.catalogue.taxonomy()['subjects']):
-        raise ValueError('Approve and save valid catalogue metadata before filing.')
+    issues = review_issues(jobs.catalogue, item)
+    if item['status'] != 'reviewed' or issues:
+        raise ValueError('Save valid catalogue metadata before filing. ' +
+                         ' '.join(i['message'] for i in issues))
     return start(jobs, confirmed=True, recover=True, names=[recovery['source']], reviewed_only=True)
 
 
@@ -231,9 +272,15 @@ def start(jobs, *, confirmed=False, full=False, limit=SAMPLE_LIMIT, names=None, 
         raise ValueError('Controlled subsets must contain between 1 and 10 images.')
     if reviewed_only and (not recover or full or not isinstance(names,list) or len(names)!=1 or recover_all):
         raise ValueError('Reviewed recovery requires one selected historical image.')
-    scan = discovery(cat)
-    if 'names' not in scan: raise ValueError('Wait for the read-only archive discovery to finish.')
-    if scan.get('inventory_pending'): raise ValueError('Catalogue directory facts are still indexing in the background.')
+    if reviewed_only:
+        if not root_name(names[0]) or not cat.path('archive',names[0]).is_file():
+            raise ValueError('The reviewed root image is no longer available.')
+        # A single reviewed asset does not need a full SMB root discovery.
+        scan = {'names':names}
+    else:
+        scan = discovery(cat)
+        if 'names' not in scan: raise ValueError('Wait for the read-only archive discovery to finish.')
+        if scan.get('inventory_pending'): raise ValueError('Catalogue directory facts are still indexing in the background.')
     ident = str(uuid.uuid4())
     with cat.connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -391,12 +438,16 @@ def _move(cat, ident, name, relative):
         if not source.exists() and (not dest.is_file() or digest(dest)!=sha):
             raise OSError('Neither a verified source nor destination is available.')
         publish_verified(source, dest, stage, sha, checkpoint)
+        # Publication creates a new file whose timestamp can differ from the
+        # source. Record the verified destination's facts for previews and reads.
+        destination_stat = dest.stat()
         with cat.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT path_key,sha256 FROM assets WHERE id=?', (ident,)).fetchone()
             if row['sha256'] != sha or row['path_key'] not in (key, relative.casefold()):
                 raise ReviewRequired('Catalogue changed during filing.')
-            db.execute('UPDATE assets SET path=?,path_key=? WHERE id=?', (relative,relative.casefold(),ident))
+            db.execute('UPDATE assets SET path=?,path_key=?,size=?,mtime_ns=? WHERE id=?',
+                       (relative,relative.casefold(),destination_stat.st_size,destination_stat.st_mtime_ns,ident))
             db.execute("UPDATE historical_moves SET state='indexed',updated=? WHERE id=?", (stamp(),op))
             cat.event(db, 'historical_indexed', ident, {'operation':op,'source':name,'destination':relative})
         if source.exists(): remove_verified(source, sha)
