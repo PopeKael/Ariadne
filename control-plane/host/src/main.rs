@@ -239,6 +239,16 @@ fn now_text() -> String {
     format!("{}.{:03}", elapsed.as_secs(), elapsed.subsec_millis())
 }
 
+// Log limits are measured in bytes, but UTF-8 strings may only be sliced at
+// character boundaries. Advance to the next boundary to keep the tail bounded.
+fn log_tail(content: &str, max_bytes: usize) -> &str {
+    let mut start = content.len().saturating_sub(max_bytes);
+    while !content.is_char_boundary(start) {
+        start += 1;
+    }
+    &content[start..]
+}
+
 fn log_line(message: impl AsRef<str>) {
     let guard = LOG_LOCK.get_or_init(|| Mutex::new(())).lock();
     if guard.is_err() {
@@ -255,8 +265,7 @@ fn log_line(message: impl AsRef<str>) {
     if let Ok(metadata) = fs::metadata(&file_path) {
         if metadata.len() > 256 * 1024 {
             if let Ok(content) = fs::read_to_string(&file_path) {
-                let keep = content.len().min(128 * 1024);
-                let _ = fs::write(&file_path, &content[content.len() - keep..]);
+                let _ = fs::write(&file_path, log_tail(&content, 128 * 1024));
             }
         }
     }
@@ -3469,6 +3478,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_rotation_preserves_utf8_boundaries() {
+        assert_eq!(super::log_tail("abc—def", 5), "def");
+        assert_eq!(super::log_tail("abc—def", 6), "—def");
+        assert_eq!(super::log_tail("abc—def", 0), "");
+        assert_eq!(super::log_tail("abc—def", 100), "abc—def");
+        let content = format!("{}—{}", "x".repeat(131_160), "y".repeat(131_070));
+        assert!(super::log_tail(&content, 131_072).len() <= 131_072);
+    }
+
     use super::{
         classify_tray_event, clamp_premultiplied_rgba, dungeon_startup_failure,
         drag_threshold_crossed, layout_height,

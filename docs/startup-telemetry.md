@@ -78,3 +78,15 @@ The first browser was opened later, so its 34.6-second application acknowledgeme
 The largest measured waits were Ollama startup/validation and Qwen preload. Hera news varied from 16 ms to 1.52 seconds and remained asynchronous. Neither launch showed Hera failures. These observations do not prove the cause of the unusually slow original boot: its overwritten/missing startup evidence cannot be reconstructed confidently, and these were application restarts after Windows had settled, not a new Windows boot.
 
 Deferred: startup optimisation, Windows boot contention profiling, detailed subphases inside Ollama ownership/catalogue handling, detailed UI network/render breakdown, automatic trace retention, and compositor-level paint measurement. The earlier TLDR streaming and comparative-research diagnoses remain unchanged.
+
+## UTF-8 log rotation startup fix
+
+The Host previously sliced its UTF-8 log at an arbitrary byte offset when the
+log exceeded 256 KiB. A cut inside a multibyte character could panic before
+avatar or core startup. Rotation now advances to a character boundary.
+
+The boundary regression test passed. The release Host was rebuilt at
+`control-plane/host/target-msvc/release/ariadne-host.exe` and launched against
+the existing oversized log. Startup reached `core_ready` in 8.83 seconds and
+logged animated idle playback. The previous executable is retained in
+`.host-build-msvc/log-rotation-test/previous-ariadne-host.exe` for rollback.
