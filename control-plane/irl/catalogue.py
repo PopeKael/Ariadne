@@ -697,8 +697,11 @@ class Catalogue:
             if quick and historical and not searching and sort in ('newest','oldest'):
                 page_source = ' FROM assets a INDEXED BY assets_browse_date'
             with stage('browse.page', 250):
-                rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + page_source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
-                                  [*search_args,*args, size+int(quick), max(0, offset)]).fetchall()
+                with stage('browse.sql_execute', 250):
+                    cursor = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + page_source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
+                                        [*search_args,*args, size+int(quick), max(0, offset)])
+                with stage('browse.sql_fetch', 250):
+                    rows = cursor.fetchall()
             has_more = quick and len(rows)>size
             if quick: rows = rows[:size]
             measure('browse_sql_page', page_started)

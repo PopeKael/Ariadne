@@ -1,6 +1,7 @@
 """HTTP adapter shared by the Ariadne control plane and isolated test server."""
 import json
 from functools import partial
+from contextlib import nullcontext
 import mimetypes
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ from operation_state import registry
 from .catalogue import Catalogue, measure, performance_metrics
 from .jobs import Jobs
 from .filing import plan_asset
-from .diagnostics import event as diagnostic, stage
+from .diagnostics import event as diagnostic, stage, request_trace
 
 WEB = Path(__file__).with_name('web')
 _instance = None
@@ -100,18 +101,24 @@ def dispatch(method, url, body=None, importer=None):
             'assets' if path == '/irl/api/v1/assets' else
             'page' if path == '/image-reference-library' else 'other')
     traced = kind in ('assets', 'filing-plan', 'page', 'historical-stop')
-    if traced: diagnostic('request-start', kind=kind, method=method)
-    try:
-        result = _dispatch(method, url, body, importer)
-        if traced: diagnostic('request-finish', kind=kind, status=result[0],
-                              elapsed_ms=round((time.perf_counter()-started)*1000, 2))
-        return result
-    except Exception as exc:
-        if traced: diagnostic('request-error', kind=kind, error=type(exc).__name__,
-                              elapsed_ms=round((time.perf_counter()-started)*1000, 2))
-        raise
-    finally:
-        measure('api_' + kind, started)
+    with request_trace() if traced else nullcontext():
+        if traced:
+            query = parse_qs(urlsplit(url).query) if kind == 'assets' else {}
+            # Only numeric paging and mode flags are recorded, never search text.
+            flags = {k: int(v[0]) for k, v in query.items()
+                     if k in ('offset','limit','quick','historical') and v[0].isdigit() and len(v[0]) < 10}
+            diagnostic('request-start', kind=kind, method=method, paging=flags)
+        try:
+            result = _dispatch(method, url, body, importer)
+            if traced: diagnostic('request-finish', kind=kind, status=result[0],
+                                  elapsed_ms=round((time.perf_counter()-started)*1000, 2))
+            return result
+        except Exception as exc:
+            if traced: diagnostic('request-error', kind=kind, error=type(exc).__name__,
+                                  elapsed_ms=round((time.perf_counter()-started)*1000, 2))
+            raise
+        finally:
+            measure('api_' + kind, started)
 
 
 def _dispatch(method, url, body=None, importer=None):
@@ -158,11 +165,23 @@ def _dispatch(method, url, body=None, importer=None):
         result = performance_metrics()
     elif method == 'GET' and path == '/irl/api/v1/assets':
         historical = get('historical') == '1'
-        quick = historical and get('quick') == '1'
+        quick = get('quick') == '1'
         from .historical import reappeared_names
         # Browsing uses the local catalogue. Root discovery runs independently
         # through the historical status endpoint and is never a SQL name list.
-        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1', get('asset_type'), get('origin'), None, historical, get('historical_state'), reappeared_names(cat, cached_only=quick) if historical else (), quick=quick)
+        sort = get('sort', 'newest')
+        names = reappeared_names(cat, cached_only=quick) if historical else ()
+        if (historical and quick and get('root') == 'archive' and get('compact') == '1'
+                and sort in ('oldest', 'newest') and not any(get(k) for k in
+                ('q', 'status', 'asset_type', 'origin'))):
+            from .historical_gallery import search
+            result = search(cat, offset=int(get('offset', '0')), limit=int(get('limit', '40')),
+                            sort=sort, category=get('category'),
+                            historical_state=get('historical_state'), reappeared=names)
+            if result is None:
+                return 503, 'application/json', {'error': 'Historical gallery snapshot is being prepared.'}
+        else:
+            result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), sort, get('compact') == '1', get('asset_type'), get('origin'), None, historical, get('historical_state'), names, quick=quick)
     elif method == 'GET' and path == '/irl/api/v1/taxonomy':
         result = cat.taxonomy()
     elif method == 'POST' and path == '/irl/api/v1/taxonomy':

@@ -148,7 +148,7 @@ def _inventory_missing(cat, entries_found):
                     "SELECT path_key FROM assets WHERE root='archive' AND instr(path,'/')=0 AND instr(path,char(92))=0")}
                 claimed = {r[0].casefold() for r in db.execute("""SELECT i.item FROM job_items i
                   JOIN jobs j ON j.id=i.job_id WHERE j.kind='historical'
-                  AND j.state IN ('queued','running','stopping') AND i.state IN ('pending','running')""")}
+                  AND j.state IN ('queued','running','stopping','paused') AND i.state IN ('pending','running')""")}
             missing = [(n,s) for n,s in entries_found if n.casefold() not in existing and n.casefold() not in claimed]
             for start in range(0, len(missing), 25):
                 with cat.connect() as db:
@@ -365,9 +365,8 @@ def action(jobs, ident, action, confirmed=False):
         elif action == 'resume' and row['state']=='paused':
             if not jobs.allow_writes or jobs.classifier is None:
                 raise ValueError('Historical processing is unavailable.')
-            with _cache_lock:
-                if _cache.get(str(cat.roots['archive']), {}).get('inventory_pending'):
-                    raise ValueError('Catalogue directory facts are still indexing in the background.')
+            # Resuming uses the durable queue. Inventory excludes paused
+            # queues, so directory indexing need not finish first.
             if db.execute("SELECT 1 FROM jobs WHERE kind='historical' AND id<>? AND state IN ('queued','running','stopping')", (ident,)).fetchone():
                 raise ValueError('Another historical job is active.')
             # Older recovery jobs temporarily marked held records pending.

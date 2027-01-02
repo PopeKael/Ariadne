@@ -34,13 +34,18 @@
   if(t.tagName==='SCRIPT')mark('script-'+new URL(t.src||location.href).pathname.split('/').pop());
   if(t.tagName==='IMG'&&t.closest('#gallery')){
    mark('first-thumbnail-loaded');
-   requestAnimationFrame(()=>requestAnimationFrame(()=>{
+   if(typeof IntersectionObserver==='function'){
+    const visible=new IntersectionObserver(entries=>{
+     if(entries.some(e=>e.isIntersecting)){mark('first-visible-thumbnail');visible.disconnect();}
+    });
+    visible.observe(t);
+   }else requestAnimationFrame(()=>requestAnimationFrame(()=>{
     const r=t.getBoundingClientRect();if(r.bottom>0&&r.top<innerHeight)mark('first-visible-thumbnail');
    }));
   }
  },true);
  document.addEventListener('error',e=>{if(e.target.tagName==='IMG'&&e.target.closest('#gallery'))mark('thumbnail-error');},true);
- new MutationObserver(()=>{if(document.querySelector('#gallery .card'))mark('gallery-inserted');})
+ new MutationObserver(()=>{if(document.querySelector('#gallery .card:not(.gallery-placeholder)'))mark('gallery-inserted');})
   .observe(document.documentElement,{childList:true,subtree:true});
 })();
 </script>
@@ -50,10 +55,10 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
  const p=new URLSearchParams(location.search);
  const view=p.get('view')||'browse';
  if(['browse','inbox','historical'].includes(view)&&[...p.keys()].every(k=>['view','perf'].includes(k))){
-  const key='q=&category=&root='+(view==='inbox'?'inbox':'archive')+(view==='historical'?'&historical=1&quick=1':'')+'&offset=0&limit=40&sort=newest&compact=1';
+   const key='q=&category=&root='+(view==='inbox'?'inbox':'archive')+(view==='historical'?'&historical=1':'')+'&quick=1&offset=0&limit=42&sort=newest&compact=1';
   const controller=new AbortController();
   window.irlInitialPage={key,controller,promise:fetch('/irl/api/v1/assets?'+key,
-   {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(20000)])}).catch(error=>({error}))};
+    {signal:controller.signal}).catch(error=>({error}))};
  }
 }
 </script>
@@ -131,7 +136,21 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
  <div class="gallery-count"><strong id="filter-label"></strong><span id="count-top"></span></div>
  <div class="gallery-page-actions" aria-label="Gallery pagination"><button id="prev-top" type="button">Previous</button><button id="next-top" type="button">Next</button></div>
 </div>
-<p id="browse-state" role="status" aria-live="polite">Loading images…</p><div id="gallery" class="gallery"></div><div class="pager" aria-label="Gallery pagination"><button id="prev">Previous</button><span id="count"></span><button id="next">Next</button></div>
+<p id="browse-state" role="status" aria-live="polite">Loading images…</p><div id="gallery" class="gallery"></div>
+<script>
+// Paint the gallery while the deferred interface scripts are still loading.
+if(['browse','inbox','historical','discover'].includes(new URLSearchParams(location.search).get('view')||'browse')){
+ const gallery=document.getElementById('gallery');
+ for(let i=0;i<42;i++){
+  const card=document.createElement('article');card.className='card gallery-placeholder';card.setAttribute('aria-hidden','true');
+  for(const cls of ['placeholder-image','placeholder-line','placeholder-line short']){
+   const line=document.createElement('div');line.className=cls;card.append(line);
+  }
+  gallery.append(card);
+ }
+}
+</script>
+<div class="pager" aria-label="Gallery pagination"><button id="prev">Previous</button><span id="count"></span><button id="next">Next</button></div>
 </section>
 <section id="review" hidden><div class="review-workspace"><div class="panel review-image"><div id="review-viewer"></div><p id="facts"></p>
 <details id="source-details"><summary>Extracted source metadata</summary><div id="source-metadata" role="status"></div></details>
@@ -141,17 +160,19 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 <form id="review-form" class="panel"><span class="kicker">REVIEW</span><h2 id="classification-heading">Classification</h2><p id="suggestion"></p>
 <div id="historical-review-actions" hidden><p id="historical-review-status" role="status" aria-live="polite"></p>
 <ul id="historical-review-issues" aria-label="Outstanding requirements"></ul>
-<button id="historical-use-suggestions" class="primary" type="button" hidden>Accept all recommended changes</button>
+<button id="historical-use-suggestions" type="button" hidden>Review recommendations ↓</button>
 <button id="historical-review-recover" class="primary" type="button" disabled>Recover and file</button>
 <a id="historical-next" class="button" hidden>Next outstanding image</a></div>
 <div id="approved-actions" hidden><p id="approved-info"></p><div id="file-preview" role="status" aria-live="polite"></div>
 <button id="file-image" class="primary" type="button" disabled>File image to archive</button><button id="preview-file" type="button" hidden>Retry destination check</button>
 <button id="edit-reviewed" type="button">Edit approved metadata</button><div id="next-filing-task" class="actions"></div></div>
+<button id="review-recommendations" type="button" hidden>Review recommendations ↓</button>
 <details id="accepted-suggestions"><summary>AI suggestions</summary>
-<section id="enrichment-panel"><h3>AI metadata suggestions</h3>
+<section id="enrichment-panel"><h3 id="recommendations-heading" tabindex="-1">AI metadata suggestions</h3>
 <button id="generate-enrichment" type="button" class="primary">Generate AI suggestions</button>
 <p id="enrichment-status" role="status" aria-live="polite"></p><div id="enrichment-results"></div>
-<button id="accept-recommended" type="button" hidden>Accept all recommended changes</button></section></details>
+<button id="accept-recommended" type="button" hidden>Accept all recommended changes</button>
+<button id="back-to-review-controls" type="button">Back to review controls ↑</button></section></details>
 <div id="review-fields"><h3>Catalogue decision</h3>
 <label>Title<input id="title" required aria-describedby="title-issue"><small id="title-issue" class="review-issue"></small></label><label>Category<select id="review-category" aria-describedby="category-issue"></select><small id="category-issue" class="review-issue"></small></label><label>Subcategory<input id="subcategory" placeholder="Optional"></label>
 <label>Description<textarea id="description" rows="4" aria-describedby="description-issue"></textarea><small id="description-issue" class="review-issue"></small></label><label>Tags, separated by commas<input id="tags"></label>
