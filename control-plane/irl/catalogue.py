@@ -608,7 +608,7 @@ class Catalogue:
 
     def search(self, q='', root='', status='', category='', offset=0, limit=40, sort='newest', compact=False,
                asset_type='', origin='', historical_names=None, historical=False, historical_state='',
-               historical_reappeared=()):
+               historical_reappeared=(), quick=False):
         orders = {
             'newest': 'a.image_date DESC,a.id DESC',
             'oldest': 'a.image_date ASC,a.id ASC',
@@ -625,7 +625,10 @@ class Catalogue:
             where.append("instr(a.path,'/')=0 AND instr(a.path,char(92))=0")
             # Old source records can remain after filing. Only expose a filed
             # path here when discovery has confirmed that a file reappeared.
-            where.append("(a.path_key NOT IN (SELECT path_key FROM historical_items WHERE state='filed') OR a.path_key IN (SELECT value FROM json_each(?)))")
+            if quick:
+                where.append("(NOT EXISTS (SELECT 1 FROM historical_items h WHERE h.path_key=a.path_key AND h.state='filed') OR a.path_key IN (SELECT value FROM json_each(?)))")
+            else:
+                where.append("(a.path_key NOT IN (SELECT path_key FROM historical_items WHERE state='filed') OR a.path_key IN (SELECT value FROM json_each(?)))")
             args.append(dump(list(historical_reappeared)))
         if historical_names is not None:
             where.append('a.path_key IN (SELECT value FROM json_each(?))')
@@ -677,8 +680,10 @@ class Catalogue:
         with self.connect() as db:
             started = time.perf_counter()
             count_started = time.perf_counter()
-            with stage('browse.count', 250):
-                total = db.execute('SELECT count(*)' + source + clause, [*search_args,*args]).fetchone()[0]
+            total = None
+            if not quick:
+                with stage('browse.count', 250):
+                    total = db.execute('SELECT count(*)' + source + clause, [*search_args,*args]).fetchone()[0]
             measure('browse_sql_count', count_started)
             fields = ("a.id,a.root,a.path,a.title,a.format,a.width,a.height,a.status,a.image_date,a.date_source,a.created,"
                       "(SELECT state FROM asset_lifecycle w WHERE w.id=a.id) lifecycle,"
@@ -687,9 +692,15 @@ class Catalogue:
                 fields += """,(SELECT state FROM historical_items h WHERE h.path_key=a.path_key) historical_state,
                   (SELECT error FROM historical_items h WHERE h.path_key=a.path_key) historical_error"""
             page_started = time.perf_counter()
+            size = min(100, max(1, limit))
+            page_source = source
+            if quick and historical and not searching and sort in ('newest','oldest'):
+                page_source = ' FROM assets a INDEXED BY assets_browse_date'
             with stage('browse.page', 250):
-                rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
-                                  [*search_args,*args, min(100, max(1, limit)), max(0, offset)]).fetchall()
+                rows = db.execute('SELECT ' + fields + ',coalesce(nullif(a.sha256,\'\'),cast(a.mtime_ns as text)) AS cache_version' + page_source + clause + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?',
+                                  [*search_args,*args, size+int(quick), max(0, offset)]).fetchall()
+            has_more = quick and len(rows)>size
+            if quick: rows = rows[:size]
             measure('browse_sql_page', page_started)
             measure('browse_sql', started)
         items = [dict(r) if compact else self.unpack(r) for r in rows]
@@ -702,7 +713,7 @@ class Catalogue:
                     item['historical_error'] = 'A file reappeared at a previously filed path. Inspect manually.'
                 elif not item.get('historical_state'):
                     item['historical_state'] = 'pending'
-        return {'items': items, 'total': total}
+        return {'items': items, 'total': total, **({'has_more':has_more} if quick else {})}
 
     def review(self, ident, fields):
         before = self.get(ident)

@@ -158,10 +158,11 @@ def _dispatch(method, url, body=None, importer=None):
         result = performance_metrics()
     elif method == 'GET' and path == '/irl/api/v1/assets':
         historical = get('historical') == '1'
+        quick = historical and get('quick') == '1'
         from .historical import reappeared_names
         # Browsing uses the local catalogue. Root discovery runs independently
         # through the historical status endpoint and is never a SQL name list.
-        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1', get('asset_type'), get('origin'), None, historical, get('historical_state'), reappeared_names(cat) if historical else ())
+        result = cat.search(get('q'), get('root'), get('status'), get('category'), int(get('offset', '0')), int(get('limit', '40')), get('sort', 'newest'), get('compact') == '1', get('asset_type'), get('origin'), None, historical, get('historical_state'), reappeared_names(cat, cached_only=quick) if historical else (), quick=quick)
     elif method == 'GET' and path == '/irl/api/v1/taxonomy':
         result = cat.taxonomy()
     elif method == 'POST' and path == '/irl/api/v1/taxonomy':

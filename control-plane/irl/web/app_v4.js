@@ -160,12 +160,22 @@ async function browse(preserve=false){
  window.irlMark?.('catalogue-request-start');
  let data;
  try{
-    const r=(initial?.key===key?await initial.promise:null)||
-     await fetch(api+'assets?'+q,{signal});
-    if(r.error)throw r.error;
-    window.irlMark?.('catalogue-headers');data=await r.json();window.irlMark?.('catalogue-parsed');
-    if(!r.ok){if(r.status===503)throw new TypeError(data.error||'Catalogue unavailable.');
-     throw Error(data.error||r.statusText);}
+   for(let attempt=0;;attempt++){
+    try{
+     const r=(attempt===0&&initial?.key===key?await initial.promise:null)||
+      await fetch(api+'assets?'+q,{signal:AbortSignal.any([signal,AbortSignal.timeout(20000)])});
+     if(r.error)throw r.error;
+     if(!r.headers.get('content-type')?.toLowerCase().includes('application/json'))
+      throw new TypeError('Catalogue returned an unexpected response (HTTP '+r.status+').');
+     window.irlMark?.('catalogue-headers');data=await r.json();window.irlMark?.('catalogue-parsed');
+     if(!r.ok){if(r.status===503||r.status===502||r.status===504)throw new TypeError(data.error||'Catalogue unavailable.');
+      throw Error(data.error||r.statusText);}
+     break;
+    }catch(e){
+     if(view!=='historical'||attempt||signal.aborted||!(e instanceof TypeError||e.name==='TimeoutError'))throw e;
+     $('browse-state').textContent='Retrying the catalogue…';
+    }
+   }
  }catch(e){if(serial!==browseRequest)return;
   if(preserve&&$('gallery').childElementCount){
    $('gallery').setAttribute('aria-busy','false');pageReady=true;
@@ -194,8 +204,9 @@ async function browse(preserve=false){
   return;
  }
  gallerySignature=signature;
- total=data.total; $('gallery').replaceChildren();
- $('filter-label').textContent=total+' images';
+ const estimated=data.total==null;
+ total=estimated?offset+data.items.length+(data.has_more?1:0):data.total; $('gallery').replaceChildren();
+ $('filter-label').textContent=estimated?'Catalogue images':total+' images';
  $('browse-state').textContent=data.items.length?'Loading thumbnails…':'No images match these filters.';
  let firstLoaded=false, eagerFailures=0;
  for(const [index,item] of data.items.entries()){
@@ -241,7 +252,8 @@ async function browse(preserve=false){
  }
  performance.mark('irl-gallery-rendered');performance.measure('irl-gallery-render','irl-browse-start','irl-gallery-rendered');
  reportTiming('irl-gallery-render');
- $('count').textContent=total?`${offset+1}–${Math.min(offset+pageSize,total)} of ${total}`:'0 results';
+ $('count').textContent=estimated?(data.items.length?`${offset+1}–${offset+data.items.length}${data.has_more?' · more available':''}`:'0 results'):
+  total?`${offset+1}–${Math.min(offset+pageSize,total)} of ${total}`:'0 results';
  galleryPager();saveSelection();updateBatchActions();
  const eligible=new Set(data.items.filter(x=>x.status!=='source_removed'&&(view!=='historical'||x.historical_state==='pending')).map(x=>x.id));
  if((selected.size&&view!=='historical')||view==='inbox'){
@@ -256,6 +268,7 @@ async function browse(preserve=false){
   }catch(e){pageReady=false;notice('Selection could not be refreshed. Retry loading before acting.');return;}
  }
  pageReady=!data.scanning;$('select-all').disabled=!eligible.size||!!data.scanning;$('gallery').setAttribute('aria-busy','false');
+ if(pageReady)window.dispatchEvent(new Event('irl-gallery-ready'));
  saveSelection();updateBatchActions();markGalleryReady();
  if(data.scanning)setTimeout(()=>{if(serial===browseRequest)browse(true).catch(e=>notice(e.message));},2500);
  if(preserve)requestAnimationFrame(()=>window.scrollTo(0,scroll));
@@ -266,7 +279,7 @@ function filters(){
  if($('type-filter').value)q.set('asset_type',$('type-filter').value);
  if($('origin-filter').value)q.set('origin',$('origin-filter').value);
  if(view==='browse'||view==='discover'||view==='historical')q.set('root','archive');
- if(view==='historical'){q.set('historical','1');if($('historical-filter').value)q.set('historical_state',$('historical-filter').value);return q;}
+ if(view==='historical'){q.set('historical','1');q.set('quick','1');if($('historical-filter').value)q.set('historical_state',$('historical-filter').value);return q;}
  if(view==='inbox')q.set('root','inbox');
  if(view==='review')q.set('status','needs_review'); else if($('status').value)q.set('status',$('status').value);
  return q;
@@ -1264,7 +1277,7 @@ $('batch-file').onclick=safe(async event=>{
 });
 async function initHistorical(){
  let data=null, busy=false, lastJob='', stopPending=false, revision=0, mutating=false;
- let job=null, statusBusy=false, statusKnown=false, legacyStatus=false, inventoryAt=0;
+ let job=null, statusBusy=false, statusKnown=false, legacyStatus=false, inventoryAt=0, scanPoll=null;
  try{job=JSON.parse(sessionStorage.getItem('irl-historical-job')||'null');}catch(_){}
  const fmt=s=>{s=Math.max(0,Math.round(s||0));return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m '+s%60+'s';};
  const controls=()=>{
@@ -1277,7 +1290,7 @@ async function initHistorical(){
   $('historical-recover').disabled=!statusKnown||busy||!!data?.inventory_pending||!info.historical||!held||!!(active&&!(j.state==='paused'&&j.full));
   $('historical-full').disabled=!statusKnown||busy||!!data?.inventory_pending||!info.historical||!!active||!data?.counts?.remaining;
   $('historical-stop').disabled=stopPending||!j||!['queued','running'].includes(j.state);
-  $('historical-resume').disabled=!statusKnown||busy||!!data?.inventory_pending||!info.historical||j?.state!=='paused'||!j?.resume_ready;
+  $('historical-resume').disabled=!statusKnown||!!data?.inventory_pending||!info.historical||j?.state!=='paused'||!j?.resume_ready;
  };
  window.historicalControls=controls;
  function renderJob(){
@@ -1349,11 +1362,13 @@ async function initHistorical(){
  }
  async function load(refresh=false){
   if(busy||mutating)return;
+  clearTimeout(scanPoll);scanPoll=null;
   const version=revision;busy=true;controls();
   try{
    const d=await request('historical?limit=1'+(refresh?'&refresh=1':''));
    if(version!==revision)return;
-   if(d.scanning){data=null;$('historical-progress').textContent='Reading archive root…';return;}
+   if(d.scanning){data=null;$('historical-counts').textContent='Verifying archive root in the background…';
+    scanPoll=setTimeout(()=>{if(!document.hidden)load();},5000);return;}
    if(d.error)throw Error(d.error);
    data=d;inventoryAt=Date.now();
    if(legacyStatus&&!statusKnown)loadStatus();
@@ -1361,10 +1376,13 @@ async function initHistorical(){
    $('historical-counts').textContent='Remaining '+c.remaining+' · Processed '+c.processed+
     ' · Filed '+c.filed+' · Exceptions '+c.exceptions+' · Failures '+c.failures;
    if(d.discovery_warning)$('historical-counts').textContent+=' · Archive refresh failed: '+d.discovery_warning;
-   if(d.inventory_pending)$('historical-counts').textContent+=' · Indexing missing catalogue facts in the background.';
+   if(d.inventory_pending){$('historical-counts').textContent+=' · Indexing missing catalogue facts in the background.';
+    scanPoll=setTimeout(()=>{if(!document.hidden)load();},5000);}
    const signature=JSON.stringify(c);
    if(signature!==lastJob){lastJob=signature;if(pageReady)await browse(true);}
-  }finally{busy=false;controls();}
+  }catch(e){$('historical-counts').textContent='Archive verification temporarily unavailable. Retrying in the background.';
+   scanPoll=setTimeout(()=>{if(!document.hidden)load();},15000);}
+  finally{busy=false;controls();}
  }
  async function send(path,body){
   mutating=true;revision++;
@@ -1425,10 +1443,10 @@ async function initHistorical(){
  $('historical-refresh').onclick=safe(async()=>{lastJob='';await load(true);});
  controls();
  setInterval(()=>{if(!document.hidden)loadStatus();},3000);
- timer=setInterval(()=>{if(!document.hidden)load().catch(e=>notice(e.message));},30000);
- document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadStatus();load().catch(e=>notice(e.message));}});
+ timer=setInterval(()=>{if(!document.hidden&&pageReady)load();},900000);
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadStatus();if(pageReady)load();}});
  loadStatus();
- await load();
+ if(pageReady)load();else window.addEventListener('irl-gallery-ready',()=>load(),{once:true});
 }
 
 safe(async()=>{

@@ -50,10 +50,10 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
  const p=new URLSearchParams(location.search);
  const view=p.get('view')||'browse';
  if(['browse','inbox','historical'].includes(view)&&[...p.keys()].every(k=>['view','perf'].includes(k))){
-  const key='q=&category=&root='+(view==='inbox'?'inbox':'archive')+(view==='historical'?'&historical=1':'')+'&offset=0&limit=40&sort=newest&compact=1';
+  const key='q=&category=&root='+(view==='inbox'?'inbox':'archive')+(view==='historical'?'&historical=1&quick=1':'')+'&offset=0&limit=40&sort=newest&compact=1';
   const controller=new AbortController();
   window.irlInitialPage={key,controller,promise:fetch('/irl/api/v1/assets?'+key,
-   {signal:controller.signal}).catch(error=>({error}))};
+   {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(20000)])}).catch(error=>({error}))};
  }
 }
 </script>
@@ -90,7 +90,7 @@ if(location.pathname==='/image-reference-library' && !history.state?.irlBrowse){
 </details>
 </section>
 <section id="transfer-receipts" class="panel" hidden><h2>VRL transfers</h2><div id="transfer-list" role="status" aria-live="polite"></div></section>
-<section id="batch-results" class="panel" hidden><h2>Selected filing workflow</h2>
+<section id="batch-results" class="panel" hidden><h2>Completed analysis batches</h2>
 <label id="batch-group-label">Analysis group<select id="batch-select"></select></label>
 <p id="batch-status" role="status" aria-live="polite"></p>
 <div id="batch-result-actions" hidden><div class="actions">

@@ -107,6 +107,8 @@ def forget_source(cat, name):
     with _cache_lock:
         entry = _cache.get(str(cat.roots['archive']))
         if entry:
+            if 'reappeared' in entry:
+                entry['reappeared'] = [n for n in entry['reappeared'] if n != name.casefold()]
             if 'names' in entry:
                 entry['names'] = [n for n in entry['names'] if n.casefold()!=name.casefold()]
             if entry.get('refreshing') or entry.get('scanning'):
@@ -152,6 +154,7 @@ def _inventory_missing(cat, entries_found):
                 with cat.connect() as db:
                     cat.inventory_batch(db, 'archive', missing[start:start+25])
                 if start + 25 < len(missing): time.sleep(.05)
+            reappeared_names(cat)  # Prepare the gallery's cached exception set off the request path.
     except (OSError, sqlite3.Error) as exc:
         with _cache_lock:
             entry = _cache.get(key)
@@ -182,16 +185,24 @@ def discovery(cat, refresh=False):
         return dict(entry)
 
 
-def reappeared_names(cat):
+def reappeared_names(cat, cached_only=False):
     """Previously filed names actually present in the cached root inventory."""
     with _cache_lock:
         entry = _cache.get(str(cat.roots['archive']), {})
+        if 'reappeared' in entry:
+            return list(entry['reappeared'])
+        if cached_only:
+            return []
         names = {name.casefold() for name in entry.get('names', ())}
     if not names:
         return []
     with cat.connect() as db:
-        return [r[0] for r in db.execute(
+        found = [r[0] for r in db.execute(
             "SELECT path_key FROM historical_items WHERE state='filed'") if r[0] in names]
+    with _cache_lock:
+        if _cache.get(str(cat.roots['archive'])) is entry:
+            entry['reappeared'] = found
+    return found
 
 
 def job_status(cat, db=None):
